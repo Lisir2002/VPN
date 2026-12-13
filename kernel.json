@@ -1,0 +1,8 @@
+{
+  "tag": "v0.0.1-rc1-kernel",
+  "url": "https://github.com/Lisir2002/VPN/releases/download/v0.0.1-rc1-kernel/libgojni-arm64-v8a.so.gz",
+  "gzipSize": 32055394,
+  "gzipSha256": "7beccb93da1fd96fc7a53ba22ca2f790fbf53eb7917860c5f912fa44c0014e32",
+  "soSize": 70575984,
+  "soSha256": "642d38808721eb41ca91d3799d2ff481b738ed338eab20a8aa63eafdc22da50c"
+}
