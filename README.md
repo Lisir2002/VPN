@@ -5,6 +5,7 @@
 - 包名：`com.riolu.vpn`
 - 只构建 `arm64-v8a`
 - 内核本体不进安装包，首次使用时按版本清单下载并校验
+- 应用自身也按发布页更新，走同一套线路选择
 
 ## 目录
 
@@ -13,6 +14,7 @@
 | `app/` | 应用工程（界面、数据、内核接入） |
 | `fonts-baked/` | 已裁剪的字体子集，`app/src/main/res/font` 里的字体由它生成 |
 | `kernel.json` | 内核版本清单，客户端检查更新时读取 |
+| `CHANGELOG.md` | 发版说明，打 tag 时取对应段落作为发布页正文 |
 | `.github/workflows/` | 打 tag 自动构建并发布 |
 
 ## 构建
@@ -34,12 +36,14 @@ keyPassword=...
 
 ## 发版
 
-推送 `v` 开头的 tag 即可，GitHub Actions 会构建正式签名包并挂到对应的 Release 上：
+先在 `app/build.gradle.kts` 里把版本号改好，再到 `CHANGELOG.md` 补一段说明，然后推 tag：
 
 ```bash
-git tag v0.0.1-rc2
-git push origin v0.0.1-rc2
+git tag v0.0.1-rc3
+git push origin v0.0.1-rc3
 ```
+
+Actions 会核对 tag 与 `versionName` 是否一致，构建正式签名包，并把 `CHANGELOG.md` 里对应段落写进 Release。
 
 Actions 用到的密钥在仓库的 Settings → Secrets and variables → Actions 里配置：
 

@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluIconButton
+import com.riolu.vpn.ui.components.ScreenHeader
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluSpace
@@ -26,6 +27,7 @@ import com.riolu.vpn.ui.theme.RioluType
 internal enum class ProfilePage(val title: String) {
     Account("账号与套餐"),
     Kernel("内核组件"),
+    Update("软件更新"),
     Permissions("权限管理"),
     Appearance("主题"),
     Logs("运行日志"),
@@ -41,33 +43,26 @@ internal fun ProfileSubPage(
     onBack: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val t = LocalTokens.current
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = RioluSpace.sm),
-    ) {
-        Row(
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 标题行留在滚动容器之外：二级页翻到底时返回键也在原位
+        ScreenHeader(
+            title = title,
+            leading = {
+                RioluIconButton(
+                    icon = RioluIcons.back,
+                    contentDescription = "返回",
+                    onClick = onBack,
+                )
+            },
+        )
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = RioluSpace.xs),
-            verticalAlignment = Alignment.CenterVertically,
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = RioluSpace.sm),
         ) {
-            RioluIconButton(
-                icon = RioluIcons.back,
-                contentDescription = "返回",
-                onClick = onBack,
-            )
-            Text(
-                text = title,
-                style = RioluType.title,
-                color = t.textPrimary,
-                modifier = Modifier.padding(start = RioluSpace.xs),
-            )
+            content()
+            Spacer(modifier = Modifier.height(RioluSpace.xl + LocalBarReserve.current))
         }
-        Spacer(modifier = Modifier.height(RioluSpace.xs))
-        content()
-        Spacer(modifier = Modifier.height(RioluSpace.xl + LocalBarReserve.current))
     }
 }

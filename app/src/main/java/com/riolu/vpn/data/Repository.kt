@@ -2,6 +2,7 @@ package com.riolu.vpn.data
 
 import android.content.Context
 import android.content.Intent
+import com.riolu.vpn.BuildConfig
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.LineProbe
 import com.riolu.vpn.net.LoginOutcome
@@ -9,6 +10,10 @@ import com.riolu.vpn.net.PortalClient
 import com.riolu.vpn.net.PortalParser
 import com.riolu.vpn.net.SecretStore
 import com.riolu.vpn.net.SubscriptionParser
+import com.riolu.vpn.vpn.AppDownloadProgress
+import com.riolu.vpn.vpn.AppDownloader
+import com.riolu.vpn.vpn.AppRelease
+import com.riolu.vpn.vpn.AppUpdater
 import com.riolu.vpn.vpn.CoreApi
 import com.riolu.vpn.vpn.CoreManager
 import com.riolu.vpn.vpn.KernelManager
@@ -33,6 +38,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.WebSocket
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -98,6 +104,24 @@ class Repository(
     /** 当前线路名与全部线路的探测结果 */
     val lineName = MutableStateFlow(portal.activeLineName)
     val lineProbes = MutableStateFlow<List<LineProbe>>(emptyList())
+
+    /** 发布页上的全部版本，软件更新页按这里展示更新日志 */
+    val appReleases = MutableStateFlow<List<AppRelease>>(emptyList())
+
+    /** 比当前版本新的那个版本；为空表示已是最新 */
+    val appUpdate = MutableStateFlow<AppRelease?>(null)
+
+    val appChecking = MutableStateFlow(false)
+    val appCheckNote = MutableStateFlow<String?>(null)
+    val appDownloading = MutableStateFlow(false)
+    val appDownloadProgress = MutableStateFlow<AppDownloadProgress?>(null)
+    val appDownloadError = MutableStateFlow<String?>(null)
+
+    /** 已下载好、等待系统安装的文件路径 */
+    val appApkPath = MutableStateFlow<String?>(null)
+
+    /** 启动时只静默检查一次，避免每次回到前台都请求发布页 */
+    private var silentChecked = false
 
     private var trafficSocket: WebSocket? = null
     private var endpoints: Map<String, SubscriptionParser.Endpoint> = emptyMap()
@@ -285,6 +309,89 @@ class Repository(
         kernelUpdateNote.value = null
     }
 
+    /**
+     * 套餐余量与节点订阅一起同步。
+     *
+     * 两件事都从门户来，分两次点没有意义；结果按实际成败给一句话，
+     * 一项失败不拖累另一项。
+     */
+    suspend fun syncAccountAndSubscription(): Boolean {
+        if (busy.value || planRefreshing.value) return false
+        val userOk = refreshUser(quiet = true)
+        val subOk = updateSubscription()
+        notice.value = when {
+            userOk && subOk -> "套餐与订阅已同步"
+            subOk -> "订阅已更新，账号信息稍后重试"
+            userOk -> "套餐已刷新，订阅更新失败"
+            else -> "同步失败，请检查网络后重试"
+        }
+        return userOk || subOk
+    }
+
+    /**
+     * 检查应用版本。
+     *
+     * quiet 用于启动时的静默检查：只更新状态，不写提示，避免打断；
+     * 手动检查才把「已是最新」或失败原因显示出来。
+     */
+    suspend fun checkAppUpdate(quiet: Boolean = false) {
+        if (appChecking.value || appDownloading.value) return
+        appChecking.value = true
+        if (!quiet) appCheckNote.value = null
+        val result = AppUpdater.releases()
+        appChecking.value = false
+        result.onSuccess { list ->
+            appReleases.value = list
+            val newer = AppUpdater.findNewer(list, BuildConfig.VERSION_NAME)
+            appUpdate.value = newer
+            if (newer == null) {
+                if (!quiet) appCheckNote.value = "已是最新版本"
+            } else {
+                RioluLogger.i("Updater", "发现新版本：${newer.version}")
+            }
+        }.onFailure { error ->
+            if (!quiet) appCheckNote.value = error.message ?: "检查更新失败"
+            RioluLogger.w("Updater", "检查更新失败：${error.message}")
+        }
+    }
+
+    /** 登录进主界面后静默检查一次，每个进程只做一次 */
+    fun scheduleSilentUpdateCheck() {
+        if (silentChecked) return
+        silentChecked = true
+        scope.launch { checkAppUpdate(quiet = true) }
+    }
+
+    /** 下载新版安装包，进度推给更新页 */
+    suspend fun downloadAppUpdate() {
+        val release = appUpdate.value ?: return
+        if (appDownloading.value) return
+        appDownloading.value = true
+        appDownloadError.value = null
+        appApkPath.value = null
+        val result = AppDownloader.download(context, release) { appDownloadProgress.value = it }
+        appDownloading.value = false
+        appDownloadProgress.value = null
+        result.onSuccess { file ->
+            appApkPath.value = file.absolutePath
+            notice.value = "安装包已下载，点「安装」继续"
+        }.onFailure { error ->
+            appDownloadError.value = error.message ?: "下载失败，请稍后重试"
+        }
+    }
+
+    fun cancelAppDownload() {
+        AppDownloader.cancel()
+    }
+
+    /** 把下载好的安装包交给系统安装器 */
+    fun installAppUpdate() {
+        val path = appApkPath.value ?: return
+        AppDownloader.install(context, File(path)).onFailure { error ->
+            appDownloadError.value = "无法启动安装：${error.message}"
+        }
+    }
+
     fun cancelKernelDownload() {
         KernelManager.cancelDownload()
     }
@@ -324,6 +431,7 @@ class Repository(
             startupHint.value = "正在同步账号与节点"
             auth.value = AuthState.LoggedIn
             startPlanWatch()
+            scheduleSilentUpdateCheck()
             scope.launch { verifySession() }
             return
         }
@@ -344,6 +452,7 @@ class Repository(
         auth.value = AuthState.LoggedIn
         markVerified()
         startPlanWatch()
+        scheduleSilentUpdateCheck()
         refreshAll()
     }
 

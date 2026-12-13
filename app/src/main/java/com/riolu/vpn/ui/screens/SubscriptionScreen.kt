@@ -1,6 +1,7 @@
 package com.riolu.vpn.ui.screens
 
 import com.riolu.vpn.ui.components.LocalBarReserve
+import com.riolu.vpn.ui.components.ScreenHeader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -50,56 +51,56 @@ fun SubscriptionScreen(repo: Repository) {
     val user by repo.user.collectAsState()
     val t = LocalTokens.current
 
-    LazyColumn(
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .background(t.bgBase),
-        contentPadding = PaddingValues(
-            start = 20.dp,
-            end = 20.dp,
-            top = 16.dp,
-            bottom = 16.dp + LocalBarReserve.current,
-        ),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        item(key = "header") {
-            Text(
-                text = "使用",
-                style = TextStyle(
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = t.textPrimary,
-                ),
-            )
-        }
+        ScreenHeader(
+            title = "使用",
+            subtitle = if (records.isEmpty()) null else "${records.size} 条记录",
+        )
 
-        item(key = "summary") {
-            RioluCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(RioluSpace.md)) {
-                    RioluInfoRow(label = "已用流量", value = user.trafficText())
-                    RioluDivider()
-                    RioluInfoRow(label = "流量记录", value = "${records.size} 条")
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .weight(1f),
+            contentPadding = PaddingValues(
+                start = 20.dp,
+                end = 20.dp,
+                top = 4.dp,
+                bottom = 16.dp + LocalBarReserve.current,
+            ),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            item(key = "summary") {
+                RioluCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(RioluSpace.md)) {
+                        RioluInfoRow(label = "已用流量", value = user.trafficText())
+                        RioluDivider()
+                        RioluInfoRow(label = "流量记录", value = "${records.size} 条")
+                    }
                 }
             }
-        }
 
-        item(key = "detailTitle") {
-            SectionTitle(text = "流量明细")
-        }
-
-        if (records.isEmpty()) {
-            item(key = "empty") {
-                RioluEmptyState(
-                    title = "还没有流量记录",
-                    description = "连接并使用节点后，这里会显示每条扣费明细",
-                )
+            item(key = "detailTitle") {
+                SectionTitle(text = "流量明细")
             }
-        } else {
-            itemsIndexed(
-                items = records,
-                key = { index, record -> "${record.date}-$index" },
-            ) { index, record ->
-                FlowRecordCard(record = record, modifier = Modifier.enterUp(index))
+
+            if (records.isEmpty()) {
+                item(key = "empty") {
+                    RioluEmptyState(
+                        title = "还没有流量记录",
+                        description = "连接并使用节点后，这里会显示每条扣费明细",
+                    )
+                }
+            } else {
+                itemsIndexed(
+                    items = records,
+                    key = { index, record -> "${record.date}-$index" },
+                ) { index, record ->
+                    FlowRecordCard(record = record, modifier = Modifier.enterUp(index))
+                }
             }
         }
     }

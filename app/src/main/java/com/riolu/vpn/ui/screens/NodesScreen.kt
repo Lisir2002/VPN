@@ -2,6 +2,7 @@ package com.riolu.vpn.ui.screens
 
 import com.riolu.vpn.ui.components.HideBottomBar
 import com.riolu.vpn.ui.components.LocalBarReserve
+import com.riolu.vpn.ui.components.ScreenHeader
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -79,7 +80,7 @@ import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.switchVpnNode
 import com.riolu.vpn.ui.theme.ColorTokens
 import com.riolu.vpn.ui.theme.LocalTokens
-import com.riolu.vpn.ui.theme.successColor
+import com.riolu.vpn.ui.theme.progressColor
 import com.riolu.vpn.vpn.RioluVpnService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -154,16 +155,17 @@ fun NodesScreen(
     var applied by remember { mutableStateOf(NodeFilter()) }
     var draft by remember { mutableStateOf(NodeFilter()) }
     var sheetOpen by rememberSaveable { mutableStateOf(false) }
-    var subscriptionOpen by rememberSaveable { mutableStateOf(false) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
 
-    val scoped = remember(nodes, favorites, nodeScope, query, quickContinent) {
+    val scoped = remember(nodes, favorites, nodeScope, query, quickContinent, timeouts) {
         val keyword = query.trim()
         nodes.filter { node ->
+            // 「可用」只把测速超时的筛掉：没测过的仍算可用，
+            // 订阅里标的在线状态与实测延迟经常对不上，按超时判断更贴近实际能不能连
             val scopeOk = when (nodeScope) {
                 NodeScope.All -> true
-                NodeScope.Available -> node.online
+                NodeScope.Available -> timeouts[node.name] != true
                 NodeScope.Favorite -> node.name in favorites
             }
             val queryOk = keyword.isEmpty() ||
@@ -185,7 +187,7 @@ fun NodesScreen(
     }
 
     // 筛选与订阅弹层盖住整页时，底栏让位
-    HideBottomBar(sheetOpen || subscriptionOpen)
+    HideBottomBar(sheetOpen)
 
     val continentCounts = remember(nodes) { nodes.groupingBy { it.continent }.eachCount() }
     val capsules = remember(continentCounts) {
@@ -206,16 +208,47 @@ fun NodesScreen(
             .background(t.bgBase),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            NodesHeader(
-                total = nodes.size,
-                testing = testing,
-                filterActive = !applied.isEmpty,
-                searchActive = searchOpen || query.isNotBlank(),
-                onTest = { scope.launch { repo.measureAll() } },
-                onSearch = { searchOpen = !searchOpen },
-                onOpenFilter = {
-                    draft = applied
-                    sheetOpen = true
+            ScreenHeader(
+                title = "全球节点",
+                subtitle = when {
+                    timeouts.values.any { it } -> "${nodes.size} 个 · ${timeouts.values.count { it }} 个超时"
+                    nodes.isNotEmpty() -> "${nodes.size} 个节点"
+                    else -> null
+                },
+                leading = {
+                    Icon(
+                        imageVector = RioluIcons.globe,
+                        contentDescription = null,
+                        tint = t.textSecondary,
+                        modifier = Modifier.size(22.dp),
+                    )
+                },
+                actions = {
+                    if (testing) {
+                        Text(text = "测速中", style = hintStyle(t))
+                        Spacer(modifier = Modifier.width(2.dp))
+                    }
+                    HeaderIconButton(
+                        icon = RioluIcons.search,
+                        description = "搜索节点",
+                        tint = if (searchOpen || query.isNotBlank()) t.textPrimary else t.textSecondary,
+                        onClick = { searchOpen = !searchOpen },
+                    )
+                    HeaderIconButton(
+                        icon = RioluIcons.speed,
+                        description = "测速全部",
+                        tint = if (testing) t.progressColor else t.textSecondary,
+                        onClick = { scope.launch { repo.measureAll() } },
+                    )
+                    HeaderIconButton(
+                        icon = RioluIcons.filter,
+                        description = "筛选节点",
+                        tint = if (applied.isEmpty) t.textSecondary else t.textPrimary,
+                        onClick = {
+                            draft = applied
+                            sheetOpen = true
+                        },
+                    )
                 },
             )
 
@@ -240,13 +273,6 @@ fun NodesScreen(
                 )
             }
 
-
-            SubscriptionStrip(
-                repo = repo,
-                onOpen = { subscriptionOpen = true },
-            )
-
-            Spacer(modifier = Modifier.height(10.dp))
 
             ScopeTabs(
                 current = nodeScope,
@@ -352,66 +378,6 @@ fun NodesScreen(
                 onDismiss = { sheetOpen = false },
             )
         }
-
-        if (subscriptionOpen) {
-            NodeSubscriptionSheet(repo = repo, onDismiss = { subscriptionOpen = false })
-        }
-    }
-}
-
-@Composable
-private fun NodesHeader(
-    total: Int,
-    testing: Boolean,
-    filterActive: Boolean,
-    searchActive: Boolean,
-    onTest: () -> Unit,
-    onSearch: () -> Unit,
-    onOpenFilter: () -> Unit,
-) {
-    val t = LocalTokens.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = RioluIcons.globe,
-            contentDescription = null,
-            tint = t.textSecondary,
-            modifier = Modifier.size(22.dp),
-        )
-        Spacer(modifier = Modifier.width(10.dp))
-        Text(
-            text = "全球节点",
-            style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = t.textPrimary),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(text = "$total", style = hintStyle(t))
-        Spacer(modifier = Modifier.weight(1f))
-        if (testing) {
-            Text(text = "测速中", style = hintStyle(t))
-            Spacer(modifier = Modifier.width(4.dp))
-        }
-        HeaderIconButton(
-            icon = RioluIcons.search,
-            description = "搜索节点",
-            tint = if (searchActive) t.textPrimary else t.textSecondary,
-            onClick = onSearch,
-        )
-        HeaderIconButton(
-            icon = RioluIcons.speed,
-            description = "测速全部",
-            tint = t.textSecondary,
-            onClick = onTest,
-        )
-        HeaderIconButton(
-            icon = RioluIcons.filter,
-            description = "筛选节点",
-            tint = if (filterActive) t.textPrimary else t.textSecondary,
-            onClick = onOpenFilter,
-        )
     }
 }
 

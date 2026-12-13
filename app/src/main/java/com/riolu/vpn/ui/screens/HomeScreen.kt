@@ -1,6 +1,8 @@
 package com.riolu.vpn.ui.screens
 
+import com.riolu.vpn.ui.components.HideBottomBar
 import com.riolu.vpn.ui.components.LocalBarReserve
+import com.riolu.vpn.ui.components.ScreenHeader
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -39,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,6 +68,7 @@ import com.riolu.vpn.data.toTrafficGb
 import com.riolu.vpn.ui.enterUp
 import com.riolu.vpn.ui.formatSpeed
 import com.riolu.vpn.ui.icons.RioluIcons
+import com.riolu.vpn.ui.relativeTime
 import com.riolu.vpn.ui.rememberVpnConnector
 import com.riolu.vpn.ui.stopVpn
 import com.riolu.vpn.ui.switchVpnNode
@@ -105,10 +109,14 @@ fun HomeScreen(
     val testing by repo.testing.collectAsState()
     val planRefreshing by repo.planRefreshing.collectAsState()
     val planUpdatedAt by repo.planUpdatedAt.collectAsState()
+    val subscribedAt by repo.subscribedAt.collectAsState()
+    val busy by repo.busy.collectAsState()
     val lastError by repo.lastError.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val connect = rememberVpnConnector()
+    var subscriptionOpen by rememberSaveable { mutableStateOf(false) }
+    HideBottomBar(subscriptionOpen)
 
     val currentNode = remember(nodes, selected) { nodes.firstOrNull { it.name == selected } }
 
@@ -125,133 +133,128 @@ fun HomeScreen(
         ).take(RECOMMEND_COUNT)
     }
 
-    LazyColumn(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(t.bgBase),
-        contentPadding = PaddingValues(
-            start = 20.dp,
-            end = 20.dp,
-            top = 16.dp,
-            bottom = 16.dp + LocalBarReserve.current,
-        ),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        item(key = "header") {
-            HomeHeader(
-                testing = testing,
-                onRefresh = { scope.launch { repo.refreshAll() } },
-                onTest = { scope.launch { repo.measureAll() } },
-            )
-        }
-
-        item(key = "connection") {
-            ConnectionCard(
-                status = status,
-                node = currentNode,
-                delay = selected?.let { delays[it] },
-                speed = speed,
-                onToggle = {
-                    if (status is VpnStatus.Connected) {
-                        context.stopVpn()
-                    } else {
-                        val target = selected
-                            ?: recommended.firstOrNull()?.name
-                            ?: nodes.firstOrNull()?.name
-                        if (target != null) repo.markSelected(target)
-                        connect(target)
-                    }
+        Column(modifier = Modifier.fillMaxSize()) {
+            ScreenHeader(
+                title = "精灵VPN",
+                actions = {
+                    DarkIconButton(
+                        icon = RioluIcons.refresh,
+                        description = "刷新",
+                        tint = t.textSecondary,
+                        onClick = { scope.launch { repo.refreshAll() } },
+                    )
+                    DarkIconButton(
+                        icon = RioluIcons.speed,
+                        description = "测速",
+                        tint = if (testing) t.progressColor else t.textSecondary,
+                        onClick = { scope.launch { repo.measureAll() } },
+                    )
                 },
             )
-        }
 
-        item(key = "planTitle") {
-            HomeSectionTitle(text = "套餐余量")
-        }
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .weight(1f),
+                contentPadding = PaddingValues(
+                    start = 20.dp,
+                    end = 20.dp,
+                    top = 4.dp,
+                    bottom = 16.dp + LocalBarReserve.current,
+                ),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                item(key = "connection") {
+                    ConnectionCard(
+                        status = status,
+                        node = currentNode,
+                        delay = selected?.let { delays[it] },
+                        speed = speed,
+                        onToggle = {
+                            if (status is VpnStatus.Connected) {
+                                context.stopVpn()
+                            } else {
+                                val target = selected
+                                    ?: recommended.firstOrNull()?.name
+                                    ?: nodes.firstOrNull()?.name
+                                if (target != null) repo.markSelected(target)
+                                connect(target)
+                            }
+                        },
+                    )
+                }
 
-        item(key = "plan") {
-            PlanCard(
-                user = user,
-                refreshing = planRefreshing,
-                updatedAt = planUpdatedAt,
-                onRefresh = { scope.launch { repo.refreshUser() } },
-            )
-        }
+                item(key = "planTitle") {
+                    HomeSectionTitle(text = "套餐余量")
+                }
 
-        item(key = "recommendTitle") {
-            HomeSectionTitle(text = "推荐节点")
-        }
+                item(key = "plan") {
+                    PlanCard(
+                        user = user,
+                        refreshing = planRefreshing,
+                        updatedAt = planUpdatedAt,
+                        syncing = busy,
+                        nodeCount = nodes.size,
+                        subscribedAt = subscribedAt,
+                        onSync = { scope.launch { repo.syncAccountAndSubscription() } },
+                        onOpenSubscription = { subscriptionOpen = true },
+                    )
+                }
 
-        if (recommended.isEmpty()) {
-            item(key = "empty") {
-                HomeEmptyState(
-                    title = if (lastError != null) "节点读取失败" else "还没有节点",
-                    description = lastError ?: "点右上角刷新，重新读取订阅里的节点",
-                )
+                item(key = "recommendTitle") {
+                    HomeSectionTitle(text = "推荐节点")
+                }
+
+                if (recommended.isEmpty()) {
+                    item(key = "empty") {
+                        HomeEmptyState(
+                            title = if (lastError != null) "节点读取失败" else "还没有节点",
+                            description = lastError ?: "点右上角刷新，重新读取订阅里的节点",
+                        )
+                    }
+                } else {
+                    itemsIndexed(recommended, key = { _, node -> node.id }) { index, node ->
+                        NodeCard(
+                            node = node,
+                            delay = delays[node.name],
+                            active = node.name == selected,
+                            favorite = node.name in favorites,
+                            timedOut = timeouts[node.name] == true,
+                            measuring = node.name in measuring,
+                            switching = switchingNode == node.name,
+                            onOpen = {
+                                val live = (status as? VpnStatus.Connected)?.node
+                                if (live != null && live != node.name) {
+                                    repo.markSelected(node.name)
+                                    switchingNode = node.name
+                                    context.switchVpnNode(node.name)
+                                    repo.postNotice("正在切换到 ${node.displayName}")
+                                } else {
+                                    onOpenNode(node.name)
+                                }
+                            },
+                            onLongPress = { onOpenNode(node.name) },
+                            onFavorite = { repo.toggleFavorite(node.name) },
+                            onMeasure = { scope.launch { repo.measure(node.name) } },
+                            modifier = Modifier.enterUp(index),
+                        )
+                    }
+                }
+
+                item(key = "tail") {
+                    Spacer(modifier = Modifier.height(32.dp))
+                }
             }
-        } else {
-            itemsIndexed(recommended, key = { _, node -> node.id }) { index, node ->
-                NodeCard(
-                    node = node,
-                    delay = delays[node.name],
-                    active = node.name == selected,
-                    favorite = node.name in favorites,
-                    timedOut = timeouts[node.name] == true,
-                    measuring = node.name in measuring,
-                    switching = switchingNode == node.name,
-                    onOpen = {
-                        val live = (status as? VpnStatus.Connected)?.node
-                        if (live != null && live != node.name) {
-                            repo.markSelected(node.name)
-                            switchingNode = node.name
-                            context.switchVpnNode(node.name)
-                            repo.postNotice("正在切换到 ${node.displayName}")
-                        } else {
-                            onOpenNode(node.name)
-                        }
-                    },
-                    onLongPress = { onOpenNode(node.name) },
-                    onFavorite = { repo.toggleFavorite(node.name) },
-                    onMeasure = { scope.launch { repo.measure(node.name) } },
-                    modifier = Modifier.enterUp(index),
-                )
-            }
         }
 
-        item(key = "tail") {
-            Spacer(modifier = Modifier.height(32.dp))
+        if (subscriptionOpen) {
+            NodeSubscriptionSheet(repo = repo, onDismiss = { subscriptionOpen = false })
         }
-    }
-}
-
-@Composable
-private fun HomeHeader(
-    testing: Boolean,
-    onRefresh: () -> Unit,
-    onTest: () -> Unit,
-) {
-    val t = LocalTokens.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = "精灵VPN",
-            style = TextStyle(fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = t.textPrimary),
-            modifier = Modifier.weight(1f),
-        )
-        DarkIconButton(
-            icon = RioluIcons.refresh,
-            description = "刷新",
-            tint = t.textSecondary,
-            onClick = onRefresh,
-        )
-        DarkIconButton(
-            icon = RioluIcons.speed,
-            description = "测速",
-            tint = if (testing) t.progressColor else t.textSecondary,
-            onClick = onTest,
-        )
     }
 }
 
@@ -481,13 +484,22 @@ private fun ConnectButton(
     }
 }
 
-/** 套餐余量：剩余流量、已用比例、套餐名与到期时间，数据与门户保持同步 */
+/**
+ * 套餐余量：剩余流量、已用比例、套餐名与到期时间。
+ *
+ * 卡片同时承担同步入口：右上「同步」一次刷新套餐与节点订阅，
+ * 底部一行只放订阅状态，点整行才进地址与凭证详情。
+ */
 @Composable
 private fun PlanCard(
     user: UserSummary?,
     refreshing: Boolean,
     updatedAt: Long,
-    onRefresh: () -> Unit,
+    syncing: Boolean,
+    nodeCount: Int,
+    subscribedAt: Long,
+    onSync: () -> Unit,
+    onOpenSubscription: () -> Unit,
 ) {
     val t = LocalTokens.current
     val used = user?.usedGb.toTrafficGb()
@@ -496,6 +508,7 @@ private fun PlanCard(
     val remaining = if (known) (total!! - used!!).coerceAtLeast(0.0) else null
     val fraction = if (known) (used!! / total!!).coerceIn(0.0, 1.0).toFloat() else 0f
     val low = known && remaining != null && remaining / total!! < 0.1
+    val working = syncing || refreshing
 
     Column(
         modifier = Modifier
@@ -510,13 +523,7 @@ private fun PlanCard(
                 style = TextStyle(fontSize = 13.sp, color = t.textSecondary),
                 modifier = Modifier.weight(1f),
             )
-            DarkIconButton(
-                icon = RioluIcons.refresh,
-                description = "刷新套餐余量",
-                tint = if (refreshing) t.progressColor else t.textSecondary,
-                onClick = onRefresh,
-                size = 32.dp,
-            )
+            SyncChip(working = working, onClick = onSync)
         }
         Spacer(modifier = Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.Bottom) {
@@ -561,6 +568,70 @@ private fun PlanCard(
             style = TextStyle(fontSize = 12.sp, color = t.textTertiary),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+        )
+
+        Spacer(modifier = Modifier.height(14.dp))
+        HorizontalDivider(color = t.divider, thickness = 1.dp)
+        Spacer(modifier = Modifier.height(12.dp))
+
+        val subscriptionInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(
+                    interactionSource = subscriptionInteraction,
+                    indication = null,
+                    onClick = onOpenSubscription,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "节点订阅",
+                    style = TextStyle(fontSize = 13.sp, color = t.textPrimary),
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = when {
+                        nodeCount == 0 -> "还没拉取"
+                        subscribedAt > 0L -> "$nodeCount 个 · ${relativeTime(subscribedAt)}更新"
+                        else -> "$nodeCount 个"
+                    },
+                    style = TextStyle(fontSize = 12.sp, color = t.textTertiary),
+                )
+            }
+            Icon(
+                imageVector = RioluIcons.chevronRight,
+                contentDescription = null,
+                tint = t.textTertiary,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+/** 同步胶囊：文字随状态变，不做旋转图标，避免整卡注意力被吸走 */
+@Composable
+private fun SyncChip(working: Boolean, onClick: () -> Unit) {
+    val t = LocalTokens.current
+    Box(
+        modifier = Modifier
+            .height(28.dp)
+            .clip(CircleShape)
+            .border(1.dp, if (working) t.divider else t.borderStrong, CircleShape)
+            .clickable(
+                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                indication = null,
+                enabled = !working,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (working) "同步中" else "同步",
+            style = TextStyle(fontSize = 12.sp, color = if (working) t.textTertiary else t.textPrimary),
         )
     }
 }

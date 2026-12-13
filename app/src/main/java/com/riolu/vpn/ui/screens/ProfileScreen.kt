@@ -40,6 +40,7 @@ import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluNavRow
 import com.riolu.vpn.ui.components.RioluTag
+import com.riolu.vpn.ui.components.ScreenHeader
 import com.riolu.vpn.ui.components.SectionTitle
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.screens.profile.AccountScreen
@@ -48,6 +49,7 @@ import com.riolu.vpn.ui.screens.profile.KernelScreen
 import com.riolu.vpn.ui.screens.profile.LineSheet
 import com.riolu.vpn.ui.screens.profile.LogsScreen
 import com.riolu.vpn.ui.screens.profile.PermissionsScreen
+import com.riolu.vpn.ui.screens.profile.UpdateScreen
 import com.riolu.vpn.ui.screens.profile.ProfilePage
 import com.riolu.vpn.ui.screens.profile.expiryText
 import com.riolu.vpn.ui.screens.profile.kernelStatusText
@@ -59,6 +61,8 @@ import com.riolu.vpn.ui.theme.RioluType
 import com.riolu.vpn.ui.theme.summary
 import com.riolu.vpn.ui.theme.ThemeMode
 import com.riolu.vpn.ui.theme.dangerColor
+import com.riolu.vpn.ui.theme.successColor
+import com.riolu.vpn.ui.theme.warningColor
 import kotlinx.coroutines.launch
 
 /**
@@ -74,6 +78,8 @@ fun ProfileScreen(
     val nodes by repo.nodes.collectAsState()
     val kernelStatus by repo.kernelStatus.collectAsState()
     val lineName by repo.lineName.collectAsState()
+    val appUpdate by repo.appUpdate.collectAsState()
+    val appReleases by repo.appReleases.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val t = LocalTokens.current
@@ -100,157 +106,167 @@ fun ProfileScreen(
                 onAppearance = onAppearance,
                 onBack = { page = null },
             )
+            ProfilePage.Update -> UpdateScreen(repo = repo, onBack = { page = null })
             ProfilePage.Logs -> LogsScreen(onBack = { page = null })
         }
         return
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = RioluSpace.sm),
-    ) {
-        Row(
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 顶栏固定，滚动只发生在下面的内容区
+        ScreenHeader(
+            title = "我的",
+            actions = {
+                RioluIconButton(
+                    icon = RioluIcons.refresh,
+                    contentDescription = "刷新",
+                    onClick = {
+                        scope.launch { repo.refreshUser() }
+                        needsPermission = AppPermissions.missing(context) != null
+                    },
+                )
+            },
+        )
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = RioluSpace.xs),
-            verticalAlignment = Alignment.CenterVertically,
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = RioluSpace.sm),
         ) {
-            Text(
-                text = "我的",
-                style = RioluType.title,
-                color = t.textPrimary,
-                modifier = Modifier.weight(1f),
-            )
-            RioluIconButton(
-                icon = RioluIcons.refresh,
-                contentDescription = "刷新",
-                onClick = {
-                    scope.launch { repo.refreshUser() }
-                    needsPermission = AppPermissions.missing(context) != null
-                },
-            )
-        }
-
-        // 账号摘要：整卡可点，进入账号与套餐页
-        val accountInteraction = remember { MutableInteractionSource() }
-        RioluCard(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(interactionSource = accountInteraction, indication = null) {
-                    page = ProfilePage.Account.name
-                },
-        ) {
-            Column(modifier = Modifier.padding(RioluSpace.md)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = user?.email ?: "未登录",
-                        style = RioluType.headline,
-                        color = t.textPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = "查看 ›",
-                        style = RioluType.captionLarge,
-                        color = t.textTertiary,
-                    )
-                }
-                Spacer(modifier = Modifier.height(RioluSpace.xs))
-                Row {
-                    RioluTag(text = user?.plan?.takeIf { it.isNotBlank() } ?: "未订阅")
-                }
-                Spacer(modifier = Modifier.height(RioluSpace.md))
-                if (fraction != null) {
-                    LinearProgressIndicator(
-                        progress = { fraction },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = t.textPrimary,
-                        trackColor = t.bgFill,
-                    )
+            // 账号摘要：整卡可点，进入账号与套餐页
+            val accountInteraction = remember { MutableInteractionSource() }
+            RioluCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(interactionSource = accountInteraction, indication = null) {
+                        page = ProfilePage.Account.name
+                    },
+            ) {
+                Column(modifier = Modifier.padding(RioluSpace.md)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = user?.email ?: "未登录",
+                            style = RioluType.headline,
+                            color = t.textPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "查看 ›",
+                            style = RioluType.captionLarge,
+                            color = t.textTertiary,
+                        )
+                    }
                     Spacer(modifier = Modifier.height(RioluSpace.xs))
+                    Row {
+                        RioluTag(text = user?.plan?.takeIf { it.isNotBlank() } ?: "未订阅")
+                    }
+                    Spacer(modifier = Modifier.height(RioluSpace.md))
+                    if (fraction != null) {
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = t.textPrimary,
+                            trackColor = t.bgFill,
+                        )
+                        Spacer(modifier = Modifier.height(RioluSpace.xs))
+                    }
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = user.trafficText(),
+                            style = RioluType.captionLarge,
+                            color = t.textSecondary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "到期 ${expiryText(user)}",
+                            style = RioluType.captionLarge,
+                            color = t.textSecondary,
+                        )
+                    }
                 }
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = user.trafficText(),
-                        style = RioluType.captionLarge,
-                        color = t.textSecondary,
-                        modifier = Modifier.weight(1f),
+            }
+
+            Spacer(modifier = Modifier.height(RioluSpace.lg))
+            SectionTitle(text = "应用设置")
+            Spacer(modifier = Modifier.height(RioluSpace.xs))
+            RioluCard(modifier = Modifier.fillMaxWidth()) {
+                Column {
+                    RioluNavRow(
+                        title = "线路",
+                        value = lineName,
+                        onClick = { lineSheetOpen = true },
                     )
-                    Text(
-                        text = "到期 ${expiryText(user)}",
-                        style = RioluType.captionLarge,
-                        color = t.textSecondary,
+                    RioluDivider()
+                    RioluNavRow(
+                        title = "内核组件",
+                        value = kernelStatusText(kernelStatus),
+                        onClick = { page = ProfilePage.Kernel.name },
+                    )
+                    RioluDivider()
+                    RioluNavRow(
+                        title = "权限管理",
+                        value = if (needsPermission) "有项待开启" else "全部已开启",
+                        valueColor = if (needsPermission) t.dangerColor else null,
+                        onClick = { page = ProfilePage.Permissions.name },
+                    )
+                    RioluDivider()
+                    RioluNavRow(
+                        title = "主题",
+                        value = appearance.summary(),
+                        onClick = { page = ProfilePage.Appearance.name },
+                    )
+                    RioluDivider()
+                    RioluNavRow(
+                        title = "运行日志",
+                        subtitle = RioluLogger.currentStore()?.currentDir()?.absolutePath ?: "应用专属目录",
+                        onClick = { page = ProfilePage.Logs.name },
                     )
                 }
             }
-        }
 
-        Spacer(modifier = Modifier.height(RioluSpace.lg))
-        SectionTitle(text = "应用设置")
-        Spacer(modifier = Modifier.height(RioluSpace.xs))
-        RioluCard(modifier = Modifier.fillMaxWidth()) {
-            Column {
-                RioluNavRow(
-                    title = "线路",
-                    value = lineName,
-                    onClick = { lineSheetOpen = true },
-                )
-                RioluDivider()
-                RioluNavRow(
-                    title = "内核组件",
-                    value = kernelStatusText(kernelStatus),
-                    onClick = { page = ProfilePage.Kernel.name },
-                )
-                RioluDivider()
-                RioluNavRow(
-                    title = "权限管理",
-                    value = if (needsPermission) "有项待开启" else "全部已开启",
-                    valueColor = if (needsPermission) t.dangerColor else null,
-                    onClick = { page = ProfilePage.Permissions.name },
-                )
-                RioluDivider()
-                RioluNavRow(
-                    title = "主题",
-                    value = appearance.summary(),
-                    onClick = { page = ProfilePage.Appearance.name },
-                )
-                RioluDivider()
-                RioluNavRow(
-                    title = "运行日志",
-                    subtitle = RioluLogger.currentStore()?.currentDir()?.absolutePath ?: "应用专属目录",
-                    onClick = { page = ProfilePage.Logs.name },
-                )
+            Spacer(modifier = Modifier.height(RioluSpace.lg))
+            SectionTitle(text = "关于")
+            Spacer(modifier = Modifier.height(RioluSpace.xs))
+            RioluCard(modifier = Modifier.fillMaxWidth()) {
+                Column {
+                    RioluNavRow(
+                        title = "软件更新",
+                        value = when {
+                            appUpdate != null -> "有新版 ${appUpdate!!.version}"
+                            appReleases.isEmpty() -> "点开检查"
+                            else -> "已是最新"
+                        },
+                        valueColor = when {
+                            appUpdate != null -> t.warningColor
+                            appReleases.isEmpty() -> t.textTertiary
+                            else -> t.successColor
+                        },
+                        onClick = { page = ProfilePage.Update.name },
+                    )
+                    RioluDivider()
+                    RioluNavRow(title = "版本", value = BuildConfig.VERSION_NAME)
+                    RioluDivider()
+                    RioluNavRow(title = "节点数量", value = "${nodes.size} 个")
+                }
             }
+
+            Spacer(modifier = Modifier.height(RioluSpace.lg))
+            RioluButton(
+                text = "退出登录",
+                onClick = { repo.logout() },
+                modifier = Modifier.fillMaxWidth(),
+                style = RioluButtonStyle.Outline,
+            )
+
+            Spacer(modifier = Modifier.height(RioluSpace.sm))
+            Text(
+                text = "构建 ${BuildConfig.BUILD_STAMP}",
+                style = RioluType.footnote,
+                color = t.textTertiary,
+            )
+
+            Spacer(modifier = Modifier.height(RioluSpace.xl + LocalBarReserve.current))
         }
-
-        Spacer(modifier = Modifier.height(RioluSpace.lg))
-        SectionTitle(text = "关于")
-        Spacer(modifier = Modifier.height(RioluSpace.xs))
-        RioluCard(modifier = Modifier.fillMaxWidth()) {
-            Column {
-                RioluNavRow(title = "版本", value = BuildConfig.VERSION_NAME)
-                RioluDivider()
-                RioluNavRow(title = "节点数量", value = "${nodes.size} 个")
-            }
-        }
-
-        Spacer(modifier = Modifier.height(RioluSpace.lg))
-        RioluButton(
-            text = "退出登录",
-            onClick = { repo.logout() },
-            modifier = Modifier.fillMaxWidth(),
-            style = RioluButtonStyle.Outline,
-        )
-
-        Spacer(modifier = Modifier.height(RioluSpace.sm))
-        Text(
-            text = "构建 ${BuildConfig.BUILD_STAMP}",
-            style = RioluType.footnote,
-            color = t.textTertiary,
-        )
-
-        Spacer(modifier = Modifier.height(RioluSpace.xl + LocalBarReserve.current))
     }
 
     if (lineSheetOpen) {

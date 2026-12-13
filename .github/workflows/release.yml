@@ -33,6 +33,16 @@ jobs:
           sdkmanager "platform-tools" "build-tools;36.0.0" || true
           sdkmanager "platforms;android-37" || true
 
+      - name: 核对版本号
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          NAME=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          echo "tag=$TAG versionName=$NAME"
+          if [ "$TAG" != "$NAME" ]; then
+            echo "::error::tag 与 versionName 不一致，先把版本号改成 $TAG"
+            exit 1
+          fi
+
       - name: 写入签名凭据
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -52,9 +62,89 @@ jobs:
       - name: 构建正式包
         run: ./gradlew :app:assembleRelease
 
+      - name: 整理发布说明
+        run: |
+          mkdir -p build/notes
+          if [ -f CHANGELOG.md ]; then
+            awk -v tag="$GITHUB_REF_NAME" '
+              $0 ~ "^## "tag"[[:space:]]*$" {inside=1; next}
+              inside && /^## / {exit}
+              inside {print}
+            ' CHANGELOG.md > build/notes/body.md
+          fi
+          if [ ! -s build/notes/body.md ]; then
+            printf '本轮更新见提交记录。\n' > build/notes/body.md
+          fi
+          cat build/notes/body.md
+
+      - name: 生成版本清单
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          apk = "app/build/outputs/apk/release/app-release.apk"
+          size = os.path.getsize(apk)
+          digest = hashlib.sha256()
+          with open(apk, "rb") as handle:
+              for chunk in iter(lambda: handle.read(1 << 20), b""):
+                  digest.update(chunk)
+
+          sections = []
+          current = None
+          if os.path.exists("CHANGELOG.md"):
+              for line in open("CHANGELOG.md", encoding="utf-8"):
+                  line = line.rstrip("\n")
+                  heading = re.match(r"^##\s+(\S+)\s*$", line)
+                  if heading:
+                      current = {"tag": heading.group(1), "notes": []}
+                      sections.append(current)
+                      continue
+                  if re.match(r"^#\s", line):
+                      current = None
+                      continue
+                  if current is not None:
+                      current["notes"].append(line)
+
+          releases = []
+          for section in sections:
+              notes = list(section["notes"])
+              while notes and not notes[0].strip():
+                  notes.pop(0)
+              while notes and not notes[-1].strip():
+                  notes.pop()
+              item = {
+                  "tag_name": section["tag"],
+                  "name": section["tag"],
+                  "notes": notes,
+                  "apkUrl": "https://github.com/%s/releases/download/%s/app-release.apk" % (repo, section["tag"]),
+              }
+              if section["tag"] == tag:
+                  item["apkSize"] = size
+                  item["apkSha256"] = digest.hexdigest()
+              releases.append(item)
+
+          if not any(item["tag_name"] == tag for item in releases):
+              releases.insert(0, {
+                  "tag_name": tag,
+                  "name": tag,
+                  "notes": [],
+                  "apkSize": size,
+                  "apkSha256": digest.hexdigest(),
+                  "apkUrl": "https://github.com/%s/releases/download/%s/app-release.apk" % (repo, tag),
+              })
+
+          with open("build/notes/version.json", "w", encoding="utf-8") as handle:
+              json.dump({"releases": releases}, handle, ensure_ascii=False, indent=2)
+          print("版本清单：%s，%d 条" % (tag, len(releases)))
+          PY
+
       - name: 发布到 Release
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/release/*.apk
+          files: |
+            app/build/outputs/apk/release/*.apk
+            build/notes/version.json
+          body_path: build/notes/body.md
           prerelease: ${{ contains(github.ref_name, '-rc') }}
-          generate_release_notes: true

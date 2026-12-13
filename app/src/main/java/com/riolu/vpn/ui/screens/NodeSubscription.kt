@@ -33,77 +33,14 @@ import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluInfoRow
 import com.riolu.vpn.ui.components.RioluCard
+import com.riolu.vpn.ui.absoluteTime
 import com.riolu.vpn.ui.maskSubscriptionUrl
+import com.riolu.vpn.ui.relativeTime
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluShape
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-
-/**
- * 节点列表上方的订阅条：一句话说明这份列表从哪来、什么时候拉的，
- * 右侧「更新」是最常用的动作，点整条才进地址详情。
- */
-@Composable
-internal fun SubscriptionStrip(
-    repo: Repository,
-    onOpen: () -> Unit,
-) {
-    val t = LocalTokens.current
-    val nodes by repo.nodes.collectAsState()
-    val subscribedAt by repo.subscribedAt.collectAsState()
-    val busy by repo.busy.collectAsState()
-    val scope = rememberCoroutineScope()
-    val interaction = remember { MutableInteractionSource() }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp)
-            .clip(RioluShape.card)
-            .background(t.bgFill)
-            .clickable(interactionSource = interaction, indication = null, onClick = onOpen)
-            .padding(horizontal = RioluSpace.sm, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = if (subscribedAt > 0L) "订阅 · ${relativeTime(subscribedAt)}更新" else "订阅 · 尚未拉取",
-                style = RioluType.captionLarge,
-                color = t.textPrimary,
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = "${nodes.size} 个节点 · 地址与凭证",
-                style = RioluType.caption,
-                color = t.textTertiary,
-            )
-        }
-        Spacer(modifier = Modifier.width(RioluSpace.xs))
-        Box(
-            modifier = Modifier
-                .clip(RioluShape.pill)
-                .background(t.bgSurface)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    enabled = !busy,
-                ) {
-                    scope.launch { repo.updateSubscription() }
-                }
-                .padding(horizontal = RioluSpace.sm, vertical = 6.dp),
-        ) {
-            Text(
-                text = if (busy) "更新中…" else "更新订阅",
-                style = RioluType.captionLarge,
-                color = if (busy) t.textTertiary else t.textPrimary,
-            )
-        }
-    }
-}
 
 /** 订阅详情弹层：地址（掩码）、节点数、上次更新时间，复制与更新都收在这里 */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -197,16 +134,3 @@ internal fun NodeSubscriptionSheet(repo: Repository, onDismiss: () -> Unit) {
     }
 }
 
-/** 相对时间：刚刚、12 分钟前、3 小时前、2 天前 */
-private fun relativeTime(millis: Long): String {
-    val delta = System.currentTimeMillis() - millis
-    return when {
-        delta < 60_000L -> "刚刚"
-        delta < 3_600_000L -> "${delta / 60_000L} 分钟前"
-        delta < 86_400_000L -> "${delta / 3_600_000L} 小时前"
-        else -> "${delta / 86_400_000L} 天前"
-    }
-}
-
-private fun absoluteTime(millis: Long): String =
-    SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(millis))
