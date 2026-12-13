@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="canvas">#FAF6F0</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="ink">#2B2724</color>
+    <color name="muted">#9C948C</color>
+    <color name="line">#EDE5DC</color>
+    <color name="primary">#B5734F</color>
+    <color name="soft">#F3DCD2</color>
+    <color name="success">#7C8F6B</color>
+    <color name="ic_launcher_background">#F5F6F8</color>
+</resources>

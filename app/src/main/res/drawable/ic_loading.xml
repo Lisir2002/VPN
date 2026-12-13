@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    加载插画：手绘感的小茶杯与两缕热气。
+    细线条、单色（ink）加一点 soft 粉，描边 1.5dp、圆角端点。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="120dp"
+    android:height="120dp"
+    android:viewportWidth="120"
+    android:viewportHeight="120">
+
+    <!-- 一点 soft 粉：衬在杯身后面的圆 -->
+    <path
+        android:fillColor="@color/soft"
+        android:pathData="M60,66 m-30,0 a30,30 0 1,0 60,0 a30,30 0 1,0 -60,0" />
+
+    <!-- 杯身 -->
+    <path
+        android:pathData="M36,62 L38.6,82.4 C39,84.6 40.8,86 43,86 L69,86 C71.2,86 73,84.6 73.4,82.4 L76,62"
+        android:strokeColor="@color/ink"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- 杯口 -->
+    <path
+        android:pathData="M33,62 L79,62"
+        android:strokeColor="@color/ink"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round" />
+
+    <!-- 杯把 -->
+    <path
+        android:pathData="M76,67 C85.5,67 85.5,79 75.2,79"
+        android:strokeColor="@color/ink"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round" />
+
+    <!-- 杯托 -->
+    <path
+        android:pathData="M31,92 L81,92"
+        android:strokeColor="@color/muted"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round" />
+
+    <!-- 两缕热气 -->
+    <path
+        android:pathData="M50,50 C47.5,45.5 52.5,42 50,37.5"
+        android:strokeColor="@color/muted"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M62,50 C59.5,45.5 64.5,42 62,37.5"
+        android:strokeColor="@color/muted"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round" />
+</vector>

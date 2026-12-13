@@ -1,0 +1,280 @@
+package com.riolu.vpn.vpn
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.VpnService
+import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import com.riolu.vpn.MainActivity
+import com.riolu.vpn.R
+import com.riolu.vpn.RioluApp
+import com.riolu.vpn.data.VpnStatus
+import com.riolu.vpn.log.RioluLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import okhttp3.WebSocket
+
+/**
+ * 隧道服务。
+ *
+ * 路由与地址由 VpnService 建立，描述符交给内核接管；
+ * 本应用自身排除在隧道之外，否则内核出站连接会绕回隧道形成回环。
+ * 连接期间以常驻通知驻留前台，避免系统后台管控回收隧道。
+ */
+class RioluVpnService : VpnService() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var logSocket: WebSocket? = null
+
+    /** 交给内核的隧道描述符，用于确认系统建的网卡是否还活着 */
+    private var tunnelFd: Int? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_CONNECT -> connect(intent.getStringExtra(EXTRA_NODE))
+            ACTION_SWITCH -> switchNode(intent.getStringExtra(EXTRA_NODE))
+            ACTION_DISCONNECT -> {
+                RioluLogger.i("VpnService", "收到断开指令")
+                disconnect("收到断开指令")
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onRevoke() {
+        // 系统收回隧道使用权：用户撤销授权、其他应用接管、或隧道接口失效
+        RioluLogger.w(
+            "VpnService",
+            "系统收回了隧道：内核${if (CoreManager.running()) "仍在运行" else "已退出"}",
+        )
+        disconnect("系统收回隧道")
+    }
+
+    override fun onDestroy() {
+        RioluLogger.i("VpnService", "服务销毁")
+        logSocket?.cancel()
+        logSocket = null
+        CoreManager.stop()
+        // 服务被系统回收时界面可能还停在「已连接」，这里让状态如实回落
+        status.value = VpnStatus.Disconnected
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun connect(node: String?) {
+        if (status.value is VpnStatus.Connecting || status.value is VpnStatus.Connected) return
+        RioluLogger.i("VpnService", "发起隧道连接，节点 ${node ?: "默认"}")
+        status.value = VpnStatus.Connecting
+        scope.launch {
+            val container = (applicationContext as RioluApp).container
+            if (!CoreManager.ensureConfig(applicationContext, container.portal)) {
+                status.value = VpnStatus.Failed("订阅获取失败，请检查网络")
+                return@launch
+            }
+            val descriptor = runCatching { establish() }.getOrNull()
+            if (descriptor == null) {
+                status.value = VpnStatus.Failed("无法建立隧道，请确认已授予 VPN 权限")
+                return@launch
+            }
+            startForegroundNotification(node)
+            // 描述符的所有权随 detachFd 转移给内核，由内核在关闭时释放
+            val fd = descriptor.detachFd()
+            tunnelFd = fd
+            RioluLogger.i("VpnService", "隧道描述符 $fd 初始状态：${NativeWorkDir.inspectFd(fd)}")
+            val started = CoreManager.start(applicationContext, container.secretStore, fd)
+            if (!started.ok) {
+                runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+                status.value = VpnStatus.Failed("内核启动失败：${started.error ?: "未知原因"}")
+                return@launch
+            }
+            if (!node.isNullOrBlank()) {
+                container.coreApi.select(CoreManager.GROUP, node)
+            }
+            watchCoreLogs()
+            status.value = VpnStatus.Connected(node.orEmpty())
+            watchTunnel()
+        }
+    }
+
+    /**
+     * 连接期间换节点：只改内核代理组的选中项，隧道与网卡保持不动。
+     * 内核对新连接立即生效，已有的长连接会自然重连，用户不需要先断开。
+     */
+    private fun switchNode(node: String?) {
+        if (node.isNullOrBlank()) return
+        val current = status.value
+        if (current !is VpnStatus.Connected) {
+            RioluLogger.w("VpnService", "未连接时收到切换指令，忽略：$node")
+            return
+        }
+        if (current.node == node) return
+        RioluLogger.i("VpnService", "热切换节点：${current.node} → $node")
+        scope.launch {
+            val api = (applicationContext as RioluApp).container.coreApi
+            val ok = api.select(CoreManager.GROUP, node)
+            if (!ok) {
+                RioluLogger.w("VpnService", "节点切换失败，保留原连接：$node")
+                return@launch
+            }
+            status.value = VpnStatus.Connected(node)
+            startForegroundNotification(node)
+        }
+    }
+
+    /** 常驻通知：隧道期间驻留前台，提示用户 VPN 正在运行 */
+    private fun startForegroundNotification(node: String?) {
+        runCatching {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    "隧道状态",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply { setShowBadge(false) },
+            )
+            val contentIntent = PendingIntent.getActivity(
+                this,
+                0,
+                Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notification = Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_tunnel)
+                .setContentTitle("精灵VPN")
+                .setContentText(if (node.isNullOrBlank()) "隧道已连接" else "隧道已连接 · $node")
+                .setContentIntent(contentIntent)
+                .setOngoing(true)
+                .build()
+            // 带类型的重载在高版本系统上才存在，低版本退回普通前台服务
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        }.onFailure {
+            RioluLogger.e("VpnService", "驻留前台失败", it)
+        }
+    }
+
+    /** 把内核运行日志转存到应用日志，隧道出问题时能直接看到内核说了什么 */
+    private fun watchCoreLogs() {
+        val api = (applicationContext as RioluApp).container.coreApi
+        logSocket?.cancel()
+        logSocket = api.logs { line -> RioluLogger.i("core", line) }
+        scope.launch {
+            // 订阅里把日志级别关掉的话内核不会产生日志，运行期临时调到 info
+            val level = api.logLevel()
+            RioluLogger.i("VpnService", "内核日志级别：${level ?: "读取失败"}")
+            if (level != null && level != "info" && level != "debug") {
+                if (api.setLogLevel("info")) {
+                    RioluLogger.i("VpnService", "内核日志级别已临时调到 info")
+                }
+            }
+            RioluLogger.i("VpnService", "启动时内核隧道配置快照：${api.tunState() ?: "读取失败"}")
+        }
+    }
+
+    /**
+     * 连接后盯着隧道两侧的体征。
+     *
+     * 系统建的虚拟网卡必须有内核持续读写，否则会被系统判定为失效而回收，
+     * 状态栏的 VPN 标志会一闪而过。这里分别记录：
+     * 描述符是否还有效、内核是否还在运行、内核是否真的开了隧道监听。
+     * 只在状态变化时写日志，避免刷屏。
+     */
+    private fun watchTunnel() {
+        val api = (applicationContext as RioluApp).container.coreApi
+        scope.launch {
+            var lastAlive = true
+            var lastFd: String? = null
+            var lastTun: String? = null
+            var tick = 0
+            while (status.value is VpnStatus.Connected) {
+                delay(2000)
+                val alive = CoreManager.running()
+                if (alive != lastAlive) {
+                    RioluLogger.w("VpnService", if (alive) "内核恢复运行" else "内核在连接后退出")
+                    lastAlive = alive
+                }
+                tunnelFd?.let { fd ->
+                    val target = NativeWorkDir.inspectFd(fd)
+                    if (target != lastFd) {
+                        RioluLogger.i("VpnService", "隧道描述符 $fd 状态：$target")
+                        lastFd = target
+                    }
+                }
+                tick++
+                if (tick % 3 == 1) {
+                    val desc = api.tunState()?.let {
+                        "enable=${it.enable} fd=${it.fileDescriptor} stack=${it.stack} device=${it.device}"
+                    } ?: "读取失败"
+                    if (desc != lastTun) {
+                        RioluLogger.i("VpnService", "内核隧道配置快照：$desc")
+                        lastTun = desc
+                    }
+                }
+            }
+        }
+    }
+
+    private fun disconnect(reason: String) {
+        RioluLogger.i("VpnService", "断开隧道（$reason）")
+        logSocket?.cancel()
+        logSocket = null
+        scope.launch {
+            CoreManager.stop()
+            status.value = VpnStatus.Disconnected
+            // 只撤掉前台通知，服务本身保留，避免销毁与立刻重连相互踩踏
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        }
+    }
+
+    private fun establish(): ParcelFileDescriptor? {
+        val builder = Builder()
+            .setSession("精灵VPN")
+            .setMtu(TUN_MTU)
+            .addAddress(TUN_IPV4, 30)
+            .addAddress(TUN_IPV6, 126)
+            .addRoute("0.0.0.0", 0)
+            .addRoute("::", 0)
+            .addDnsServer("8.8.8.8")
+            .addDisallowedApplication(packageName)
+        return builder.establish()
+    }
+
+    companion object {
+        const val ACTION_CONNECT = "com.riolu.vpn.action.CONNECT"
+        const val ACTION_SWITCH = "com.riolu.vpn.action.SWITCH"
+        const val ACTION_DISCONNECT = "com.riolu.vpn.action.DISCONNECT"
+        const val EXTRA_NODE = "node"
+
+        private const val CHANNEL_ID = "tunnel_status"
+        private const val NOTIFICATION_ID = 1
+
+        private const val TUN_IPV4 = "172.19.0.1"
+        private const val TUN_IPV6 = "fdfe:dcba:9876::1"
+
+        /** 与内核运行配置里的隧道段保持一致 */
+        private const val TUN_MTU = 1280
+
+        private val status = MutableStateFlow<VpnStatus>(VpnStatus.Disconnected)
+        val statusFlow = status.asStateFlow()
+    }
+}

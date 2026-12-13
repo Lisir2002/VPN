@@ -1,0 +1,133 @@
+package com.riolu.vpn.ui.screens
+
+import com.riolu.vpn.ui.components.LocalBarReserve
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.riolu.vpn.data.FlowRecord
+import com.riolu.vpn.data.Repository
+import com.riolu.vpn.data.trafficText
+import com.riolu.vpn.ui.components.RioluCard
+import com.riolu.vpn.ui.components.RioluDivider
+import com.riolu.vpn.ui.components.RioluEmptyState
+import com.riolu.vpn.ui.components.RioluInfoRow
+import com.riolu.vpn.ui.components.RioluMetric
+import com.riolu.vpn.ui.components.SectionTitle
+import com.riolu.vpn.ui.enterUp
+import com.riolu.vpn.ui.icons.RioluIcons
+import com.riolu.vpn.ui.theme.LocalTokens
+import com.riolu.vpn.ui.theme.RioluSpace
+import com.riolu.vpn.ui.theme.RioluType
+
+/**
+ * 使用：用量合计与流量明细。
+ *
+ * 订阅的更新与地址归节点页管，这里只回答「用了多少流量」。
+ * 整页只有一条滚动容器，内容铺到屏幕底部，底栏背后始终有可折射的画面。
+ */
+@Composable
+fun SubscriptionScreen(repo: Repository) {
+    val records by repo.flowRecords.collectAsState()
+    val user by repo.user.collectAsState()
+    val t = LocalTokens.current
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(t.bgBase),
+        contentPadding = PaddingValues(
+            start = 20.dp,
+            end = 20.dp,
+            top = 16.dp,
+            bottom = 16.dp + LocalBarReserve.current,
+        ),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        item(key = "header") {
+            Text(
+                text = "使用",
+                style = TextStyle(
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = t.textPrimary,
+                ),
+            )
+        }
+
+        item(key = "summary") {
+            RioluCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(RioluSpace.md)) {
+                    RioluInfoRow(label = "已用流量", value = user.trafficText())
+                    RioluDivider()
+                    RioluInfoRow(label = "流量记录", value = "${records.size} 条")
+                }
+            }
+        }
+
+        item(key = "detailTitle") {
+            SectionTitle(text = "流量明细")
+        }
+
+        if (records.isEmpty()) {
+            item(key = "empty") {
+                RioluEmptyState(
+                    title = "还没有流量记录",
+                    description = "连接并使用节点后，这里会显示每条扣费明细",
+                )
+            }
+        } else {
+            itemsIndexed(
+                items = records,
+                key = { index, record -> "${record.date}-$index" },
+            ) { index, record ->
+                FlowRecordCard(record = record, modifier = Modifier.enterUp(index))
+            }
+        }
+    }
+}
+
+/** 单条扣费明细：日期与上下行在左，合计在右 */
+@Composable
+private fun FlowRecordCard(record: FlowRecord, modifier: Modifier = Modifier) {
+    val t = LocalTokens.current
+    RioluCard(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.padding(horizontal = RioluSpace.md, vertical = RioluSpace.sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(text = record.date, style = RioluType.body, color = t.textPrimary)
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(RioluSpace.sm)) {
+                    RioluMetric(icon = RioluIcons.upload, text = record.upload)
+                    RioluMetric(icon = RioluIcons.download, text = record.download)
+                    Text(
+                        text = "${record.rate} 倍",
+                        style = RioluType.caption,
+                        color = t.textTertiary,
+                    )
+                }
+            }
+            Text(text = record.total, style = RioluType.label, color = t.textPrimary)
+        }
+    }
+}

@@ -1,0 +1,291 @@
+package com.riolu.vpn.ui
+
+import android.app.Activity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import com.riolu.vpn.R
+import com.riolu.vpn.data.AuthState
+import com.riolu.vpn.data.Repository
+import com.riolu.vpn.log.RioluLogger
+import com.riolu.vpn.system.AppPermissions
+import com.riolu.vpn.system.PermissionKind
+import com.riolu.vpn.ui.components.BarChrome
+import com.riolu.vpn.ui.components.GlassBarItem
+import com.riolu.vpn.ui.components.GlassBottomBar
+import com.riolu.vpn.ui.components.LocalBarChrome
+import com.riolu.vpn.ui.components.LocalBarReserve
+import com.riolu.vpn.ui.components.LocalBarReserve
+import com.riolu.vpn.ui.components.PermissionDialog
+import com.riolu.vpn.ui.components.RioluNotice
+import com.riolu.vpn.ui.components.rememberGlassBarTokens
+import com.riolu.vpn.ui.icons.RioluIcons
+import com.riolu.vpn.ui.screens.HomeScreen
+import com.riolu.vpn.ui.screens.LoginScreen
+import com.riolu.vpn.ui.screens.NodeDetailScreen
+import com.riolu.vpn.ui.screens.NodesScreen
+import com.riolu.vpn.ui.screens.ProfileScreen
+import com.riolu.vpn.ui.screens.SubscriptionScreen
+import com.riolu.vpn.ui.theme.Appearance
+import com.riolu.vpn.ui.theme.LocalAppFont
+import com.riolu.vpn.ui.theme.LocalFontScale
+import com.riolu.vpn.ui.theme.LocalTokens
+import com.riolu.vpn.ui.theme.RioluSpace
+import com.riolu.vpn.ui.theme.RioluType
+import com.riolu.vpn.ui.theme.rememberAppearance
+import com.riolu.vpn.ui.theme.resolveTokens
+import androidx.compose.runtime.CompositionLocalProvider
+import dev.chrisbanes.haze.hazeSource
+import dev.chrisbanes.haze.rememberHazeState
+import kotlinx.coroutines.delay
+
+/** 底部导航四栏 */
+enum class MainTab(val label: String, val icon: ImageVector) {
+    Home("首页", RioluIcons.home),
+    Nodes("节点", RioluIcons.nodes),
+    Subscription("使用", RioluIcons.subscription),
+    Profile("我的", RioluIcons.profile),
+}
+
+@Composable
+fun AppRoot(repo: Repository) {
+    val auth by repo.auth.collectAsState()
+    val (appearance, setAppearance) = rememberAppearance()
+    val tokens = appearance.resolveTokens()
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.context as? Activity)?.window ?: return@SideEffect
+        WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !tokens.isDark
+    }
+
+    val barTokens = rememberGlassBarTokens()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    // 滚动容器末尾留白：胶囊高度 + 与导航栏的间距 + 导航栏高度 + 一点呼吸
+    val barReserve = barTokens.barHeight + barTokens.bottomMargin + navBottom + 8.dp
+    CompositionLocalProvider(
+        LocalTokens provides tokens,
+        LocalAppFont provides appearance.font,
+        LocalFontScale provides appearance.scale,
+        LocalBarReserve provides barReserve,
+    ) {
+        when (auth) {
+            AuthState.Checking -> {
+                val hint by repo.startupHint.collectAsState()
+                LoadingScreen(hint = hint)
+            }
+            AuthState.LoggedOut -> LoginScreen(repo = repo)
+            AuthState.LoggedIn -> MainScaffold(
+                repo = repo,
+                appearance = appearance,
+                onAppearance = setAppearance,
+            )
+        }
+    }
+}
+
+@Composable
+private fun LoadingScreen(hint: String) {
+    val tokens = LocalTokens.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(tokens.bgBase),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Image(
+            painter = painterResource(R.drawable.ic_loading),
+            contentDescription = null,
+            modifier = Modifier.size(120.dp),
+        )
+        Spacer(modifier = Modifier.height(RioluSpace.sm))
+        Text(
+            text = hint,
+            style = RioluType.headline,
+            color = tokens.textPrimary,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(modifier = Modifier.height(RioluSpace.xs))
+        Text(
+            text = "线路不可用时自动切换，无需手动选择",
+            style = RioluType.captionLarge,
+            color = tokens.textSecondary,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun MainScaffold(
+    repo: Repository,
+    appearance: Appearance,
+    onAppearance: (Appearance) -> Unit,
+) {
+    var tab by rememberSaveable { mutableStateOf(MainTab.Home) }
+    var detailNode by rememberSaveable { mutableStateOf<String?>(null) }
+    val notice by repo.notice.collectAsState()
+    val context = LocalContext.current
+    val hazeState = rememberHazeState()
+    val tabs = MainTab.entries
+    val barItems = remember(tabs) { tabs.map { GlassBarItem(title = it.label, icon = it.icon) } }
+    var pendingPermission by remember { mutableStateOf<PermissionKind?>(null) }
+    val settingsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        // 从系统设置回来后重新解析日志目录，新授权立即生效
+        RioluLogger.currentStore()?.refreshDir()
+    }
+
+    LaunchedEffect(Unit) {
+        pendingPermission = AppPermissions.missing(context)
+    }
+
+    LaunchedEffect(notice) {
+        if (notice != null) {
+            delay(2600)
+            repo.clearNotice()
+        }
+    }
+
+    BackHandler(enabled = detailNode != null) {
+        detailNode = null
+    }
+
+    val tokens = LocalTokens.current
+    val barTokens = rememberGlassBarTokens()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val barChrome = remember { BarChrome() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(tokens.bgBase),
+    ) {
+        val detail = detailNode
+        if (detail != null) {
+            NodeDetailScreen(
+                node = detail,
+                repo = repo,
+                onBack = { detailNode = null },
+            )
+        } else {
+            Scaffold(containerColor = tokens.bgBase) { padding ->
+                // 内容铺到屏幕底部，底栏背后才有可模糊的画面；
+                // 末尾留白交给各页滚动容器按 LocalBarReserve 处理
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = padding.calculateTopPadding())
+                        .hazeSource(state = hazeState),
+                ) {
+                    CompositionLocalProvider(LocalBarChrome provides barChrome) {
+                        when (tab) {
+                            MainTab.Home -> HomeScreen(repo = repo, onOpenNode = { detailNode = it })
+                            MainTab.Nodes -> NodesScreen(repo = repo, onOpenNode = { detailNode = it })
+                            MainTab.Subscription -> SubscriptionScreen(repo = repo)
+                            MainTab.Profile -> ProfileScreen(
+                                repo = repo,
+                                appearance = appearance,
+                                onAppearance = onAppearance,
+                            )
+                        }
+                    }
+
+                    // 底栏画布分两段，都画在内容之上、底栏之下：
+                    // 下段从胶囊下沿到屏幕最底部是纯设计色，底栏最底部的取色不再受页面内容影响；
+                    // 上段盖在胶囊背后，由全透明渐浓，胶囊上半仍然透出内容并保留折射。
+                    // 底栏隐藏时画布一起撤掉，子页与弹层要能一直看到内容。
+                    if (!barChrome.hidden) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(barTokens.bottomMargin + navBottom)
+                                .background(tokens.bgBase),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .padding(bottom = barTokens.bottomMargin + navBottom)
+                                .height(barTokens.barHeight)
+                                .background(
+                                    Brush.verticalGradient(
+                                        0f to tokens.bgBase.copy(alpha = 0f),
+                                        0.45f to tokens.bgBase.copy(alpha = 0.18f),
+                                        1f to tokens.bgBase,
+                                    ),
+                                ),
+                        )
+                    }
+                }
+            }
+
+            if (!barChrome.hidden) {
+                GlassBottomBar(
+                    items = barItems,
+                    selectedIndex = tabs.indexOf(tab),
+                    onSelect = { tab = tabs[it] },
+                    hazeState = hazeState,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+            }
+        }
+
+        notice?.let { message ->
+            RioluNotice(
+                text = message,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 96.dp),
+            )
+        }
+
+        pendingPermission?.let { kind ->
+            PermissionDialog(
+                kind = kind,
+                onConfirm = {
+                    pendingPermission = null
+                    runCatching {
+                        settingsLauncher.launch(AppPermissions.settingsIntent(context, kind))
+                    }.onFailure { RioluLogger.e("Permission", "无法打开系统设置页", it) }
+                },
+                onDismiss = { pendingPermission = null },
+            )
+        }
+    }
+}

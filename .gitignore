@@ -1,0 +1,24 @@
+# 构建产物与本地缓存
+build/
+.gradle/
+.kotlin/
+*.apk
+*.aab
+
+# 本机环境
+local.properties
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# 签名凭据：只在本机与 CI 的密钥库里保存，不随代码分发
+keystore/
+keystore.properties
+*.jks
+*.keystore
+
+# 原始素材：字体与内核本体体积大，仓库里只保留已裁剪的子集与发布页上的压缩包
+fonts-original/
+kernel-original/

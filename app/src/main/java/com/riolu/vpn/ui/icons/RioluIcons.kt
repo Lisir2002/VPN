@@ -1,0 +1,384 @@
+package com.riolu.vpn.ui.icons
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathBuilder
+import androidx.compose.ui.graphics.vector.PathData
+import androidx.compose.ui.unit.dp
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * 全站自绘图标。
+ *
+ * 统一规格：24 视口、1.5 描边、圆角端点与连接、不填色。
+ * 颜色不写死在图标里，由使用处的 tint 决定。
+ */
+private const val StrokeWidth = 1.5f
+
+private fun lineIcon(name: String, build: PathBuilder.() -> Unit): ImageVector =
+    ImageVector.Builder(
+        name = name,
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        addPath(
+            pathData = PathData(build),
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = StrokeWidth,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        )
+    }.build()
+
+private fun PathBuilder.heartShape() {
+    moveTo(12f, 20f)
+    curveTo(4f, 14.5f, 2.5f, 9.5f, 5.5f, 6.8f)
+    curveTo(8f, 4.6f, 11f, 5.6f, 12f, 8f)
+    curveTo(13f, 5.6f, 16f, 4.6f, 18.5f, 6.8f)
+    curveTo(21.5f, 9.5f, 20f, 14.5f, 12f, 20f)
+    close()
+}
+
+/** 圆角矩形，四角用四分之一圆弧连接 */
+private fun PathBuilder.roundRect(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    radius: Float,
+) {
+    moveTo(left + radius, top)
+    lineTo(right - radius, top)
+    arcTo(radius, radius, 0f, false, true, right, top + radius)
+    lineTo(right, bottom - radius)
+    arcTo(radius, radius, 0f, false, true, right - radius, bottom)
+    lineTo(left + radius, bottom)
+    arcTo(radius, radius, 0f, false, true, left, bottom - radius)
+    lineTo(left, top + radius)
+    arcTo(radius, radius, 0f, false, true, left + radius, top)
+    close()
+}
+
+/** 圆：两段半圆弧拼成 */
+private fun PathBuilder.circle(cx: Float, cy: Float, radius: Float) {
+    moveTo(cx + radius, cy)
+    arcTo(radius, radius, 0f, false, true, cx - radius, cy)
+    arcTo(radius, radius, 0f, false, true, cx + radius, cy)
+    close()
+}
+
+/**
+ * 椭圆弧。角度按屏幕坐标计，起始角从 3 点钟方向起算，正方向为顺时针。
+ * 端点由圆心与角度算出，交给弧线指令按半径与方向连接。
+ */
+private fun PathBuilder.ellipseArc(
+    cx: Float,
+    cy: Float,
+    rx: Float,
+    ry: Float,
+    startDegrees: Float,
+    sweepDegrees: Float,
+) {
+    val start = Math.toRadians(startDegrees.toDouble())
+    val end = Math.toRadians((startDegrees + sweepDegrees).toDouble())
+    moveTo(
+        cx + rx * cos(start).toFloat(),
+        cy + ry * sin(start).toFloat(),
+    )
+    arcTo(
+        rx,
+        ry,
+        0f,
+        abs(sweepDegrees) > 180f,
+        sweepDegrees > 0f,
+        cx + rx * cos(end).toFloat(),
+        cy + ry * sin(end).toFloat(),
+    )
+}
+
+object RioluIcons {
+
+    val home = lineIcon("home") {
+        moveTo(3f, 10.5f)
+        lineTo(12f, 3.5f)
+        lineTo(21f, 10.5f)
+        moveTo(5.5f, 9.5f)
+        lineTo(5.5f, 20f)
+        lineTo(18.5f, 20f)
+        lineTo(18.5f, 9.5f)
+        moveTo(9.5f, 20f)
+        lineTo(9.5f, 14f)
+        lineTo(14.5f, 14f)
+        lineTo(14.5f, 20f)
+    }
+
+    val nodes = lineIcon("nodes") {
+        roundRect(3.5f, 4f, 20.5f, 10f, 2f)
+        roundRect(3.5f, 14f, 20.5f, 20f, 2f)
+        circle(7f, 7f, 0.8f)
+        circle(7f, 17f, 0.8f)
+        moveTo(11f, 7f)
+        lineTo(17f, 7f)
+        moveTo(11f, 17f)
+        lineTo(17f, 17f)
+    }
+
+    val subscription = lineIcon("subscription") {
+        roundRect(3.5f, 6f, 20.5f, 18f, 2.5f)
+        moveTo(9f, 6f)
+        lineTo(9f, 18f)
+        moveTo(12.5f, 10f)
+        lineTo(17f, 10f)
+        moveTo(12.5f, 14f)
+        lineTo(17f, 14f)
+    }
+
+    val profile = lineIcon("profile") {
+        circle(12f, 8.5f, 3.5f)
+        moveTo(4.5f, 20f)
+        curveTo(4.5f, 14.5f, 19.5f, 14.5f, 19.5f, 20f)
+    }
+
+    val refresh = lineIcon("refresh") {
+        ellipseArc(
+            cx = 12f,
+            cy = 12f,
+            rx = 7.5f,
+            ry = 7.5f,
+            startDegrees = -90f,
+            sweepDegrees = 300f,
+        )
+        moveTo(12f, 4.5f)
+        lineTo(15f, 2f)
+        moveTo(12f, 4.5f)
+        lineTo(15f, 7f)
+    }
+
+    val speed = lineIcon("speed") {
+        ellipseArc(
+            cx = 12f,
+            cy = 13f,
+            rx = 8f,
+            ry = 8f,
+            startDegrees = 180f,
+            sweepDegrees = 180f,
+        )
+        moveTo(12f, 13f)
+        lineTo(16f, 9f)
+        moveTo(4f, 13f)
+        lineTo(20f, 13f)
+    }
+
+    val power = lineIcon("power") {
+        ellipseArc(
+            cx = 12f,
+            cy = 13f,
+            rx = 7f,
+            ry = 7f,
+            startDegrees = -60f,
+            sweepDegrees = 300f,
+        )
+        moveTo(12f, 3.5f)
+        lineTo(12f, 11.5f)
+    }
+
+    val heart = lineIcon("heart") { heartShape() }
+
+    /** 已收藏：同一形状的实心版本，颜色由使用处的 tint 决定 */
+    val heartFilled = ImageVector.Builder(
+        name = "heartFilled",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        addPath(
+            pathData = PathData { heartShape() },
+            fill = SolidColor(Color.Black),
+        )
+    }.build()
+
+    val back = lineIcon("back") {
+        moveTo(14.5f, 5.5f)
+        lineTo(8f, 12f)
+        lineTo(14.5f, 18.5f)
+    }
+
+    val chevronRight = lineIcon("chevronRight") {
+        moveTo(9.5f, 5.5f)
+        lineTo(16f, 12f)
+        lineTo(9.5f, 18.5f)
+    }
+
+    val share = lineIcon("share") {
+        moveTo(5f, 12f)
+        lineTo(5f, 19f)
+        lineTo(19f, 19f)
+        lineTo(19f, 12f)
+        moveTo(12f, 15f)
+        lineTo(12f, 4.5f)
+        moveTo(8f, 8f)
+        lineTo(12f, 4.5f)
+        lineTo(16f, 8f)
+    }
+
+    val copy = lineIcon("copy") {
+        roundRect(8.5f, 8.5f, 20f, 20f, 2f)
+        moveTo(5f, 15.5f)
+        lineTo(5f, 6.5f)
+        quadTo(5f, 5f, 6.5f, 5f)
+        lineTo(15.5f, 5f)
+    }
+
+    val check = lineIcon("check") {
+        moveTo(5f, 12.5f)
+        lineTo(10f, 17.5f)
+        lineTo(19f, 6.5f)
+    }
+
+    val close = lineIcon("close") {
+        moveTo(6f, 6f)
+        lineTo(18f, 18f)
+        moveTo(18f, 6f)
+        lineTo(6f, 18f)
+    }
+
+    val plus = lineIcon("plus") {
+        moveTo(12f, 5f)
+        lineTo(12f, 19f)
+        moveTo(5f, 12f)
+        lineTo(19f, 12f)
+    }
+
+    val minus = lineIcon("minus") {
+        moveTo(5f, 12f)
+        lineTo(19f, 12f)
+    }
+
+    val trash = lineIcon("trash") {
+        moveTo(4.5f, 6.5f)
+        lineTo(19.5f, 6.5f)
+        moveTo(9.5f, 6.5f)
+        lineTo(9.5f, 4.5f)
+        lineTo(14.5f, 4.5f)
+        lineTo(14.5f, 6.5f)
+        moveTo(6.5f, 6.5f)
+        lineTo(7.2f, 19.5f)
+        lineTo(16.8f, 19.5f)
+        lineTo(17.5f, 6.5f)
+        moveTo(10f, 10f)
+        lineTo(10f, 16.5f)
+        moveTo(14f, 10f)
+        lineTo(14f, 16.5f)
+    }
+
+    val warning = lineIcon("warning") {
+        moveTo(12f, 4f)
+        lineTo(20.5f, 19f)
+        lineTo(3.5f, 19f)
+        close()
+        moveTo(12f, 10f)
+        lineTo(12f, 14f)
+        moveTo(12f, 16.6f)
+        lineTo(12f, 16.7f)
+    }
+
+    val settings = lineIcon("settings") {
+        moveTo(4f, 8f)
+        lineTo(20f, 8f)
+        moveTo(4f, 16f)
+        lineTo(20f, 16f)
+        circle(9f, 8f, 2f)
+        circle(15f, 16f, 2f)
+    }
+
+    val signal = lineIcon("signal") {
+        moveTo(5f, 19f)
+        lineTo(19f, 19f)
+        moveTo(7f, 16f)
+        lineTo(7f, 12f)
+        moveTo(12f, 16f)
+        lineTo(12f, 8f)
+        moveTo(17f, 16f)
+        lineTo(17f, 5f)
+    }
+
+    val globe = lineIcon("globe") {
+        circle(12f, 12f, 8f)
+        moveTo(4f, 12f)
+        lineTo(20f, 12f)
+        moveTo(12f, 4f)
+        curveTo(8.5f, 8f, 8.5f, 16f, 12f, 20f)
+        moveTo(12f, 4f)
+        curveTo(15.5f, 8f, 15.5f, 16f, 12f, 20f)
+    }
+
+    val clock = lineIcon("clock") {
+        circle(12f, 12f, 8f)
+        moveTo(12f, 7.5f)
+        lineTo(12f, 12f)
+        lineTo(15f, 14f)
+    }
+
+    val logout = lineIcon("logout") {
+        moveTo(10f, 4.5f)
+        lineTo(5.5f, 4.5f)
+        lineTo(5.5f, 19.5f)
+        lineTo(10f, 19.5f)
+        moveTo(10f, 12f)
+        lineTo(19f, 12f)
+        moveTo(15.5f, 8.5f)
+        lineTo(19f, 12f)
+        lineTo(15.5f, 15.5f)
+    }
+
+    val download = lineIcon("download") {
+        moveTo(12f, 4.5f)
+        lineTo(12f, 15f)
+        moveTo(8f, 11f)
+        lineTo(12f, 15f)
+        lineTo(16f, 11f)
+        moveTo(5f, 19f)
+        lineTo(19f, 19f)
+    }
+
+    val upload = lineIcon("upload") {
+        moveTo(12f, 15f)
+        lineTo(12f, 4.5f)
+        moveTo(8f, 8.5f)
+        lineTo(12f, 4.5f)
+        lineTo(16f, 8.5f)
+        moveTo(5f, 19f)
+        lineTo(19f, 19f)
+    }
+
+    val search = lineIcon("search") {
+        circle(11f, 11f, 6.5f)
+        moveTo(15.8f, 15.8f)
+        lineTo(20f, 20f)
+    }
+
+    /** 筛选漏斗 */
+    val filter = lineIcon("filter") {
+        moveTo(4f, 6f)
+        lineTo(20f, 6f)
+        lineTo(14f, 13f)
+        lineTo(14f, 19f)
+        lineTo(10f, 17f)
+        lineTo(10f, 13f)
+        close()
+    }
+
+    val chevronDown = lineIcon("chevronDown") {
+        moveTo(5.5f, 9.5f)
+        lineTo(12f, 16f)
+        lineTo(18.5f, 9.5f)
+    }
+}

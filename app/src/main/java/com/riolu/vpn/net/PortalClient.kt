@@ -1,0 +1,391 @@
+package com.riolu.vpn.net
+
+import com.riolu.vpn.data.NodeInfo
+import com.riolu.vpn.log.RioluLogger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+sealed interface LoginOutcome {
+    data object Success : LoginOutcome
+    data class Failure(val message: String) : LoginOutcome
+}
+
+/** 门户接口失败：消息可以直接展示给用户 */
+class PortalException(message: String) : Exception(message)
+
+/** 签到结果：成功时带上当日排名与获得的流量 */
+data class CheckinResult(
+    val ok: Boolean,
+    val top: String?,
+    val traffic: String?,
+    val message: String,
+)
+
+/**
+ * 门户客户端。
+ *
+ * 站点是会话式的网页门户：先过 WAF 的等待页拿到挑战 Cookie，再从登录页取 CSRF，
+ * 之后所有请求带 Cookie 与 CSRF 访问。
+ */
+class PortalClient(
+    private val cookieJar: PersistentCookieJar,
+    private val store: SecretStore,
+) {
+
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(cookieJar)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    private val prepareMutex = Mutex()
+
+    /** 探测线路用的短超时客户端，避免某条死线拖住整个启动 */
+    private val probeClient: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(cookieJar)
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .callTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * 当前请求使用的线路。三条线的后端是同一套门户，
+     * 区别只在网络通道，换线等于换站点，会话 Cookie 需要重新建立。
+     */
+    @Volatile
+    private var base: String = store.get(KEY_LINE) ?: LINES.first().base
+
+    /** 当前线路的通道名，界面上只用这一句 */
+    val activeLineName: String
+        get() = LINES.firstOrNull { it.base == base }?.name ?: LINES.first().name
+
+    /** 当前线路地址 */
+    val activeBase: String
+        get() = base
+
+    /** 各线路最近一次的探测结果，未探测过为 null */
+    @Volatile
+    private var lastProbes: Map<String, Long?> = emptyMap()
+
+    /** 全部线路的当前快照，不发起网络请求 */
+    fun lineSnapshot(): List<LineProbe> = LINES.map { line ->
+        LineProbe(
+            name = line.name,
+            base = line.base,
+            latencyMs = lastProbes[line.base],
+            active = line.base == base,
+        )
+    }
+
+    /** 逐条探测并刷新快照，设置页打开时调用 */
+    suspend fun probeLines(): List<LineProbe> = withContext(Dispatchers.IO) {
+        val results = LINES.map { line -> async { line to probeLatency(line.base) } }.awaitAll()
+        lastProbes = results.associate { it.first.base to it.second }
+        lineSnapshot()
+    }
+
+    /** 手动切换线路；换了通道等于换了站点，会话要重新建立 */
+    fun switchLine(target: String): Boolean {
+        if (target == base || LINES.none { it.base == target }) return false
+        base = target
+        csrfToken = ""
+        store.put(KEY_LINE, target)
+        RioluLogger.w("Portal", "手动切换线路：${activeLineName}")
+        return true
+    }
+
+    @Volatile
+    private var csrfToken: String = ""
+
+    /** 站点校验是否已放行；放行后本次进程内不必再等 */
+    @Volatile
+    private var gateReady: Boolean = false
+
+    /**
+     * 启动时判断哪条线路可用。
+     *
+     * 先测当前线路，通了就不动——换线会丢掉这条通道上的会话 Cookie，
+     * 能复用就复用；只有当前线路不通时才在其它线路里按延迟挑一条。
+     */
+    suspend fun selectLine(): String = withContext(Dispatchers.IO) {
+        val current = base
+        val probes = LINES.map { line ->
+            async { line to probeLatency(line.base) }
+        }.awaitAll()
+        val reachable = probes.filter { it.second != null }
+        val chosen = when {
+            reachable.any { it.first.base == current } -> current
+            reachable.isNotEmpty() -> reachable.minByOrNull { it.second!! }!!.first.base
+            else -> current
+        }
+        if (chosen != current) {
+            base = chosen
+            csrfToken = ""
+            store.put(KEY_LINE, chosen)
+            RioluLogger.w("Portal", "线路切换：${LINES.first { it.base == chosen }.name}")
+        } else {
+            RioluLogger.i(
+                "Portal",
+                "线路保持：${activeLineName}（可用 ${reachable.size}/${LINES.size}）",
+            )
+        }
+        activeLineName
+    }
+
+    /** 门户自带的轻量探测端点，不受等待页拦截；失败返回 null */
+    private suspend fun probeLatency(target: String): Long? = withContext(Dispatchers.IO) {
+        runCatching {
+            val request = Request.Builder()
+                .url("$target/LatencyTest?nocache=${System.currentTimeMillis()}")
+                .get()
+                .build()
+            val start = System.nanoTime()
+            val ok = probeClient.newCall(request).execute().use { response ->
+                response.code / 100 == 2
+            }
+            if (!ok) null else (System.nanoTime() - start) / 1_000_000L
+        }.getOrNull()
+    }
+
+    /**
+     * 启动时就把站点校验跑起来，一直重试到放行。
+     *
+     * 放行条件是服务端按挑战 Cookie 里的时间戳开门，这段等待无法缩短，
+     * 但可以在后台跑完，让界面不必阻塞在这五秒上。
+     */
+    suspend fun warmUp() = withContext(Dispatchers.IO) {
+        var page = runCatching { execute(getRequest("/")) }.getOrNull() ?: return@withContext
+        var waited = 0L
+        while (page.code == 503 && waited < CHALLENGE_MAX_MILLIS) {
+            delay(CHALLENGE_STEP_MILLIS)
+            waited += CHALLENGE_STEP_MILLIS
+            page = runCatching { execute(getRequest("/")) }.getOrNull() ?: break
+        }
+        gateReady = page.code == 200
+        Unit
+    }
+
+    /**
+     * 过 WAF 等待页并取得 CSRF。
+     * 挑战未放行时每半秒重试一次，放行即返回，不会多等。
+     */
+    suspend fun prepare(): Boolean = prepareMutex.withLock {
+        withContext(Dispatchers.IO) {
+            var page = execute(getRequest("/login"))
+            var waited = 0L
+            while (page.code == 503 && waited < CHALLENGE_MAX_MILLIS) {
+                delay(CHALLENGE_STEP_MILLIS)
+                waited += CHALLENGE_STEP_MILLIS
+                page = execute(getRequest("/login"))
+            }
+            gateReady = page.code == 200
+            if (page.code != 200) {
+                RioluLogger.w("Portal", "站点校验未通过：HTTP ${page.code}")
+                return@withContext false
+            }
+            csrfToken = PortalParser.csrf(page.body).orEmpty()
+            csrfToken.isNotEmpty()
+        }
+    }
+
+    suspend fun login(email: String, password: String, remember: Boolean): LoginOutcome =
+        withContext(Dispatchers.IO) {
+            if (csrfToken.isEmpty() && !prepare()) {
+                return@withContext LoginOutcome.Failure("无法连接站点")
+            }
+            val payload = JSONObject()
+                .put("email", email)
+                .put("password", password)
+                .put("remember", remember)
+                .toString()
+            var result = execute(postJson("/login", payload))
+            if (result.code == 419) {
+                if (!prepare()) return@withContext LoginOutcome.Failure("会话已过期，请重试")
+                result = execute(postJson("/login", payload))
+            }
+            val json = runCatching { JSONObject(result.body) }.getOrNull()
+            if (json?.optInt("code") == 1) {
+                if (remember) {
+                    store.put(KEY_EMAIL, email)
+                    store.put(KEY_PASSWORD, password)
+                } else {
+                    store.remove(KEY_EMAIL)
+                    store.remove(KEY_PASSWORD)
+                }
+                LoginOutcome.Success
+            } else {
+                RioluLogger.w("Portal", "登录失败：HTTP ${result.code}")
+                val message = json?.optString("message")?.takeIf { it.isNotBlank() }
+                LoginOutcome.Failure(message ?: "登录失败（HTTP ${result.code}）")
+            }
+        }
+
+    /** 用保存的凭据静默重新登录 */
+    suspend fun loginWithSaved(): LoginOutcome {
+        val email = store.get(KEY_EMAIL) ?: return LoginOutcome.Failure("未保存账号")
+        val password = store.get(KEY_PASSWORD) ?: return LoginOutcome.Failure("未保存账号")
+        return login(email, password, true)
+    }
+
+    fun savedEmail(): String? = store.get(KEY_EMAIL)
+
+    suspend fun sessionAlive(): Boolean = withContext(Dispatchers.IO) {
+        val result = execute(getRequest("/dashboard"))
+        result.code == 200 && result.body.contains("var user")
+    }
+
+    /** 首页内容；未登录时会被重定向到登录页，这里只认真正的首页 */
+    suspend fun dashboardHtml(): String? = withContext(Dispatchers.IO) {
+        val result = execute(getRequest("/dashboard"))
+        result.body.takeIf { result.code == 200 && it.contains("var user") }
+    }
+
+    suspend fun flowHtml(): String? = withContext(Dispatchers.IO) {
+        val result = execute(getRequest("/flow"))
+        result.body.takeIf { result.code == 200 && it.contains("<table") }
+    }
+
+    suspend fun nodes(): List<NodeInfo> = withContext(Dispatchers.IO) {
+        val result = execute(ajaxRequest("/ajax/header/servers"))
+        if (result.code != 200) {
+            throw PortalException("节点接口返回 HTTP ${result.code}")
+        }
+        val json = runCatching { JSONObject(result.body) }.getOrNull()
+            ?: throw PortalException("节点接口返回的不是 JSON，会话可能已失效")
+        val array = json.optJSONArray("data")
+            ?: throw PortalException("节点接口缺少数据段")
+        buildList {
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                add(
+                    NodeInfo(
+                        id = item.optLong("id"),
+                        type = item.optString("type"),
+                        name = item.optString("name"),
+                        rate = item.optString("rate"),
+                        online = item.optInt("is_online") == 1,
+                    )
+                )
+            }
+        }
+    }
+
+    /** 每日签到 */
+    suspend fun checkin(): CheckinResult = withContext(Dispatchers.IO) {
+        val result = execute(postJson("/ajax/checkin", "{}"))
+        val json = runCatching { JSONObject(result.body) }.getOrNull()
+            ?: return@withContext CheckinResult(false, null, null, "签到失败（HTTP ${result.code}）")
+        if (json.optInt("code") != 1) {
+            val message = json.optString("message").takeIf { it.isNotBlank() } ?: "签到失败"
+            return@withContext CheckinResult(false, null, null, message)
+        }
+        val top = json.opt("top")?.toString()?.takeIf { it != "null" && it.isNotBlank() }
+        val traffic = when (val data = json.opt("data")) {
+            is JSONObject -> data.opt("traffic")?.toString() ?: data.opt("data")?.toString()
+            null -> null
+            else -> data.toString()
+        }?.takeIf { it != "null" && it.isNotBlank() }
+        val message = buildString {
+            append("签到成功")
+            if (top != null) append("，你是今天第 $top 位签到的用户")
+            if (traffic != null) append("，获得 $traffic MB 流量")
+        }
+        CheckinResult(true, top, traffic, message)
+    }
+
+    /**
+     * 拉取订阅。订阅服务只认 Clash 风格的 User-Agent，
+     * 默认 UA 会返回 403 与 PLEASE CHANGE CLIENT。
+     */
+    suspend fun subscriptionYaml(url: String): String? = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", CLASH_USER_AGENT)
+            .get()
+            .build()
+        val result = execute(request)
+        result.body.takeIf { result.code == 200 && it.isNotBlank() }
+    }
+
+    fun logout() {
+        cookieJar.clear()
+        store.remove(KEY_EMAIL)
+        store.remove(KEY_PASSWORD)
+        csrfToken = ""
+    }
+
+    private fun getRequest(path: String): Request = Request.Builder()
+        .url("$base$path")
+        .header("Referer", "$base$path")
+        .get()
+        .build()
+
+    private fun ajaxRequest(path: String): Request = Request.Builder()
+        .url("$base$path")
+        .header("Accept", "application/json")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("Referer", "$base/dashboard")
+        .get()
+        .build()
+
+    private fun postJson(path: String, body: String): Request = Request.Builder()
+        .url("$base$path")
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("X-CSRF-TOKEN", csrfToken)
+        .header("Referer", "$base/dashboard")
+        .post(body.toRequestBody(JSON_MEDIA))
+        .build()
+
+    private data class HttpResult(val code: Int, val body: String)
+
+    private fun execute(request: Request): HttpResult {
+        client.newCall(request).execute().use { response ->
+            return HttpResult(response.code, response.body?.string().orEmpty())
+        }
+    }
+
+    private companion object {
+        /** 门户线路池：同一套后端，三条独立通道互为备份 */
+        val LINES = listOf(
+            PortalLine("https://user.riolu-node.link", "CloudFront 通道"),
+            PortalLine("https://user.riolu.work", "Cloudflare 通道"),
+            PortalLine("https://app.rioluiii.link", "Cloudflare 备用通道"),
+            PortalLine("https://portal.riolu00.link", "直连通道"),
+        )
+        const val KEY_LINE = "portal_line"
+        const val CLASH_USER_AGENT = "clash-verge/v2.5.1"
+        const val KEY_EMAIL = "portal_email"
+        const val KEY_PASSWORD = "portal_password"
+        /** 放行通常需要约五秒，半秒一探既不上头也不会多等 */
+        const val CHALLENGE_STEP_MILLIS = 400L
+        const val CHALLENGE_MAX_MILLIS = 12_000L
+        val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    }
+}
+
+/** 门户线路：后端同一套，网络通道不同 */
+data class PortalLine(val base: String, val name: String)
+
+/** 线路的探测快照：延迟为 null 表示探测不通 */
+data class LineProbe(
+    val name: String,
+    val base: String,
+    val latencyMs: Long?,
+    val active: Boolean,
+) {
+    val reachable: Boolean get() = latencyMs != null
+}

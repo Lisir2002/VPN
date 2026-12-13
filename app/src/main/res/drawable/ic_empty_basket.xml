@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    空状态插画：手绘感的小提篮。
+    细线条、单色（ink）加一点 soft 粉，描边 1.5dp、圆角端点。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="120dp"
+    android:height="120dp"
+    android:viewportWidth="120"
+    android:viewportHeight="120">
+
+    <!-- 一点 soft 粉：衬在篮身后面的圆 -->
+    <path
+        android:fillColor="@color/soft"
+        android:pathData="M60,58 m-34,0 a34,34 0 1,0 68,0 a34,34 0 1,0 -68,0" />
+
+    <!-- 篮身：线条略微不对称，保留手绘感 -->
+    <path
+        android:pathData="M31,60 L35.6,89.6 C36,91.4 37.4,92.6 39.2,92.6 L80.8,92.6 C82.6,92.6 84,91.4 84.4,89.6 L89,60"
+        android:strokeColor="@color/ink"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- 篮口 -->
+    <path
+        android:pathData="M27,60 L93,60"
+        android:strokeColor="@color/ink"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round" />
+
+    <!-- 提手 -->
+    <path
+        android:pathData="M44,60 C44,42 76,42 76,60"
+        android:strokeColor="@color/ink"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round" />
+
+    <!-- 编织纹：两道轻线 -->
+    <path
+        android:pathData="M45,71 L47.5,84"
+        android:strokeColor="@color/muted"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M75,71 L72.5,84"
+        android:strokeColor="@color/muted"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round" />
+
+    <!-- 手绘小星 -->
+    <path
+        android:pathData="M92,34 L98,34 M95,31 L95,37"
+        android:strokeColor="@color/muted"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round" />
+</vector>

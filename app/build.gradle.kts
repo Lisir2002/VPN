@@ -1,0 +1,100 @@
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.Properties
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// 签名凭据放在工程根目录的 keystore.properties，不随代码一起分发
+val keystoreProperties = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+android {
+    namespace = "com.riolu.vpn"
+    compileSdk = 37
+
+    defaultConfig {
+        applicationId = "com.riolu.vpn"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 2
+        versionName = "0.0.1-rc2"
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+        // 构建时间写进包内，装到设备后能直接确认手里是哪一次构建
+        val buildStamp = SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date())
+        buildConfigField("String", "BUILD_STAMP", "\"$buildStamp\"")
+    }
+
+    signingConfigs {
+        create("release") {
+            storeFile = rootProject.file(
+                keystoreProperties.getProperty("storeFile", "keystore/riolu-release.jks"),
+            )
+            storePassword = keystoreProperties.getProperty("storePassword")
+            keyAlias = keystoreProperties.getProperty("keyAlias")
+            keyPassword = keystoreProperties.getProperty("keyPassword")
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            signingConfig = signingConfigs.getByName("release")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlin {
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_17)
+        }
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    packaging {
+        resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+    }
+}
+
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2026.09.00"))
+    implementation("androidx.core:core-ktx:1.17.0")
+    implementation("androidx.activity:activity-compose:1.12.4")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.4")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.compose.material3:material3")
+    // 背罩折射材质：底栏实时采样正下方内容，按轮廓做折射/淡化/轮廓光
+    implementation("dev.chrisbanes.haze:haze:2.2.0")
+    implementation("dev.chrisbanes.haze:haze-glass:2.2.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // mihomo 内核：gomobile 编译出的 arm64-v8a 库
+    implementation(files("libs/mihomo.aar"))
+    debugImplementation("androidx.compose.ui:ui-tooling")
+}
