@@ -33,7 +33,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -43,6 +42,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.riolu.vpn.R
 import com.riolu.vpn.data.NodeInfo
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.ColorTokens
@@ -211,20 +211,53 @@ private fun ActiveBadge() {
 }
 
 /**
+ * 地区代码到旗帜图片的对应表。
+ *
+ * 写成静态引用而不是按名字查资源：正式包会压缩并改名资源，
+ * 按名字查会全部落空，图片也可能在压缩阶段被当成没人用而删掉。
+ */
+private val FlagDrawables: Map<String, Int> = mapOf(
+    "ar" to R.drawable.flag_ar,
+    "au" to R.drawable.flag_au,
+    "br" to R.drawable.flag_br,
+    "ca" to R.drawable.flag_ca,
+    "ch" to R.drawable.flag_ch,
+    "de" to R.drawable.flag_de,
+    "eg" to R.drawable.flag_eg,
+    "es" to R.drawable.flag_es,
+    "fr" to R.drawable.flag_fr,
+    "gb" to R.drawable.flag_gb,
+    "hk" to R.drawable.flag_hk,
+    "id" to R.drawable.flag_id,
+    "in" to R.drawable.flag_in,
+    "it" to R.drawable.flag_it,
+    "jp" to R.drawable.flag_jp,
+    "kr" to R.drawable.flag_kr,
+    "mx" to R.drawable.flag_mx,
+    "my" to R.drawable.flag_my,
+    "nl" to R.drawable.flag_nl,
+    "nz" to R.drawable.flag_nz,
+    "ph" to R.drawable.flag_ph,
+    "pl" to R.drawable.flag_pl,
+    "ru" to R.drawable.flag_ru,
+    "se" to R.drawable.flag_se,
+    "sg" to R.drawable.flag_sg,
+    "th" to R.drawable.flag_th,
+    "tr" to R.drawable.flag_tr,
+    "tw" to R.drawable.flag_tw,
+    "us" to R.drawable.flag_us,
+    "vn" to R.drawable.flag_vn,
+    "za" to R.drawable.flag_za,
+)
+
+/**
  * 地区旗帜：优先用打包在本地 drawable 的图片，取不到时画中性地球。
  * 尺寸固定 40×28，带一圈细描边，白底旗在浅色卡片上也不会消失。
  */
 @Composable
 fun NodeFlag(code: String, modifier: Modifier = Modifier) {
     val t = LocalTokens.current
-    val context = LocalContext.current
-    val resId = remember(code) {
-        if (code.isBlank()) {
-            0
-        } else {
-            context.resources.getIdentifier("flag_$code", "drawable", context.packageName)
-        }
-    }
+    val resId = FlagDrawables[code] ?: 0
     Box(
         modifier = modifier
             .width(40.dp)

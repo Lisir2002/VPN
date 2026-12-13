@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  节点旗帜按地区代码在运行时查资源名，代码里没有静态引用，
+  不声明保留的话正式包的资源压缩会把它们全部删掉。
+-->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/flag_*" />
