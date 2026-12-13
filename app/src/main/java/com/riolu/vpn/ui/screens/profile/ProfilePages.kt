@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.ScreenHeader
+import com.riolu.vpn.ui.components.ScreenPadding
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluSpace
@@ -59,7 +60,7 @@ internal fun ProfileSubPage(
             modifier = Modifier
                 .weight(1f)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = RioluSpace.sm),
+                .padding(horizontal = ScreenPadding),
         ) {
             content()
             Spacer(modifier = Modifier.height(RioluSpace.xl + LocalBarReserve.current))

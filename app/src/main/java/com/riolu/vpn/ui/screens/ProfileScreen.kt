@@ -36,6 +36,7 @@ import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluCard
+import com.riolu.vpn.ui.components.ScreenPadding
 import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluNavRow
@@ -131,7 +132,7 @@ fun ProfileScreen(
             modifier = Modifier
                 .weight(1f)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = RioluSpace.sm),
+                .padding(horizontal = ScreenPadding),
         ) {
             // 账号摘要：整卡可点，进入账号与套餐页
             val accountInteraction = remember { MutableInteractionSource() }

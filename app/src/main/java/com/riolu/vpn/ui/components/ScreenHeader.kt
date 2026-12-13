@@ -21,6 +21,9 @@ import com.riolu.vpn.ui.theme.RioluType
 /** 顶栏固定高度：各主页面共用，切换标签时标题不会上下跳 */
 val ScreenHeaderHeight = 56.dp
 
+/** 页面左右留白：顶栏标题与正文卡片左边缘对齐 */
+val ScreenPadding = 20.dp
+
 /**
  * 页面顶栏：一条固定高度的槽位，滚动内容从它下面开始，不跟着列表走。
  *
@@ -40,7 +43,7 @@ fun ScreenHeader(
         modifier = modifier
             .fillMaxWidth()
             .height(ScreenHeaderHeight)
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = ScreenPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Start,
     ) {
