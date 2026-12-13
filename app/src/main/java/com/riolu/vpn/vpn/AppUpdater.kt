@@ -46,13 +46,19 @@ object AppUpdater {
             return@withContext Result.failure(IOException("发布页上还没有安装包"))
         }
 
-        // 最新两版都试一次：刚发的版本清单可能还在上传中
-        for ((tag, _) in entries.take(2)) {
-            val parsed = runCatching { fetchManifest(tag) }.getOrNull()
-            if (parsed != null) {
-                RioluLogger.i(TAG, "清单可用：${parsed.size} 个版本，最新 ${parsed.first().tag}")
-                return@withContext Result.success(parsed)
-            }
+        // 逐个版本取清单，选里面版本最高的那份：
+        // 刚发的版本清单可能还在上传，旧清单里也就没有这个版本，不能只看第一份
+        var best: List<AppRelease>? = null
+        for ((tag, _) in entries.take(6)) {
+            val parsed = runCatching { fetchManifest(tag) }.getOrNull() ?: continue
+            val head = parsed.first().version
+            val known = best?.first()?.version
+            if (known == null || AppRelease.compareVersions(head, known) > 0) best = parsed
+            if (AppRelease.compareVersions(head, entries.first().first) >= 0) break
+        }
+        best?.let {
+            RioluLogger.i(TAG, "清单可用：${it.size} 个版本，最新 ${it.first().tag}")
+            return@withContext Result.success(it)
         }
 
         // 清单缺失时只给版本号：能提示有新版本，说明为空
@@ -69,7 +75,7 @@ object AppUpdater {
                     apkSize = 0L,
                     apkDigest = null,
                 )
-            },
+            }.sortedWith { a, b -> AppRelease.compareVersions(b.version, a.version) },
         )
     }
 
