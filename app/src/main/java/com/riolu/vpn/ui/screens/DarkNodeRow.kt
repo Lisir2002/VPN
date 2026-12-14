@@ -30,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
@@ -44,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.riolu.vpn.R
 import com.riolu.vpn.data.NodeInfo
+import com.riolu.vpn.ui.components.cardFill
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.ColorTokens
 import com.riolu.vpn.ui.theme.LocalTokens
@@ -107,7 +109,7 @@ fun NodeCard(
             .fillMaxWidth()
             .padding(horizontal = horizontalPadding)
             .clip(RoundedCornerShape(16.dp))
-            .background(if (active) t.status.successFill else t.bgSurface)
+            .background(if (active) SolidColor(t.status.successFill) else cardFill(t))
             .combinedClickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,

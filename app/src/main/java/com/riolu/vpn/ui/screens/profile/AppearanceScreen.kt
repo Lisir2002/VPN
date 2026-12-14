@@ -32,7 +32,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -443,8 +445,15 @@ private fun PaletteCard(
     Column(
         modifier = modifier
             .clip(shape)
-            .background(t.bgSurface)
-            .border(if (selected) 1.5.dp else 1.dp, if (selected) accent else t.border, shape)
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        if (t.isDark) lerp(t.bgSurface, Color.White, 0.035f) else t.bgSurface,
+                        t.bgSurface,
+                    ),
+                ),
+            )
+            .then(if (selected) Modifier.border(1.5.dp, accent, shape) else Modifier)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -549,7 +558,7 @@ private fun FontCard(
             .height(104.dp)
             .clip(shape)
             .background(if (selected) t.textPrimary else t.bgSurface)
-            .border(1.dp, if (selected) t.textPrimary else t.border, shape)
+            .then(if (selected) Modifier.border(1.dp, t.textPrimary, shape) else Modifier)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,

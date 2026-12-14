@@ -47,6 +47,7 @@ keyPassword=...
 - 根布局不要再加 `statusBarsPadding`，状态栏由顶栏负责；主壳层的 `Scaffold` 关闭了系统栏内边距，底栏自己让出导航栏。
 - 搜索一律挂在顶栏上：页面建一份 `rememberSearchState()`，传给 `RioluTopBar(search = ...)`，列表用 `search.query` 过滤。顶栏负责搜索按钮、展开与收起动画、清空关键词、返回键优先收起，页面不再自己画搜索框。
 - 页面顺序固定为「顶栏 → 滚动内容」，需要悬浮按钮时叠在内容之上、底栏之下。
+- 卡片不描边：`RioluCard` 与节点卡统一用 `cardFill(tokens)` 的竖向渐变（顶部抬亮 3.5%），靠卡面与背景的明度差分层。选中态需要标记时再加描边，未选中一律不加，避免深色底上出现一圈亮线。
 - 底部只有一颗液态玻璃胶囊，定义在 `ui/components/GlassBottomBar.kt` 的 `GlassCapsule`：主界面底栏（`GlassBottomBar`）和子页面底部操作条（`GlassActionBar`）都是它，高度取 `GlassBarTokens.actionHeight`，材质、折射、边距、外投影只在这里定一次。
 - 玻璃只采样页面内容：内容层挂 `hazeSource`，`GlassBarCanvas` 和胶囊都画在采样层外面，否则渐变色会被揉进材质里，折射看不出来。
 
