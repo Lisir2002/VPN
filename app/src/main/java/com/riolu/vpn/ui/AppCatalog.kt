@@ -124,5 +124,20 @@ object AppCatalog {
         }
     }
 
+    /**
+     * 按包名查显示名，只查给定的这几个，不遍历整张表。
+     *
+     * 应用被卸载或读不到名字时退回包名，界面至少还能指出是哪个应用。
+     */
+    suspend fun labels(context: Context, packages: Collection<String>): Map<String, String> =
+        withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            packages.associateWith { packageName ->
+                runCatching {
+                    pm.getApplicationInfo(packageName, 0).loadLabel(pm).toString()
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: packageName
+            }
+        }
+
     private const val ICON_SIZE = 96
 }

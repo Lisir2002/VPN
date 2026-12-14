@@ -11,6 +11,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PageSize
@@ -43,6 +45,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -54,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
@@ -64,6 +68,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.riolu.vpn.data.NodeInfo
+import com.riolu.vpn.ui.AppCatalog
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.data.Speed
 import com.riolu.vpn.data.UserSummary
@@ -891,7 +896,14 @@ private fun TunnelCard(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
-        Spacer(modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.height(12.dp))
+        SelectedAppsStrip(
+            mode = mode,
+            packages = if (mode == AppRoutingMode.Deny) denied else allowed,
+            onManage = onManage,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.height(12.dp))
         RioluSegmented(
             options = AppRoutingMode.entries.map { it.title },
             selectedIndex = AppRoutingMode.entries.indexOf(mode),
@@ -903,6 +915,119 @@ private fun TunnelCard(
             onClick = onManage,
             modifier = Modifier.fillMaxWidth(),
             style = RioluButtonStyle.Secondary,
+        )
+    }
+}
+
+/**
+ * 卡片中段的已选应用：可上下滑动的小列表，一眼看到清单里到底有谁。
+ *
+ * 名单只存包名，这里按包名补显示名与图标；读不到就退回包名，
+ * 单个应用卸载后不会让整块空掉。点一下进二级页调整。
+ */
+@Composable
+private fun SelectedAppsStrip(
+    mode: AppRoutingMode,
+    packages: Set<String>,
+    onManage: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val t = LocalTokens.current
+    val context = LocalContext.current
+    val sorted = remember(packages) { packages.sorted() }
+    val labels by produceState(emptyMap<String, String>(), sorted) {
+        value = if (sorted.isEmpty()) emptyMap() else AppCatalog.labels(context, sorted)
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(t.bgFill)
+            .clickable(onClick = onManage),
+    ) {
+        when {
+            mode == AppRoutingMode.Global -> StrippedHint("全局模式下所有应用都走隧道，无需挑选")
+            sorted.isEmpty() -> StrippedHint(
+                if (mode == AppRoutingMode.Allow) "还没选应用，点这里挑几个" else "还没排除应用，点这里挑几个",
+            )
+            else -> Column(modifier = Modifier.fillMaxSize()) {
+                if (sorted.size > 3) {
+                    Text(
+                        text = "上下滑动查看 ${sorted.size} 个",
+                        style = TextStyle(fontSize = 11.sp, color = t.textTertiary),
+                        modifier = Modifier.padding(start = 12.dp, top = 8.dp, end = 12.dp),
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = if (sorted.size > 3) 4.dp else 8.dp,
+                        bottom = 8.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(sorted, key = { it }) { packageName ->
+                        SelectedAppRow(
+                            packageName = packageName,
+                            label = labels[packageName] ?: packageName,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 名单里的一行：小图标加名字，名字过长省略 */
+@Composable
+private fun SelectedAppRow(packageName: String, label: String) {
+    val t = LocalTokens.current
+    val context = LocalContext.current
+    val icon by produceState<ImageBitmap?>(null, packageName) {
+        value = AppCatalog.icon(context, packageName)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        val image = icon
+        if (image != null) {
+            Image(
+                bitmap = image,
+                contentDescription = null,
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(RoundedCornerShape(5.dp)),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(t.bgSurface),
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = label,
+            style = TextStyle(fontSize = 12.sp, color = t.textSecondary),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** 名单为空或全局模式时的一句说明，居中铺满整块 */
+@Composable
+private fun StrippedHint(text: String) {
+    val t = LocalTokens.current
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Text(
+            text = text,
+            style = TextStyle(fontSize = 12.sp, color = t.textTertiary),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 12.dp),
         )
     }
 }
