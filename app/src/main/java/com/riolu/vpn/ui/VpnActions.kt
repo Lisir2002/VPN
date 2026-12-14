@@ -31,6 +31,14 @@ fun Context.switchVpnNode(node: String) {
     startService(intent)
 }
 
+/** 名单变更后重建隧道：断开再用同一节点接上 */
+fun Context.reconnectVpn(node: String?) {
+    val intent = Intent(this, RioluVpnService::class.java)
+        .setAction(RioluVpnService.ACTION_RECONNECT)
+        .putExtra(RioluVpnService.EXTRA_NODE, node)
+    startService(intent)
+}
+
 fun Context.stopVpn() {
     val intent = Intent(this, RioluVpnService::class.java)
         .setAction(RioluVpnService.ACTION_DISCONNECT)

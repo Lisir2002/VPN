@@ -27,7 +27,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PageSize
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -56,6 +60,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.riolu.vpn.data.NodeInfo
@@ -67,16 +72,25 @@ import com.riolu.vpn.data.formatGb
 import com.riolu.vpn.data.toTrafficGb
 import com.riolu.vpn.ui.enterUp
 import com.riolu.vpn.ui.formatSpeed
+import com.riolu.vpn.ui.components.RioluButton
+import com.riolu.vpn.ui.components.RioluButtonStyle
+import com.riolu.vpn.ui.components.RioluSegmented
+import com.riolu.vpn.ui.components.RioluTag
+import com.riolu.vpn.ui.reconnectVpn
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.relativeTime
 import com.riolu.vpn.ui.rememberVpnConnector
 import com.riolu.vpn.ui.stopVpn
 import com.riolu.vpn.ui.switchVpnNode
+import com.riolu.vpn.ui.theme.LocalFontScale
 import com.riolu.vpn.ui.theme.LocalTokens
+import com.riolu.vpn.ui.theme.RioluType
 import com.riolu.vpn.ui.theme.dangerColor
 import com.riolu.vpn.ui.theme.progressColor
 import com.riolu.vpn.ui.theme.successColor
 import com.riolu.vpn.ui.theme.warningColor
+import com.riolu.vpn.vpn.AppRouting
+import com.riolu.vpn.vpn.AppRoutingMode
 import com.riolu.vpn.vpn.RioluVpnService
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -95,6 +109,7 @@ private const val RECOMMEND_COUNT = 4
 fun HomeScreen(
     repo: Repository,
     onOpenNode: (String) -> Unit,
+    onOpenRouting: () -> Unit,
 ) {
     val t = LocalTokens.current
     val user by repo.user.collectAsState()
@@ -109,6 +124,9 @@ fun HomeScreen(
     val testing by repo.testing.collectAsState()
     val planRefreshing by repo.planRefreshing.collectAsState()
     val planUpdatedAt by repo.planUpdatedAt.collectAsState()
+    val routingMode by repo.routingMode.collectAsState()
+    val routingAllowed by repo.routingAllowed.collectAsState()
+    val routingDenied by repo.routingDenied.collectAsState()
     val subscribedAt by repo.subscribedAt.collectAsState()
     val busy by repo.busy.collectAsState()
     val lastError by repo.lastError.collectAsState()
@@ -169,8 +187,8 @@ fun HomeScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                item(key = "connection") {
-                    ConnectionCard(
+                item(key = "cards") {
+                    HomeCardPager(
                         status = status,
                         node = currentNode,
                         delay = selected?.let { delays[it] },
@@ -186,6 +204,21 @@ fun HomeScreen(
                                 connect(target)
                             }
                         },
+                        routingMode = routingMode,
+                        allowed = routingAllowed,
+                        denied = routingDenied,
+                        connectedNode = (status as? VpnStatus.Connected)?.node,
+                        onModeChange = { mode ->
+                            repo.saveRouting(mode, routingAllowed, routingDenied)
+                            val live = status as? VpnStatus.Connected
+                            if (live != null) {
+                                context.reconnectVpn(live.node)
+                                repo.postNotice("分流已改为「${mode.title}」，正在重建隧道")
+                            } else {
+                                repo.postNotice("分流已改为「${mode.title}」，连接时生效")
+                            }
+                        },
+                        onManage = onOpenRouting,
                     )
                 }
 
@@ -276,6 +309,7 @@ private fun ConnectionCard(
     delay: Int?,
     speed: Speed,
     onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val t = LocalTokens.current
     val connected = status is VpnStatus.Connected
@@ -299,12 +333,13 @@ private fun ConnectionCard(
     }
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = modifier
+            .fillMaxSize()
             .clip(RoundedCornerShape(20.dp))
             .background(t.bgSurface)
             .padding(20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
         ConnectRing(status = status, onClick = onToggle)
         Spacer(modifier = Modifier.height(16.dp))
@@ -674,6 +709,171 @@ private fun HomeEmptyState(title: String, description: String) {
         Text(
             text = description,
             style = TextStyle(fontSize = 13.sp, color = t.textSecondary),
+        )
+    }
+}
+
+
+/**
+ * 首页操作卡：连接与代理隧道并排，左右滑动切换。
+ *
+ * 卡片右边缘露下一张一截，配合底部圆点，滑一下就到代理隧道；
+ * 两张卡高度取同一个槽位，滑到哪张都是同样的观感。
+ */
+@Composable
+private fun HomeCardPager(
+    status: VpnStatus,
+    node: NodeInfo?,
+    delay: Int?,
+    speed: Speed,
+    onToggle: () -> Unit,
+    routingMode: AppRoutingMode,
+    allowed: Set<String>,
+    denied: Set<String>,
+    connectedNode: String?,
+    onModeChange: (AppRoutingMode) -> Unit,
+    onManage: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val pager = rememberPagerState(pageCount = { 2 })
+    // 字号可调，卡片高度跟着放大，避免大字时把内容挤掉
+    val scale = LocalFontScale.current.factor.coerceIn(0.9f, 1.15f)
+    val cardHeight: Dp = (360 * scale).dp
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val pageWidth = maxWidth - 28.dp
+            HorizontalPager(
+                state = pager,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(cardHeight),
+                pageSize = PageSize.Fixed(pageWidth),
+                pageSpacing = 12.dp,
+            ) { index ->
+                when (index) {
+                    0 -> ConnectionCard(
+                        status = status,
+                        node = node,
+                        delay = delay,
+                        speed = speed,
+                        onToggle = onToggle,
+                    )
+                    else -> TunnelCard(
+                        mode = routingMode,
+                        allowed = allowed,
+                        denied = denied,
+                        connected = connectedNode != null,
+                        onModeChange = onModeChange,
+                        onManage = onManage,
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        PagerDots(
+            count = 2,
+            current = pager.currentPage,
+            onSelect = { scope.launch { pager.animateScrollToPage(it) } },
+        )
+    }
+}
+
+/** 分页圆点：当前页拉长，其余收成小圆点，点击直接切页 */
+@Composable
+private fun PagerDots(count: Int, current: Int, onSelect: (Int) -> Unit) {
+    val t = LocalTokens.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        repeat(count) { index ->
+            val active = index == current
+            Box(
+                modifier = Modifier
+                    .padding(horizontal = 4.dp)
+                    .size(width = if (active) 16.dp else 6.dp, height = 6.dp)
+                    .clip(CircleShape)
+                    .background(if (active) t.textPrimary else t.textTertiary.copy(alpha = 0.35f))
+                    .clickable { onSelect(index) },
+            )
+        }
+    }
+}
+
+/**
+ * 代理隧道卡：当前分流结论放最大，模式就地可改，应用名单进二级页挑。
+ *
+ * 模式改动会重建隧道，所以由调用方直接重连，不做「改一下断一次」的手动确认。
+ */
+@Composable
+private fun TunnelCard(
+    mode: AppRoutingMode,
+    allowed: Set<String>,
+    denied: Set<String>,
+    connected: Boolean,
+    onModeChange: (AppRoutingMode) -> Unit,
+    onManage: () -> Unit,
+) {
+    val t = LocalTokens.current
+    val count = if (mode == AppRoutingMode.Deny) denied.size else allowed.size
+    val headline = when (mode) {
+        AppRoutingMode.Global -> "所有应用走隧道"
+        AppRoutingMode.Allow -> if (count == 0) "还没选择应用" else "仅 $count 个应用走隧道"
+        AppRoutingMode.Deny -> if (count == 0) "还没排除应用" else "排除 $count 个应用"
+    }
+    val note = when (mode) {
+        AppRoutingMode.Global -> "开关一开，全部流量都进隧道"
+        AppRoutingMode.Allow -> "清单外的应用照常用手机网络"
+        AppRoutingMode.Deny -> "被排除的应用照常用手机网络"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(20.dp))
+            .background(t.bgSurface)
+            .padding(20.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "代理隧道",
+                style = RioluType.headline,
+                color = t.textPrimary,
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            RioluTag(
+                text = if (connected) "生效中" else "未连接",
+                modifier = Modifier,
+            )
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        Text(
+            text = headline,
+            style = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = t.textPrimary),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = note,
+            style = TextStyle(fontSize = 13.sp, color = t.textSecondary),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(modifier = Modifier.weight(1f))
+        RioluSegmented(
+            options = AppRoutingMode.entries.map { it.title },
+            selectedIndex = AppRoutingMode.entries.indexOf(mode),
+            onSelect = { onModeChange(AppRoutingMode.entries[it]) },
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        RioluButton(
+            text = "选择应用",
+            onClick = onManage,
+            modifier = Modifier.fillMaxWidth(),
+            style = RioluButtonStyle.Secondary,
         )
     }
 }

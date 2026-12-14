@@ -13,6 +13,8 @@ import com.riolu.vpn.net.SubscriptionParser
 import com.riolu.vpn.vpn.AppDownloadProgress
 import com.riolu.vpn.vpn.AppDownloader
 import com.riolu.vpn.vpn.AppRelease
+import com.riolu.vpn.vpn.AppRouting
+import com.riolu.vpn.vpn.AppRoutingMode
 import com.riolu.vpn.vpn.AppUpdater
 import com.riolu.vpn.vpn.CoreApi
 import com.riolu.vpn.vpn.CoreManager
@@ -92,6 +94,11 @@ class Repository(
     val kernelUpdate = MutableStateFlow<KernelPackage?>(null)
     val kernelUpdateNote = MutableStateFlow<String?>(null)
     val kernelNeedsRestart = MutableStateFlow(false)
+    /** 应用分流：模式与两份名单，名单变更要重建隧道才生效 */
+    val routingMode = MutableStateFlow(AppRouting.mode(context))
+    val routingAllowed = MutableStateFlow(AppRouting.allowed(context))
+    val routingDenied = MutableStateFlow(AppRouting.denied(context))
+
     val planRefreshing = MutableStateFlow(false)
     val planUpdatedAt = MutableStateFlow(0L)
 
@@ -732,6 +739,19 @@ class Repository(
     }
 
     /** 只更新界面上的选中态，实际切换由隧道服务在连接时完成 */
+    /** 保存分流设置：只落盘与更新界面状态，隧道重建由调用方决定 */
+    fun saveRouting(mode: AppRoutingMode, allowed: Set<String>, denied: Set<String>) {
+        val self = context.packageName
+        AppRouting.save(context, mode, allowed, denied)
+        routingMode.value = mode
+        routingAllowed.value = allowed - self
+        routingDenied.value = denied - self
+    }
+
+    /** 首页与设置页共用的一句话结论 */
+    fun routingSummary(): String =
+        AppRouting.summary(routingMode.value, routingAllowed.value, routingDenied.value)
+
     fun markSelected(name: String) {
         selected.value = name
     }

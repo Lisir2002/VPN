@@ -55,6 +55,7 @@ import com.riolu.vpn.ui.components.PermissionDialog
 import com.riolu.vpn.ui.components.RioluNotice
 import com.riolu.vpn.ui.components.rememberGlassBarTokens
 import com.riolu.vpn.ui.icons.RioluIcons
+import com.riolu.vpn.ui.screens.AppRoutingScreen
 import com.riolu.vpn.ui.screens.HomeScreen
 import com.riolu.vpn.ui.screens.LoginScreen
 import com.riolu.vpn.ui.screens.NodeDetailScreen
@@ -158,6 +159,7 @@ private fun MainScaffold(
 ) {
     var tab by rememberSaveable { mutableStateOf(MainTab.Home) }
     var detailNode by rememberSaveable { mutableStateOf<String?>(null) }
+    var routingOpen by rememberSaveable { mutableStateOf(false) }
     val notice by repo.notice.collectAsState()
     val context = LocalContext.current
     val hazeState = rememberHazeState()
@@ -182,8 +184,8 @@ private fun MainScaffold(
         }
     }
 
-    BackHandler(enabled = detailNode != null) {
-        detailNode = null
+    BackHandler(enabled = detailNode != null || routingOpen) {
+        if (routingOpen) routingOpen = false else detailNode = null
     }
 
     val tokens = LocalTokens.current
@@ -196,7 +198,9 @@ private fun MainScaffold(
             .background(tokens.bgBase),
     ) {
         val detail = detailNode
-        if (detail != null) {
+        if (routingOpen) {
+            AppRoutingScreen(repo = repo, onBack = { routingOpen = false })
+        } else if (detail != null) {
             NodeDetailScreen(
                 node = detail,
                 repo = repo,
@@ -214,7 +218,11 @@ private fun MainScaffold(
                 ) {
                     CompositionLocalProvider(LocalBarChrome provides barChrome) {
                         when (tab) {
-                            MainTab.Home -> HomeScreen(repo = repo, onOpenNode = { detailNode = it })
+                            MainTab.Home -> HomeScreen(
+                                repo = repo,
+                                onOpenNode = { detailNode = it },
+                                onOpenRouting = { routingOpen = true },
+                            )
                             MainTab.Nodes -> NodesScreen(repo = repo, onOpenNode = { detailNode = it })
                             MainTab.Subscription -> SubscriptionScreen(repo = repo)
                             MainTab.Profile -> ProfileScreen(

@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.riolu.vpn.BuildConfig
 import com.riolu.vpn.data.Repository
+import com.riolu.vpn.vpn.AppRouting
 import com.riolu.vpn.data.trafficText
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.system.AppPermissions
@@ -81,6 +82,10 @@ fun ProfileScreen(
     val lineName by repo.lineName.collectAsState()
     val appUpdate by repo.appUpdate.collectAsState()
     val appReleases by repo.appReleases.collectAsState()
+    val routingMode by repo.routingMode.collectAsState()
+    val routingAllowed by repo.routingAllowed.collectAsState()
+    val routingDenied by repo.routingDenied.collectAsState()
+    val routingSummary = AppRouting.summary(routingMode, routingAllowed, routingDenied)
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val t = LocalTokens.current
@@ -108,6 +113,7 @@ fun ProfileScreen(
                 onBack = { page = null },
             )
             ProfilePage.Update -> UpdateScreen(repo = repo, onBack = { page = null })
+            ProfilePage.Routing -> AppRoutingScreen(repo = repo, onBack = { page = null })
             ProfilePage.Logs -> LogsScreen(onBack = { page = null })
         }
         return
@@ -209,6 +215,12 @@ fun ProfileScreen(
                         value = if (needsPermission) "有项待开启" else "全部已开启",
                         valueColor = if (needsPermission) t.dangerColor else null,
                         onClick = { page = ProfilePage.Permissions.name },
+                    )
+                    RioluDivider()
+                    RioluNavRow(
+                        title = "分应用代理",
+                        value = routingSummary,
+                        onClick = { page = ProfilePage.Routing.name },
                     )
                     RioluDivider()
                     RioluNavRow(

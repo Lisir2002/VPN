@@ -48,6 +48,7 @@ class RioluVpnService : VpnService() {
                 RioluLogger.i("VpnService", "收到断开指令")
                 disconnect("收到断开指令")
             }
+            ACTION_RECONNECT -> reconnect(intent.getStringExtra(EXTRA_NODE))
         }
         return START_NOT_STICKY
     }
@@ -235,14 +236,30 @@ class RioluVpnService : VpnService() {
     }
 
     private fun disconnect(reason: String) {
+        scope.launch { shutdown(reason) }
+    }
+
+    /** 断开动作本身：停内核、撤通知、状态回落，供断开与重连共用 */
+    private suspend fun shutdown(reason: String) {
         RioluLogger.i("VpnService", "断开隧道（$reason）")
         logSocket?.cancel()
         logSocket = null
+        CoreManager.stop()
+        status.value = VpnStatus.Disconnected
+        // 只撤掉前台通知，服务本身保留，避免销毁与立刻重连相互踩踏
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+    }
+
+    /**
+     * 应用名单变更后重建隧道：系统只在建立隧道那一刻登记包名，
+     * 名单要生效必须重新建立，节点与内核配置沿用当前连接。
+     */
+    private fun reconnect(node: String?) {
+        RioluLogger.i("VpnService", "重建隧道以应用新的分流名单")
         scope.launch {
-            CoreManager.stop()
-            status.value = VpnStatus.Disconnected
-            // 只撤掉前台通知，服务本身保留，避免销毁与立刻重连相互踩踏
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            shutdown("应用名单变更")
+            delay(500)
+            connect(node)
         }
     }
 
@@ -255,7 +272,7 @@ class RioluVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addRoute("::", 0)
             .addDnsServer("8.8.8.8")
-            .addDisallowedApplication(packageName)
+        AppRouting.apply(builder, this)
         return builder.establish()
     }
 
@@ -263,6 +280,7 @@ class RioluVpnService : VpnService() {
         const val ACTION_CONNECT = "com.riolu.vpn.action.CONNECT"
         const val ACTION_SWITCH = "com.riolu.vpn.action.SWITCH"
         const val ACTION_DISCONNECT = "com.riolu.vpn.action.DISCONNECT"
+        const val ACTION_RECONNECT = "com.riolu.vpn.action.RECONNECT"
         const val EXTRA_NODE = "node"
 
         private const val CHANNEL_ID = "tunnel_status"

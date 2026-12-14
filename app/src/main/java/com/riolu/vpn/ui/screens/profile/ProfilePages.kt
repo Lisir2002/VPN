@@ -29,6 +29,7 @@ internal enum class ProfilePage(val title: String) {
     Account("账号与套餐"),
     Kernel("内核组件"),
     Update("软件更新"),
+    Routing("分应用代理"),
     Permissions("权限管理"),
     Appearance("主题"),
     Logs("运行日志"),
