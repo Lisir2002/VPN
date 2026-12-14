@@ -161,19 +161,20 @@ object RioluIcons {
         lineTo(15f, 7f)
     }
 
+    // 表盘只画上半圈，图形自身的纵向中心落在 12 而不是 9，否则和旁边的收藏图标摆在一起会偏上
     val speed = lineIcon("speed") {
         ellipseArc(
             cx = 12f,
-            cy = 13f,
+            cy = 16f,
             rx = 8f,
             ry = 8f,
             startDegrees = 180f,
             sweepDegrees = 180f,
         )
-        moveTo(12f, 13f)
-        lineTo(16f, 9f)
-        moveTo(4f, 13f)
-        lineTo(20f, 13f)
+        moveTo(12f, 16f)
+        lineTo(16f, 12f)
+        moveTo(4f, 16f)
+        lineTo(20f, 16f)
     }
 
     val power = lineIcon("power") {
