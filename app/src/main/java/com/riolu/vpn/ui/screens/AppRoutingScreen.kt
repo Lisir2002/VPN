@@ -1,8 +1,12 @@
 package com.riolu.vpn.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,15 +19,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -38,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.data.VpnStatus
 import com.riolu.vpn.ui.AppCatalog
+import com.riolu.vpn.ui.AppCategory
 import com.riolu.vpn.ui.AppEntry
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluButton
@@ -56,8 +64,12 @@ import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluShape
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
+import com.riolu.vpn.ui.theme.warningColor
 import com.riolu.vpn.vpn.AppRoutingMode
 import com.riolu.vpn.vpn.RioluVpnService
+
+/** 类别筛选项：-1 表示全部，其余对应 AppCategory 的下标 */
+private const val CATEGORY_ALL = -1
 
 /**
  * 分应用代理设置。
@@ -78,20 +90,25 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
     var allow by remember(savedAllow) { mutableStateOf(savedAllow) }
     var deny by remember(savedDeny) { mutableStateOf(savedDeny) }
     var keyword by remember { mutableStateOf("") }
-    var userOnly by remember { mutableStateOf(false) }
+    var category by remember { mutableIntStateOf(CATEGORY_ALL) }
 
     var entries by remember { mutableStateOf<List<AppEntry>>(emptyList()) }
+    var restricted by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
-    LaunchedEffect(Unit) {
-        entries = AppCatalog.entries(context)
+    var reloadKey by remember { mutableIntStateOf(0) }
+    LaunchedEffect(reloadKey) {
+        loading = true
+        val result = AppCatalog.load(context)
+        entries = result.entries
+        restricted = result.restricted
         loading = false
     }
 
     val dirty = edit != mode || allow != savedAllow || deny != savedDeny
     val chosen = if (edit == AppRoutingMode.Deny) deny else allow
-    val visible = remember(entries, keyword, userOnly) {
+    val visible = remember(entries, keyword, category) {
         entries.filter { entry ->
-            (!userOnly || !entry.system) &&
+            (category == CATEGORY_ALL || entry.category.ordinal == category) &&
                 (keyword.isBlank() ||
                     entry.label.contains(keyword, ignoreCase = true) ||
                     entry.packageName.contains(keyword, ignoreCase = true))
@@ -117,7 +134,13 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            // 本页盖在主界面之上，状态栏区域要自己让出来
+            .background(t.bgBase)
+            .statusBarsPadding(),
+    ) {
         ScreenHeader(
             title = "分应用代理",
             leading = {
@@ -184,42 +207,84 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
                     )
                 }
 
-                item(key = "count") {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RioluChip(
-                                text = "只看用户应用",
-                                selected = userOnly,
-                                onClick = { userOnly = !userOnly },
+                item(key = "categories") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CategoryChip(
+                            text = "全部 ${entries.size}",
+                            selected = category == CATEGORY_ALL,
+                            onClick = { category = CATEGORY_ALL },
+                        )
+                        AppCategory.entries.forEach { item ->
+                            CategoryChip(
+                                text = "${item.title} ${entries.count { it.category == item }}",
+                                selected = category == item.ordinal,
+                                onClick = { category = item.ordinal },
                             )
-                            Spacer(modifier = Modifier.weight(1f))
-                            if (chosen.isNotEmpty()) {
-                                Text(
-                                    text = "清空",
-                                    style = RioluType.caption,
-                                    color = t.textSecondary,
-                                    modifier = Modifier
-                                        .clip(RioluShape.pill)
-                                        .clickable {
-                                            if (edit == AppRoutingMode.Deny) {
-                                                deny = emptySet()
-                                            } else {
-                                                allow = emptySet()
-                                            }
-                                        }
-                                        .padding(horizontal = RioluSpace.xs, vertical = 6.dp),
-                                )
-                            }
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
+
+                item(key = "count") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val scopeText = if (category == CATEGORY_ALL) {
+                            "全部"
+                        } else {
+                            AppCategory.entries[category].title
+                        }
                         Text(
                             text = if (loading) {
                                 "正在读取应用列表…"
                             } else {
-                                "已选 ${chosen.size} 个 / 共 ${entries.size} 个，含系统组件"
+                                "已选 ${chosen.size} 个 · $scopeText ${visible.size} 个"
                             },
                             style = RioluType.caption,
                             color = t.textTertiary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (chosen.isNotEmpty()) {
+                            Text(
+                                text = "清空",
+                                style = RioluType.caption,
+                                color = t.textSecondary,
+                                modifier = Modifier
+                                    .clip(RioluShape.pill)
+                                    .clickable {
+                                        if (edit == AppRoutingMode.Deny) {
+                                            deny = emptySet()
+                                        } else {
+                                            allow = emptySet()
+                                        }
+                                    }
+                                    .padding(horizontal = RioluSpace.xs, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+
+                if (restricted && !loading) {
+                    item(key = "restricted") {
+                        EmptyStateCard(
+                            title = "读不到已装应用",
+                            lines = listOf(
+                                "这个应用可能被放进了安全环境、隐私空间或工作资料，那里面的应用列表对普通应用不可见。",
+                                "也可能被系统的应用列表管控挡住了。把应用装回主空间，或在系统设置里给它放开应用列表权限后再试。",
+                            ),
+                            onRetry = { reloadKey++ },
+                            onOpenSettings = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.parse("package:${context.packageName}"),
+                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                    )
+                                }
+                            },
                         )
                     }
                 }
@@ -232,10 +297,10 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
                     )
                 }
 
-                if (!loading && visible.isEmpty()) {
+                if (!restricted && !loading && visible.isEmpty()) {
                     item(key = "emptyApps") {
                         Text(
-                            text = "没有匹配的应用，换个关键词试试",
+                            text = "这一类里没有匹配的应用，换个关键词或类别试试",
                             style = RioluType.caption,
                             color = t.textTertiary,
                             modifier = Modifier.padding(vertical = RioluSpace.md),
@@ -247,6 +312,12 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
                     Column {
                         RioluDivider()
                         Spacer(modifier = Modifier.height(RioluSpace.sm))
+                        Text(
+                            text = "外部程序是你自己安装的，内部程序是厂商预装的，系统程序是没有桌面图标的系统组件。",
+                            style = RioluType.caption,
+                            color = t.textTertiary,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = "进入隧道的应用仍按订阅里的规则分流，国内站点照常直连。",
                             style = RioluType.caption,
@@ -260,7 +331,7 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "系统组件也在列表内，勾选后它们的流量同样进隧道，可能影响推送与系统服务，谨慎勾选。",
+                            text = "勾选系统程序后它们的流量同样进隧道，可能影响推送与系统服务，谨慎勾选。",
                             style = RioluType.caption,
                             color = t.textTertiary,
                         )
@@ -298,6 +369,58 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
 }
 
 @Composable
+private fun CategoryChip(text: String, selected: Boolean, onClick: () -> Unit) {
+    Box(modifier = Modifier.padding(end = 6.dp)) {
+        RioluChip(text = text, selected = selected, onClick = onClick)
+    }
+}
+
+/** 读不到应用时的说明卡：讲清原因，给出重试与去设置的出口 */
+@Composable
+private fun EmptyStateCard(
+    title: String,
+    lines: List<String>,
+    onRetry: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val t = LocalTokens.current
+    RioluCard {
+        Column(modifier = Modifier.padding(RioluSpace.md)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = RioluIcons.warning,
+                    contentDescription = null,
+                    tint = t.warningColor,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(text = title, style = RioluType.headline, color = t.textPrimary)
+            }
+            lines.forEach { line ->
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(text = line, style = RioluType.caption, color = t.textSecondary)
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+            Row {
+                RioluButton(
+                    text = "重试",
+                    onClick = onRetry,
+                    modifier = Modifier.weight(1f),
+                    style = RioluButtonStyle.Primary,
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                RioluButton(
+                    text = "应用设置",
+                    onClick = onOpenSettings,
+                    modifier = Modifier.weight(1f),
+                    style = RioluButtonStyle.Secondary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun AppRow(entry: AppEntry, checked: Boolean, onToggle: () -> Unit) {
     val t = LocalTokens.current
     val interaction = remember { MutableInteractionSource() }
@@ -312,29 +435,28 @@ private fun AppRow(entry: AppEntry, checked: Boolean, onToggle: () -> Unit) {
         AppIcon(packageName = entry.packageName, size = 38.dp)
         Spacer(modifier = Modifier.width(RioluSpace.sm))
         Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = entry.label,
-                    style = RioluType.body,
-                    color = t.textPrimary,
-                    maxLines = 1,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (entry.system) {
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = "系统",
-                        style = RioluType.footnote,
-                        color = t.textTertiary,
-                    )
-                }
-            }
             Text(
-                text = entry.packageName,
-                style = RioluType.caption,
-                color = t.textTertiary,
+                text = entry.label,
+                style = RioluType.body,
+                color = t.textPrimary,
                 maxLines = 1,
             )
+            // 名称就是包名时不再重复同一串字，改显示类别
+            if (entry.label != entry.packageName) {
+                Text(
+                    text = entry.packageName,
+                    style = RioluType.caption,
+                    color = t.textTertiary,
+                    maxLines = 1,
+                )
+            } else {
+                Text(
+                    text = entry.category.title,
+                    style = RioluType.caption,
+                    color = t.textTertiary,
+                    maxLines = 1,
+                )
+            }
         }
         Spacer(modifier = Modifier.width(RioluSpace.xs))
         Box(
