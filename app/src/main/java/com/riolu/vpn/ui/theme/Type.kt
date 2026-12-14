@@ -1,14 +1,19 @@
 package com.riolu.vpn.ui.theme
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
-import com.riolu.vpn.R
+import com.riolu.vpn.ui.fonts.FontPackState
+import com.riolu.vpn.ui.fonts.FontPacks
+import com.riolu.vpn.ui.fonts.FontStore
 
 /**
  * 全站字体族与字号比例。
@@ -20,15 +25,31 @@ import com.riolu.vpn.R
 val LocalAppFont = staticCompositionLocalOf { AppFont.System }
 val LocalFontScale = staticCompositionLocalOf { FontScale.Standard }
 
-/** 当前字体族；宋体取打包进应用的思源宋体子集 */
+/**
+ * 当前字体族。
+ *
+ * 安装包里只有系统字体，宋体这类需要下载的字体从资源包目录按文件读取，
+ * 没装或装坏时退回系统字体，界面不会因为缺字而空白。
+ */
 @Composable
-fun appFontFamily(font: AppFont = LocalAppFont.current): FontFamily = when (font) {
-    AppFont.System -> FontFamily.Default
-    AppFont.Mono -> FontFamily.Monospace
-    AppFont.Serif -> FontFamily(
-        Font(R.font.noto_serif_sc, FontWeight.Normal),
-        Font(R.font.noto_serif_sc_semibold, FontWeight.SemiBold),
-    )
+fun appFontFamily(font: AppFont = LocalAppFont.current): FontFamily {
+    val context = LocalContext.current
+    // 订阅安装状态：下载完成的那一刻，页面要立刻换成新字形
+    val packStates by FontStore.states.collectAsState()
+    return when (font) {
+        AppFont.System -> FontFamily.Default
+        AppFont.Mono -> FontFamily.Monospace
+        AppFont.Serif -> {
+            val pack = FontPacks.serif
+            val state = packStates[pack.id]
+            val ready = state is FontPackState.Installed || FontStore.isInstalled(context, pack)
+            if (!ready) {
+                FontFamily.Default
+            } else {
+                remember(state) { FontStore.family(context, pack) } ?: FontFamily.Default
+            }
+        }
+    }
 }
 
 /**

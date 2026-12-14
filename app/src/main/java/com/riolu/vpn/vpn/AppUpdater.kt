@@ -41,7 +41,9 @@ object AppUpdater {
             return@withContext Result.failure(
                 IOException(error.message ?: "连不上发布页，请稍后重试"),
             )
-        }.filterNot { it.first.contains("-kernel") }
+        }
+            // 内核与字体资源包也挂在发布页，它们不是应用版本，要从版本列表里剔掉
+            .filterNot { it.first.contains("-kernel") || it.first.contains("-fonts") }
         if (entries.isEmpty()) {
             return@withContext Result.failure(IOException("发布页上还没有安装包"))
         }
