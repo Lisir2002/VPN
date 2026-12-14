@@ -97,6 +97,26 @@ enum class ThemePalette(
     Ouhe("藕荷", "藕荷 · 罗衣", 0xFFC78CA0),
     DaiLan("黛蓝", "黛蓝 · 远岫", 0xFF5E7390),
     Taoyao("桃夭", "桃夭 · 春枝", 0xFFE89AA8),
+
+    // 高赞国风视频文案中反复出现的传统色
+    TianshuiBi("天水碧", "天水 · 染罗", 0xFF7FBFAE),
+    Qunqing("群青", "群青 · 空蒙", 0xFF4C8DAE),
+    Zhuyin("朱殷", "朱殷 · 绛纱", 0xFFB83A3E),
+    Huaqing("花青", "花青 · 远山", 0xFF2E5E8C),
+    Gongqiang("宫墙", "宫墙 · 红墙", 0xFF9E2B25),
+    Songshi("松石", "松石 · 碧潭", 0xFF46A094),
+    Changrong("昌荣紫", "昌荣 · 紫绶", 0xFF7A5C9E),
+    Shiyangjin("十样锦", "十样锦 · 群芳", 0xFFC98BA6),
+    Meiran("梅染", "梅染 · 疏枝", 0xFF9A6B5F),
+    Yangfei("杨妃", "杨妃 · 海棠", 0xFFE06A4E),
+    Kujin("库金", "库金 · 织锦", 0xFFC9A24B),
+    Puhui("蒲灰", "蒲灰 · 素笺", 0xFFA8A29A),
+    Feiquan("飞泉绿", "飞泉 · 新竹", 0xFF5FA88B),
+    Haitian("海天蓝", "海天 · 辽阔", 0xFF6E9FB8),
+    Ehuang("鹅黄", "鹅黄 · 嫩柳", 0xFFD9C94A),
+    Yingge("鹦哥绿", "鹦哥 · 翠羽", 0xFF5C9A6E),
+    Yanzhishui("胭脂水", "胭脂水 · 薄施", 0xFFC77A86),
+    Facui("法翠", "法翠 · 炉钧", 0xFF3E8E8E),
 }
 
 /** 一套主题的六个关键色：亮/暗各自的底、纸、墨 */
