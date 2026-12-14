@@ -762,6 +762,26 @@ class Repository(
         }
     }
 
+    /**
+     * 还没有指定节点时的选线：先全量测速，再取延迟最低且没有超时的那一个。
+     *
+     * 已有测速结果就直接用来挑，不重复测一遍；全部测速都失败时退回列表首个节点，
+     * 由连接流程去暴露实际不可用。
+     */
+    suspend fun pickBestNode(): String? {
+        val candidates = nodes.value
+        if (candidates.isEmpty()) return null
+        if (delays.value.isEmpty()) measureAll()
+        val best = candidates
+            .filter { timeouts.value[it.name] != true }
+            .mapNotNull { node -> delays.value[node.name]?.let { node to it } }
+            .minByOrNull { it.second }
+            ?.first
+        val picked = best ?: candidates.first()
+        RioluLogger.i("Repository", "未指定节点，测速后选中 ${picked.displayName}")
+        return picked.name
+    }
+
     /** 只更新界面上的选中态，实际切换由隧道服务在连接时完成 */
     /** 保存分流设置：只落盘与更新界面状态，隧道重建由调用方决定 */
     fun saveRouting(mode: AppRoutingMode, allowed: Set<String>, denied: Set<String>) {

@@ -206,12 +206,20 @@ fun HomeScreen(
                         onToggle = {
                             if (status is VpnStatus.Connected) {
                                 context.stopVpn()
+                            } else if (selected != null) {
+                                connect(selected)
                             } else {
-                                val target = selected
-                                    ?: recommended.firstOrNull()?.name
-                                    ?: nodes.firstOrNull()?.name
-                                if (target != null) repo.markSelected(target)
-                                connect(target)
+                                // 没选过节点：先全量测速挑最低延迟，选好再连
+                                repo.postNotice("正在测速，选延迟最低的节点")
+                                scope.launch {
+                                    val best = repo.pickBestNode()
+                                    if (best == null) {
+                                        repo.postNotice("没有可用节点，请先刷新节点列表")
+                                    } else {
+                                        repo.markSelected(best)
+                                        connect(best)
+                                    }
+                                }
                             }
                         },
                         routingMode = routingMode,
