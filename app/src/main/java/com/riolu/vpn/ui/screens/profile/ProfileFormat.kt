@@ -5,6 +5,7 @@ import com.riolu.vpn.data.VpnStatus
 import com.riolu.vpn.data.toTrafficGb
 import java.text.SimpleDateFormat
 import java.util.Locale
+import com.riolu.vpn.data.formatBytes
 
 internal fun expiryText(user: UserSummary?): String {
     val raw = user?.expiredAt?.trim().orEmpty()

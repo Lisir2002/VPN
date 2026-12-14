@@ -13,8 +13,12 @@ import com.riolu.vpn.MainActivity
 import com.riolu.vpn.R
 import com.riolu.vpn.RioluApp
 import com.riolu.vpn.data.VpnStatus
+import com.riolu.vpn.data.formatBytes
+import com.riolu.vpn.data.formatDuration
+import com.riolu.vpn.data.formatSpeed
 import com.riolu.vpn.log.RioluLogger
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -105,7 +109,6 @@ class RioluVpnService : VpnService() {
                 abandon("无法建立隧道，请确认已授予 VPN 权限")
                 return@launch
             }
-            updateNotification(node)
             // 描述符的所有权随 detachFd 转移给内核，由内核在关闭时释放
             val fd = descriptor.detachFd()
             tunnelFd = fd
@@ -121,6 +124,7 @@ class RioluVpnService : VpnService() {
             }
             watchCoreLogs()
             status.value = VpnStatus.Connected(node.orEmpty())
+            startTelemetry(node)
             watchTunnel()
         }
     }
@@ -146,14 +150,14 @@ class RioluVpnService : VpnService() {
                 return@launch
             }
             status.value = VpnStatus.Connected(node)
-            updateNotification(node)
+            startTelemetry(node)
         }
     }
 
     /** 常驻通知：隧道期间驻留前台，提示用户 VPN 正在运行 */
     private fun promoteToForeground(text: String) {
         runCatching {
-            val notification = buildNotification(text)
+            val notification = buildNotification("精灵VPN", text)
             // 带类型的重载在高版本系统上才存在，低版本退回普通前台服务
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
@@ -169,16 +173,47 @@ class RioluVpnService : VpnService() {
         }
     }
 
-    /** 连接成功后把通知文案换成当前节点，通知本身仍在前台 */
-    private fun updateNotification(node: String?) {
-        runCatching {
-            val text = if (node.isNullOrBlank()) "隧道已连接" else "隧道已连接 · $node"
-            getSystemService(NotificationManager::class.java)
-                .notify(NOTIFICATION_ID, buildNotification(text))
+    /**
+     * 通知栏实时读数：上下行速率、本次已用流量、本次连接时长。
+     *
+     * 速率来自内核对外的流量回调，每秒推一次；通知已在前台，
+     * 只更新文案不带提示音，避免每秒响一次。
+     */
+    private var telemetryJob: Job? = null
+
+    private fun startTelemetry(node: String?) {
+        telemetryJob?.cancel()
+        val repo = (applicationContext as RioluApp).container.repository
+        val title = if (node.isNullOrBlank()) "已连接" else "已连接 · $node"
+        telemetryJob = scope.launch {
+            while (status.value is VpnStatus.Connected) {
+                val speed = repo.speed.value
+                val startedAt = repo.sessionStartedAt.value
+                val elapsed = if (startedAt > 0L) System.currentTimeMillis() - startedAt else 0L
+                val sub = "${formatDuration(elapsed)} · 已用 ${formatBytes(repo.sessionTraffic.value)}"
+                val text = "↑ ${formatSpeed(speed.up)}  ↓ ${formatSpeed(speed.down)}"
+                publish(buildNotification(title, text, sub))
+                delay(TELEMETRY_INTERVAL_MILLIS)
+            }
         }
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun stopTelemetry() {
+        telemetryJob?.cancel()
+        telemetryJob = null
+    }
+
+    private fun publish(notification: Notification) {
+        runCatching {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification)
+        }.onFailure { RioluLogger.w("VpnService", "通知更新失败：${it.message}") }
+    }
+
+    private fun buildNotification(
+        title: String,
+        text: String,
+        sub: String? = null,
+    ): Notification {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
             NotificationChannel(
@@ -193,15 +228,18 @@ class RioluVpnService : VpnService() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        return Notification.Builder(this, CHANNEL_ID)
+        val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_tunnel)
             // 展开后与应用图标保持一致，避免通知里还是旧标识
             .setLargeIcon(android.graphics.drawable.Icon.createWithResource(this, R.mipmap.ic_launcher))
-            .setContentTitle("精灵VPN")
+            .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(contentIntent)
             .setOngoing(true)
-            .build()
+            // 每秒刷新读数，只有首次允许提示
+            .setOnlyAlertOnce(true)
+        if (sub != null) builder.setSubText(sub)
+        return builder.build()
     }
 
     /** 把内核运行日志转存到应用日志，隧道出问题时能直接看到内核说了什么 */
@@ -272,6 +310,7 @@ class RioluVpnService : VpnService() {
     /** 连接中途失败：撤掉前台通知并退出服务，不留一个空壳驻留 */
     private fun abandon(message: String) {
         RioluLogger.w("VpnService", "连接放弃：$message")
+        stopTelemetry()
         status.value = VpnStatus.Failed(message)
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
@@ -280,6 +319,7 @@ class RioluVpnService : VpnService() {
     /** 断开动作本身：停内核、撤通知、状态回落，供断开与重连共用 */
     private suspend fun shutdown(reason: String) {
         RioluLogger.i("VpnService", "断开隧道（$reason）")
+        stopTelemetry()
         logSocket?.cancel()
         logSocket = null
         CoreManager.stop()
@@ -323,6 +363,7 @@ class RioluVpnService : VpnService() {
 
         private const val CHANNEL_ID = "tunnel_status"
         private const val NOTIFICATION_ID = 1
+        private const val TELEMETRY_INTERVAL_MILLIS = 1_000L
 
         private const val TUN_IPV4 = "172.19.0.1"
         private const val TUN_IPV6 = "fdfe:dcba:9876::1"

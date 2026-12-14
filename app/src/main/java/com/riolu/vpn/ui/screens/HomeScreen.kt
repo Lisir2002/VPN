@@ -81,7 +81,6 @@ import com.riolu.vpn.data.VpnStatus
 import com.riolu.vpn.data.formatGb
 import com.riolu.vpn.data.toTrafficGb
 import com.riolu.vpn.ui.enterUp
-import com.riolu.vpn.ui.formatSpeed
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluMetric
@@ -107,6 +106,7 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import com.riolu.vpn.data.formatSpeed
 
 /** 首页推荐的节点数量：只给最值得用的几个，完整列表在节点页 */
 private const val RECOMMEND_COUNT = 4

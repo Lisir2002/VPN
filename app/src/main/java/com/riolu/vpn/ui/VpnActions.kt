@@ -1,5 +1,7 @@
 package com.riolu.vpn.ui
 
+import com.riolu.vpn.data.formatBytes
+
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
@@ -77,19 +79,6 @@ fun rememberVpnConnector(): (String?) -> Unit {
     }
 }
 
-fun formatBytes(bytes: Long): String {
-    if (bytes < 1024) return "$bytes B"
-    val units = listOf("KB", "MB", "GB", "TB")
-    var value = bytes.toDouble() / 1024
-    var index = 0
-    while (value >= 1024 && index < units.lastIndex) {
-        value /= 1024
-        index++
-    }
-    return String.format(Locale.US, "%.2f %s", value, units[index])
-}
-
-fun formatSpeed(bytesPerSecond: Long): String = formatBytes(bytesPerSecond) + "/s"
 
 /** 订阅地址只显示首尾，中间脱敏 */
 fun maskSubscriptionUrl(url: String): String {

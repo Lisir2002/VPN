@@ -48,6 +48,8 @@ import com.riolu.vpn.ui.theme.progressColor
 import com.riolu.vpn.ui.theme.successColor
 import com.riolu.vpn.vpn.AppRelease
 import kotlinx.coroutines.launch
+import com.riolu.vpn.data.formatBytes
+import com.riolu.vpn.data.formatSpeed
 
 /**
  * 软件更新：当前版本、可用新版本、更新日志、下载与安装。

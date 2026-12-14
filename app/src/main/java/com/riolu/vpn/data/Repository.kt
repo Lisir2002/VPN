@@ -83,6 +83,9 @@ class Repository(
     val subscriptionUrl = MutableStateFlow<String?>(null)
     val speed = MutableStateFlow(Speed())
     val sessionTraffic = MutableStateFlow(0L)
+
+    /** 本次连接的计时起点，0 表示当前没有连接 */
+    val sessionStartedAt = MutableStateFlow(0L)
     val notice = MutableStateFlow<String?>(null)
     val lastError = MutableStateFlow<String?>(null)
     val busy = MutableStateFlow(false)
@@ -889,6 +892,7 @@ class Repository(
     private fun startTrafficWatch() {
         trafficSocket?.cancel()
         sessionTraffic.value = 0L
+        sessionStartedAt.value = System.currentTimeMillis()
         trafficSocket = coreApi.traffic { up, down ->
             speed.value = Speed(up, down)
             sessionTraffic.value = sessionTraffic.value + up + down
@@ -899,6 +903,7 @@ class Repository(
         trafficSocket?.cancel()
         trafficSocket = null
         speed.value = Speed()
+        sessionStartedAt.value = 0L
     }
 
     private fun report(message: String) {
