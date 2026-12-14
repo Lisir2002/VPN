@@ -22,6 +22,12 @@ data class NodeDisplay(
     val note: String,
 )
 
+/** 名称里的推广词：出现即去掉，前后空格由后续清理收干净 */
+private val PromoNoise = Regex("""官网|官方|官方网站|官网入口|官网地址""")
+
+/** 去掉推广词后可能残留在首尾的分隔符 */
+private val EdgeSeparators = Regex("""^[\-·|_/]+|[\-·|_/]+$""")
+
 /**
  * 地区关键词 → 国家与大洲。
  *
@@ -154,6 +160,9 @@ internal fun regionOfKeyword(text: String): RegionMeta? =
 internal fun parseNodeDisplay(rawName: String, id: Long = 0L): NodeDisplay {
     val cleaned = rawName.plainName()
         .replace(UrlPattern, " ")
+        // 门户爱往名字里塞「官网」这类推广词，它们不是节点信息，先摘掉再拆段
+        .replace(PromoNoise, " ")
+        .replace(EdgeSeparators, " ")
         .replace(Regex(" +"), " ")
         .trim()
     val region = regionOfKeyword(cleaned) ?: regionOfFlag(rawName.leadingFlag())
