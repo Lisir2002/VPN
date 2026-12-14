@@ -440,6 +440,7 @@ class Repository(
             startPlanWatch()
             scheduleSilentUpdateCheck()
             scope.launch { verifySession() }
+            backgroundLineOptimize()
             return
         }
         startupHint.value = "正在验证会话"
@@ -461,6 +462,7 @@ class Repository(
         startPlanWatch()
         scheduleSilentUpdateCheck()
         refreshAll()
+        backgroundLineOptimize()
     }
 
     /**
@@ -647,6 +649,28 @@ class Repository(
     suspend fun refreshLineProbes() {
         lineProbes.value = portal.probeLines()
         lineName.value = portal.activeLineName
+    }
+
+    /**
+     * 进主界面后的后台线路优化：全量探测刷新快照；
+     * 当前线路探测不通时才切到延迟最低的可达通道，避免会话中途无谓重建。
+     */
+    private fun backgroundLineOptimize() {
+        scope.launch {
+            runCatching {
+                val probes = portal.probeLines()
+                lineProbes.value = probes
+                val currentAlive = probes
+                    .firstOrNull { it.base == portal.activeBase }?.latencyMs != null
+                if (!currentAlive) {
+                    val best = probes.filter { it.latencyMs != null }.minByOrNull { it.latencyMs!! }
+                    if (best != null && best.base != portal.activeBase) {
+                        RioluLogger.w("Repository", "后台探测发现当前线路不可达，切换到 ${best.name}")
+                        switchLine(best.base)
+                    }
+                }
+            }.onFailure { RioluLogger.w("Repository", "后台线路探测失败：${it.message}") }
+        }
     }
 
     /** 手动切换线路：换通道等于换站点，重新过校验并静默重登 */

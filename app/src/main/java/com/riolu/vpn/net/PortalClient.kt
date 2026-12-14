@@ -114,32 +114,28 @@ class PortalClient(
     private var gateReady: Boolean = false
 
     /**
-     * 启动时判断哪条线路可用。
+     * 启动时选定线路。
      *
-     * 先测当前线路，通了就不动——换线会丢掉这条通道上的会话 Cookie，
-     * 能复用就复用；只有当前线路不通时才在其它线路里按延迟挑一条。
+     * 先只探上一次保存的线路：通了就直接沿用，不等其余通道的探测结果，
+     * 把全量探测留到进主界面之后的后台做；上次线路超时再全量探测挑最优。
      */
     suspend fun selectLine(): String = withContext(Dispatchers.IO) {
         val current = base
-        val probes = LINES.map { line ->
-            async { line to probeLatency(line.base) }
-        }.awaitAll()
-        val reachable = probes.filter { it.second != null }
-        val chosen = when {
-            reachable.any { it.first.base == current } -> current
-            reachable.isNotEmpty() -> reachable.minByOrNull { it.second!! }!!.first.base
-            else -> current
+        if (probeLatency(current) != null) {
+            RioluLogger.i("Portal", "上次线路可用：$activeLineName")
+            return@withContext activeLineName
         }
-        if (chosen != current) {
+        RioluLogger.w("Portal", "上次线路超时，全量探测其余通道")
+        val results = LINES.map { line -> async { line to probeLatency(line.base) } }.awaitAll()
+        val reachable = results.filter { it.second != null }
+        val chosen = reachable.minByOrNull { it.second!! }?.first?.base
+        if (chosen != null && chosen != current) {
             base = chosen
             csrfToken = ""
             store.put(KEY_LINE, chosen)
             RioluLogger.w("Portal", "线路切换：${LINES.first { it.base == chosen }.name}")
         } else {
-            RioluLogger.i(
-                "Portal",
-                "线路保持：${activeLineName}（可用 ${reachable.size}/${LINES.size}）",
-            )
+            RioluLogger.w("Portal", "无可用新线路，保留 $activeLineName")
         }
         activeLineName
     }
