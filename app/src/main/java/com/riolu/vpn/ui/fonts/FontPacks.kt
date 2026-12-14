@@ -43,7 +43,10 @@ object FontPacks {
     val all = listOf(serif)
 
     /** 某个字体选项对应的资源包；系统字体与系统等宽不需要下载 */
-    fun of(font: AppFont): FontPack? = all.firstOrNull { it.label == font.label }
+    fun of(font: AppFont): FontPack? = when (font) {
+        AppFont.Serif -> serif
+        AppFont.System, AppFont.Mono -> null
+    }
 
     /** 体积文案，例如 19.9 MB */
     fun sizeText(bytes: Long): String =

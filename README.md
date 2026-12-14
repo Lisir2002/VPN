@@ -5,6 +5,7 @@
 - 包名：`com.riolu.vpn`
 - 只构建 `arm64-v8a`
 - 内核本体不进安装包，首次使用时按版本清单下载并校验
+- 安装包里只有系统字体，宋体等字体做成资源包放发布页，需要时按需下载
 - 应用自身也按发布页更新，走同一套线路选择
 
 ## 目录
@@ -12,7 +13,8 @@
 | 路径 | 内容 |
 | --- | --- |
 | `app/` | 应用工程（界面、数据、内核接入） |
-| `fonts-baked/` | 已裁剪的字体子集，`app/src/main/res/font` 里的字体由它生成 |
+| `fonts.json` | 字体资源包清单（包体、体积、摘要），与 `FontPacks.kt` 保持一致 |
+| `scripts/pack-fonts.sh` | 打包字体资源包并打印体积与摘要 |
 | `kernel.json` | 内核版本清单，客户端检查更新时读取 |
 | `CHANGELOG.md` | 发版说明，打 tag 时取对应段落作为发布页正文 |
 | `.github/workflows/` | 打 tag 自动构建并发布 |
@@ -38,6 +40,22 @@ keyPassword=...
 
 除联网与前台服务外，分应用代理需要列出设备上全部已装应用，清单里声明了读取应用列表的权限。
 该权限随安装生效、不需要单独授权，只在打开分应用代理时读取一次，不做其它用途。
+
+## 字体资源包
+
+安装包只带系统字体。宋体这类需要完整字形的字体打成资源包，放在发布页的 `v0.0.1-fonts` 标签下，
+应用内「外观 → 字体」点选时提示体积并下载，下完校验摘要、解压到私有目录，之后按文件取字；随时可删。
+
+发布或更新资源包：
+
+```bash
+# 原始字形放在 fonts-original/，不入库
+./scripts/pack-fonts.sh serif          # 输出 build/fontpack/serif.zip 与体积、摘要
+
+gh release upload v0.0.1-fonts build/fontpack/serif.zip fonts.json -R Lisir2002/VPN --clobber
+```
+
+体积或摘要变了要同步改三处：`FontPacks.kt` 的 `sizeBytes` 与 `sha256`、`fonts.json`、以及上面这条上传命令的文件。
 
 ## 发版
 

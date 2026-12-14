@@ -23,6 +23,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,7 +76,14 @@ internal fun AppearanceScreen(
     val dark = appearance.isDarkNow()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val serifState = FontStore.stateOf(context, FontPacks.serif)
+    // 订阅安装状态：下载进度与完成都要实时反映到卡面和对话框
+    val packStates by FontStore.states.collectAsState()
+    val serifState = packStates[FontPacks.serif.id]
+        ?: if (FontStore.isInstalled(context, FontPacks.serif)) {
+            FontPackState.Installed
+        } else {
+            FontPackState.Missing
+        }
     val serifInstalled = serifState is FontPackState.Installed
     var pending by remember { mutableStateOf<FontPack?>(null) }
 
@@ -133,7 +141,13 @@ internal fun AppearanceScreen(
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             AppFont.entries.forEach { font ->
                 val pack = FontPacks.of(font)
-                val state = pack?.let { FontStore.stateOf(context, it) } ?: FontPackState.Installed
+                val state = pack?.let {
+                    packStates[it.id] ?: if (FontStore.isInstalled(context, it)) {
+                        FontPackState.Installed
+                    } else {
+                        FontPackState.Missing
+                    }
+                } ?: FontPackState.Installed
                 FontCard(
                     font = font,
                     selected = font == appearance.font,
@@ -344,7 +358,10 @@ private fun FontPackDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text(text = "取消", color = t.textSecondary)
+                Text(
+                    text = if (state is FontPackState.Downloading) "关闭" else "取消",
+                    color = t.textSecondary,
+                )
             }
         },
     )
