@@ -195,6 +195,8 @@ class RioluVpnService : VpnService() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_tunnel)
+            // 展开后与应用图标保持一致，避免通知里还是旧标识
+            .setLargeIcon(android.graphics.drawable.Icon.createWithResource(this, R.mipmap.ic_launcher))
             .setContentTitle("精灵VPN")
             .setContentText(text)
             .setContentIntent(contentIntent)

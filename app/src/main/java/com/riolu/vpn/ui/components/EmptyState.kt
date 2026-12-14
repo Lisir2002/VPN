@@ -12,6 +12,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -42,6 +44,8 @@ fun RioluEmptyState(
         Image(
             painter = painterResource(illustration),
             contentDescription = null,
+            // 插画是单色矢量，按当前主题着色，深浅两套底上都能看清
+            colorFilter = ColorFilter.tint(t.textTertiary, BlendMode.SrcIn),
             modifier = Modifier.size(120.dp),
         )
         Spacer(modifier = Modifier.height(RioluSpace.md))

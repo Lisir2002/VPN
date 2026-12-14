@@ -20,6 +20,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -37,6 +39,7 @@ import com.riolu.vpn.ui.components.RioluInfoRow
 import com.riolu.vpn.ui.components.RioluTag
 import com.riolu.vpn.ui.components.SectionTitle
 import com.riolu.vpn.ui.theme.LocalTokens
+import com.riolu.vpn.ui.theme.successColor
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
 import kotlinx.coroutines.launch
@@ -145,6 +148,7 @@ private fun AccountResultDialog(message: String, onDismiss: () -> Unit) {
                 Image(
                     painter = painterResource(R.drawable.ic_success),
                     contentDescription = null,
+                    colorFilter = ColorFilter.tint(t.successColor, BlendMode.SrcIn),
                     modifier = Modifier.size(96.dp),
                 )
                 Spacer(modifier = Modifier.height(RioluSpace.sm))

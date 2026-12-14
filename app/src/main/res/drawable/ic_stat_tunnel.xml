@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 通知栏小图标：单色描边的芽形轮廓，与应用插画同一套线条语言 -->
+<!--
+    通知栏小图标：与应用图标同一套像素语言，取狼头正面剪影。
+    通知图标只取透明度，必须单色，眼睛与口鼻用偶奇填充挖空。
+-->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
@@ -7,19 +10,7 @@
     android:viewportHeight="24">
 
     <path
-        android:pathData="M12,21 C12,21 5,17 5,10 C5,6 8,3 12,3 C16,3 19,6 19,10 C19,17 12,21 12,21 Z"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="1.5"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round" />
-    <path
-        android:pathData="M12,21 L12,11"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="1.5"
-        android:strokeLineCap="round" />
-    <path
-        android:pathData="M12,12 C12,9 14,7 16,7"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="1.5"
-        android:strokeLineCap="round" />
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M2,0h4v2h-4zM18,0h4v2h-4zM2,2h6v2h-6zM16,2h6v2h-6zM4,4h16v2h-16zM2,6h20v2h-20zM2,8h20v2h-20zM2,10h20v2h-20zM2,12h20v2h-20zM4,14h16v2h-16zM6,16h12v2h-12zM8,18h8v2h-8zM6,8h4v2h-4zM14,8h4v2h-4zM10,14h4v2h-4z" />
 </vector>

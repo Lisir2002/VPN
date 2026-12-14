@@ -31,6 +31,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -150,6 +152,7 @@ private fun LoadingScreen(hint: String) {
         Image(
             painter = painterResource(R.drawable.ic_loading),
             contentDescription = null,
+            colorFilter = ColorFilter.tint(tokens.textSecondary, BlendMode.SrcIn),
             modifier = Modifier.size(120.dp),
         )
         Spacer(modifier = Modifier.height(RioluSpace.sm))

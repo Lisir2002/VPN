@@ -33,6 +33,7 @@ internal enum class ProfilePage(val title: String) {
     Permissions("权限管理"),
     Appearance("主题"),
     Logs("运行日志"),
+    About("关于精灵VPN"),
 }
 
 /**

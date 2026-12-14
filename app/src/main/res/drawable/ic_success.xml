@@ -11,20 +11,23 @@
 
     <!-- 一点 soft 粉：衬在圆后面的偏心圆 -->
     <path
-        android:fillColor="@color/soft"
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.10"
         android:pathData="M64,64 m-30,0 a30,30 0 1,0 60,0 a30,30 0 1,0 -60,0" />
 
     <!-- 圆：留一个缺口，保留手绘感 -->
     <path
         android:pathData="M84.6,49.2 A31,31 0 1,0 88.2,70.6"
-        android:strokeColor="@color/ink"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.62"
         android:strokeWidth="1.5"
         android:strokeLineCap="round" />
 
     <!-- 对勾 -->
     <path
         android:pathData="M45,62.5 L56.5,73.5 L75.5,47.5"
-        android:strokeColor="@color/ink"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.62"
         android:strokeWidth="1.5"
         android:strokeLineCap="round"
         android:strokeLineJoin="round" />
@@ -32,7 +35,8 @@
     <!-- 手绘小星 -->
     <path
         android:pathData="M90,34 L96,34 M93,31 L93,37"
-        android:strokeColor="@color/muted"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.34"
         android:strokeWidth="1.5"
         android:strokeLineCap="round" />
 </vector>

@@ -45,6 +45,7 @@ import com.riolu.vpn.ui.components.RioluTag
 import com.riolu.vpn.ui.components.RioluTopBar
 import com.riolu.vpn.ui.components.SectionTitle
 import com.riolu.vpn.ui.icons.RioluIcons
+import com.riolu.vpn.ui.screens.profile.AboutScreen
 import com.riolu.vpn.ui.screens.profile.AccountScreen
 import com.riolu.vpn.ui.screens.profile.AppearanceScreen
 import com.riolu.vpn.ui.screens.profile.KernelScreen
@@ -79,7 +80,6 @@ fun ProfileScreen(
     onAppearance: (Appearance) -> Unit,
 ) {
     val user by repo.user.collectAsState()
-    val nodes by repo.nodes.collectAsState()
     val kernelStatus by repo.kernelStatus.collectAsState()
     val lineName by repo.lineName.collectAsState()
     val appUpdate by repo.appUpdate.collectAsState()
@@ -122,6 +122,11 @@ fun ProfileScreen(
             ProfilePage.Update -> UpdateScreen(repo = repo, onBack = { page = null })
             ProfilePage.Routing -> AppRoutingScreen(repo = repo, onBack = { page = null })
             ProfilePage.Logs -> LogsScreen(onBack = { page = null })
+            ProfilePage.About -> AboutScreen(
+                repo = repo,
+                onBack = { page = null },
+                onOpenUpdate = { page = ProfilePage.Update.name },
+            )
         }
         return
     }
@@ -264,9 +269,11 @@ fun ProfileScreen(
                         onClick = { page = ProfilePage.Update.name },
                     )
                     RioluDivider()
-                    RioluNavRow(title = "版本", value = BuildConfig.VERSION_NAME)
-                    RioluDivider()
-                    RioluNavRow(title = "节点数量", value = "${nodes.size} 个")
+                    RioluNavRow(
+                        title = "关于精灵VPN",
+                        value = BuildConfig.VERSION_NAME,
+                        onClick = { page = ProfilePage.About.name },
+                    )
                 }
             }
 
