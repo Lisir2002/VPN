@@ -43,6 +43,7 @@ import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluCard
+import com.riolu.vpn.ui.components.RioluChip
 import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluSegmented
@@ -77,6 +78,7 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
     var allow by remember(savedAllow) { mutableStateOf(savedAllow) }
     var deny by remember(savedDeny) { mutableStateOf(savedDeny) }
     var keyword by remember { mutableStateOf("") }
+    var userOnly by remember { mutableStateOf(false) }
 
     var entries by remember { mutableStateOf<List<AppEntry>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
@@ -87,14 +89,12 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
 
     val dirty = edit != mode || allow != savedAllow || deny != savedDeny
     val chosen = if (edit == AppRoutingMode.Deny) deny else allow
-    val visible = remember(entries, keyword) {
-        if (keyword.isBlank()) {
-            entries
-        } else {
-            entries.filter {
-                it.label.contains(keyword, ignoreCase = true) ||
-                    it.packageName.contains(keyword, ignoreCase = true)
-            }
+    val visible = remember(entries, keyword, userOnly) {
+        entries.filter { entry ->
+            (!userOnly || !entry.system) &&
+                (keyword.isBlank() ||
+                    entry.label.contains(keyword, ignoreCase = true) ||
+                    entry.packageName.contains(keyword, ignoreCase = true))
         }
     }
 
@@ -185,26 +185,42 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
                 }
 
                 item(key = "count") {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RioluChip(
+                                text = "只看用户应用",
+                                selected = userOnly,
+                                onClick = { userOnly = !userOnly },
+                            )
+                            Spacer(modifier = Modifier.weight(1f))
+                            if (chosen.isNotEmpty()) {
+                                Text(
+                                    text = "清空",
+                                    style = RioluType.caption,
+                                    color = t.textSecondary,
+                                    modifier = Modifier
+                                        .clip(RioluShape.pill)
+                                        .clickable {
+                                            if (edit == AppRoutingMode.Deny) {
+                                                deny = emptySet()
+                                            } else {
+                                                allow = emptySet()
+                                            }
+                                        }
+                                        .padding(horizontal = RioluSpace.xs, vertical = 6.dp),
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = if (loading) "正在读取应用列表…" else "已选 ${chosen.size} 个 / 共 ${entries.size} 个",
+                            text = if (loading) {
+                                "正在读取应用列表…"
+                            } else {
+                                "已选 ${chosen.size} 个 / 共 ${entries.size} 个，含系统组件"
+                            },
                             style = RioluType.caption,
                             color = t.textTertiary,
-                            modifier = Modifier.weight(1f),
                         )
-                        if (chosen.isNotEmpty()) {
-                            Text(
-                                text = "清空",
-                                style = RioluType.caption,
-                                color = t.textSecondary,
-                                modifier = Modifier
-                                    .clip(RioluShape.pill)
-                                    .clickable {
-                                        if (edit == AppRoutingMode.Deny) deny = emptySet() else allow = emptySet()
-                                    }
-                                    .padding(horizontal = RioluSpace.xs, vertical = 6.dp),
-                            )
-                        }
                     }
                 }
 
@@ -239,6 +255,12 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = "改动名单会重建隧道，正在连接时会短暂断流。",
+                            style = RioluType.caption,
+                            color = t.textTertiary,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "系统组件也在列表内，勾选后它们的流量同样进隧道，可能影响推送与系统服务，谨慎勾选。",
                             style = RioluType.caption,
                             color = t.textTertiary,
                         )
@@ -290,12 +312,23 @@ private fun AppRow(entry: AppEntry, checked: Boolean, onToggle: () -> Unit) {
         AppIcon(packageName = entry.packageName, size = 38.dp)
         Spacer(modifier = Modifier.width(RioluSpace.sm))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = entry.label,
-                style = RioluType.body,
-                color = t.textPrimary,
-                maxLines = 1,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = entry.label,
+                    style = RioluType.body,
+                    color = t.textPrimary,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (entry.system) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "系统",
+                        style = RioluType.footnote,
+                        color = t.textTertiary,
+                    )
+                }
+            }
             Text(
                 text = entry.packageName,
                 style = RioluType.caption,

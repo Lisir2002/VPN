@@ -1,7 +1,7 @@
 package com.riolu.vpn.ui
 
 import android.content.Context
-import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
@@ -12,17 +12,19 @@ import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** 可选的应用项：包名用于分流名单，名称用于展示 */
+/** 可选的应用项：包名用于分流名单，名称用于展示，系统应用单独标记 */
 data class AppEntry(
     val packageName: String,
     val label: String,
+    val system: Boolean = false,
 )
 
 /**
  * 可代理的应用清单。
  *
- * 只按启动图标查，能覆盖用户日常点开的应用，也不要求「读取已安装应用列表」这类敏感权限；
- * 应用图标按需加载并缓存，装了几百个应用也不会在列表里卡顿。
+ * 列出设备上全部已装应用，含没有启动图标的系统组件；
+ * 读取全部应用依赖清单里声明的「读取应用列表」权限，用户可以在系统设置里随时收回。
+ * 图标按需加载并缓存，装了几百个应用也不会在列表里卡顿。
  */
 object AppCatalog {
 
@@ -30,28 +32,35 @@ object AppCatalog {
 
     suspend fun entries(context: Context): List<AppEntry> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolved = runCatching {
+        val installed = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+                pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
             } else {
                 @Suppress("DEPRECATION")
-                pm.queryIntentActivities(intent, 0)
+                pm.getInstalledApplications(0)
             }
         }.getOrDefault(emptyList())
 
-        resolved.asSequence()
-            .mapNotNull { info ->
-                val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
-                val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault(pkg)
-                pkg to label
+        installed.asSequence()
+            .filter { it.packageName != context.packageName }
+            .map { info ->
+                val label = runCatching { info.loadLabel(pm)?.toString().orEmpty() }
+                    .getOrDefault("")
+                    .ifBlank { info.packageName }
+                AppEntry(
+                    packageName = info.packageName,
+                    label = label,
+                    system = info.isSystemApp(),
+                )
             }
-            .filter { it.first != context.packageName }
-            .distinctBy { it.first }
-            .map { AppEntry(it.first, it.second) }
-            .sortedBy { it.label.lowercase() }
+            .distinctBy { it.packageName }
+            // 用户自己装的应用排在前面，系统组件沉底
+            .sortedWith(compareBy<AppEntry> { it.system }.thenBy { it.label.lowercase() })
             .toList()
     }
+
+    private fun ApplicationInfo.isSystemApp(): Boolean =
+        (flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
 
     /** 应用图标：先用缓存，没有就在后台解码，失败留空由界面画占位 */
     suspend fun icon(context: Context, packageName: String): ImageBitmap? {
