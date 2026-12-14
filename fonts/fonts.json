@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "base": "https://raw.githubusercontent.com/Lisir2002/VPN/main/fonts/",
+  "packs": [
+    {
+      "id": "serif",
+      "name": "宋体",
+      "note": "完整思源宋体，含常规与中粗两档",
+      "file": "serif.zip",
+      "size": 19938784,
+      "sha256": "84629d7be4e01c9d96c7d258536aa54fb5f4f95be3afecb744e3ade76ba5bf90",
+      "fonts": [
+        {
+          "file": "noto_serif_sc_regular.otf",
+          "weight": 400
+        },
+        {
+          "file": "noto_serif_sc_semibold.otf",
+          "weight": 600
+        }
+      ]
+    },
+    {
+      "id": "kaiti",
+      "name": "楷体",
+      "note": "霞鹜文楷，笔画带手写味，正文读起来更松弛",
+      "file": "kaiti.zip",
+      "size": 11715454,
+      "sha256": "b757f7a34c641bb691c127fd3517dab1eb579d805b4f50839b77afbf8bd5b1f6",
+      "fonts": [
+        {
+          "file": "LXGWWenKai-Regular.ttf",
+          "weight": 400
+        }
+      ]
+    },
+    {
+      "id": "smiley",
+      "name": "得意黑",
+      "note": "倾斜的展示字体，标题有劲，长文少用它",
+      "file": "smiley.zip",
+      "size": 1645014,
+      "sha256": "f871e7be61b05cdda265a460dd78f918c27f93afbe3e75176a45ff0387ffe522",
+      "fonts": [
+        {
+          "file": "SmileySans-Oblique.otf",
+          "weight": 400
+        }
+      ]
+    },
+    {
+      "id": "marker",
+      "name": "漫黑",
+      "note": "霞鹜漫黑，圆头笔画的漫画感，勾重点够醒目",
+      "file": "marker.zip",
+      "size": 1848481,
+      "sha256": "c9923a5e943335c7a118f183675b78e1a0ca1045bab8bb73e8b5286a65aecf9e",
+      "fonts": [
+        {
+          "file": "LXGWMarkerGothic-Regular.ttf",
+          "weight": 400
+        }
+      ]
+    }
+  ]
+}

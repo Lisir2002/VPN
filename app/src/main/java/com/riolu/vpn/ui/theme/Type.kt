@@ -11,8 +11,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.riolu.vpn.ui.fonts.FontCatalog
 import com.riolu.vpn.ui.fonts.FontPackState
-import com.riolu.vpn.ui.fonts.FontPacks
 import com.riolu.vpn.ui.fonts.FontStore
 
 /**
@@ -22,7 +22,7 @@ import com.riolu.vpn.ui.fonts.FontStore
  * 缺字时回退由系统决定。字号比例是等比缩放，层级关系（标题 / 正文 / 注释）不变。
  */
 
-val LocalAppFont = staticCompositionLocalOf { AppFont.System }
+val LocalAppFont = staticCompositionLocalOf { AppFont.System.id }
 val LocalFontScale = staticCompositionLocalOf { FontScale.Standard }
 
 /**
@@ -32,24 +32,19 @@ val LocalFontScale = staticCompositionLocalOf { FontScale.Standard }
  * 没装或装坏时退回系统字体，界面不会因为缺字而空白。
  */
 @Composable
-fun appFontFamily(font: AppFont = LocalAppFont.current): FontFamily {
+fun appFontFamily(fontId: String = LocalAppFont.current): FontFamily {
     val context = LocalContext.current
-    // 订阅安装状态：下载完成的那一刻，页面要立刻换成新字形
+    // 订阅安装状态与资源包目录：下载完成或目录更新时，页面要立刻换成新字形
     val packStates by FontStore.states.collectAsState()
-    return when (font) {
-        AppFont.System -> FontFamily.Default
-        AppFont.Mono -> FontFamily.Monospace
-        AppFont.Serif -> {
-            val pack = FontPacks.serif
-            val state = packStates[pack.id]
-            val ready = state is FontPackState.Installed || FontStore.isInstalled(context, pack)
-            if (!ready) {
-                FontFamily.Default
-            } else {
-                remember(state) { FontStore.family(context, pack) } ?: FontFamily.Default
-            }
-        }
-    }
+    val packs by FontCatalog.packs.collectAsState()
+    if (fontId == AppFont.System.id) return FontFamily.Default
+    if (fontId == AppFont.Mono.id) return FontFamily.Monospace
+
+    val pack = packs.firstOrNull { it.fontId == fontId } ?: return FontFamily.Default
+    val state = packStates[pack.id]
+    val ready = state is FontPackState.Installed || FontStore.isInstalled(context, pack)
+    if (!ready) return FontFamily.Default
+    return remember(state, pack.sha256) { FontStore.family(context, pack) } ?: FontFamily.Default
 }
 
 /**

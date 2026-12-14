@@ -35,13 +35,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.riolu.vpn.ui.components.SectionTitle
 import com.riolu.vpn.ui.fonts.FontPack
 import com.riolu.vpn.ui.fonts.FontPackState
-import com.riolu.vpn.ui.fonts.FontPacks
+import com.riolu.vpn.ui.fonts.FontCatalog
 import com.riolu.vpn.ui.fonts.FontStore
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.AppFont
@@ -76,21 +77,24 @@ internal fun AppearanceScreen(
     val dark = appearance.isDarkNow()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    // 订阅安装状态：下载进度与完成都要实时反映到卡面和对话框
+    // 订阅安装状态与字体目录：下载进度、完成、目录更新都要实时反映到卡面
     val packStates by FontStore.states.collectAsState()
-    val serifState = packStates[FontPacks.serif.id]
-        ?: if (FontStore.isInstalled(context, FontPacks.serif)) {
-            FontPackState.Installed
-        } else {
-            FontPackState.Missing
-        }
-    val serifInstalled = serifState is FontPackState.Installed
+    val packs by FontCatalog.packs.collectAsState()
+    val catalogHint by FontCatalog.hint.collectAsState()
     var pending by remember { mutableStateOf<FontPack?>(null) }
+    val pendingState = pending?.let { packState(context, it, packStates) }
+
+    // 打开页面时顺手拉一次目录，发布页加了新字体不用更新应用
+    LaunchedEffect(Unit) {
+        FontCatalog.loadCache(context)
+        FontCatalog.refresh(context)
+    }
 
     // 下载完成时把字体切过去，用户点的那一下不该白点
-    LaunchedEffect(serifState, pending) {
-        if (serifState is FontPackState.Installed && pending != null) {
-            onAppearance(appearance.copy(font = AppFont.Serif))
+    LaunchedEffect(pendingState, pending) {
+        val pack = pending
+        if (pack != null && pendingState is FontPackState.Installed) {
+            onAppearance(appearance.copy(fontId = pack.fontId))
             pending = null
         }
     }
@@ -138,75 +142,87 @@ internal fun AppearanceScreen(
 
         SectionTitle(text = "字体")
         Spacer(modifier = Modifier.height(RioluSpace.xs))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            AppFont.entries.forEach { font ->
-                val pack = FontPacks.of(font)
-                val state = pack?.let {
-                    packStates[it.id] ?: if (FontStore.isInstalled(context, it)) {
-                        FontPackState.Installed
-                    } else {
-                        FontPackState.Missing
+        if (catalogHint != null) {
+            Text(text = catalogHint.orEmpty(), style = RioluType.footnote, color = t.textTertiary)
+            Spacer(modifier = Modifier.height(6.dp))
+        }
+        val options = remember(packs) { fontOptions(packs) }
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            options.chunked(2).forEach { pair ->
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    pair.forEach { option ->
+                        val state = option.pack?.let { packState(context, it, packStates) }
+                            ?: FontPackState.Installed
+                        FontCard(
+                            option = option,
+                            selected = option.fontId == appearance.fontId,
+                            state = state,
+                            onClick = {
+                                when {
+                                    // 内置字体随点随用；已下载的资源包直接切
+                                    option.pack == null || state is FontPackState.Installed ->
+                                        onAppearance(appearance.copy(fontId = option.fontId))
+                                    else -> pending = option.pack
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
                     }
-                } ?: FontPackState.Installed
-                FontCard(
-                    font = font,
-                    selected = font == appearance.font,
-                    state = state,
-                    onClick = {
-                        when {
-                            // 系统字体与系统等宽随点随用
-                            pack == null -> onAppearance(appearance.copy(font = font))
-                            state is FontPackState.Installed -> onAppearance(appearance.copy(font = font))
-                            state is FontPackState.Downloading -> scope.launch {
-                                pending = pack
-                            }
-                            else -> {
-                                pending = pack
-                            }
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                )
+                    if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
+                }
             }
         }
 
-        if (serifInstalled) {
+        // 已下载的资源包逐个列出，占了多少空间、删不删一目了然
+        val installed = options.mapNotNull { option -> option.pack }
+            .filter { packState(context, it, packStates) is FontPackState.Installed }
+        if (installed.isNotEmpty()) {
             Spacer(modifier = Modifier.height(RioluSpace.sm))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(t.bgSurface)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "宋体资源包已下载",
-                        style = RioluType.bodyStrong,
-                        color = t.textPrimary,
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "${FontPacks.sizeText(FontPacks.serif.sizeBytes)} · 删除后想用再下",
-                        style = RioluType.caption,
-                        color = t.textTertiary,
-                    )
-                }
-                Text(
-                    text = "删除",
-                    style = RioluType.caption,
-                    color = t.textSecondary,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable {
-                            if (appearance.font == AppFont.Serif) {
-                                onAppearance(appearance.copy(font = AppFont.System))
-                            }
-                            scope.launch { FontStore.remove(context, FontPacks.serif) }
+            Text(
+                text = "已下载",
+                style = RioluType.caption,
+                color = t.textTertiary,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                installed.forEach { pack ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(t.bgSurface)
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${pack.label}资源包",
+                                style = RioluType.bodyStrong,
+                                color = t.textPrimary,
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "${FontCatalog.sizeText(pack.sizeBytes)} · 删除后想用再下",
+                                style = RioluType.caption,
+                                color = t.textTertiary,
+                            )
                         }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                )
+                        Text(
+                            text = "删除",
+                            style = RioluType.caption,
+                            color = t.textSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    if (appearance.fontId == pack.fontId) {
+                                        onAppearance(appearance.copy(fontId = AppFont.System.id))
+                                    }
+                                    scope.launch { FontStore.remove(context, pack) }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
+                }
             }
         }
 
@@ -244,7 +260,7 @@ internal fun AppearanceScreen(
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "字体 · ${appearance.font.label}　字号 · ${appearance.scale.label}",
+                text = "字体 · ${fontLabel(appearance.fontId, packs)}　字号 · ${appearance.scale.label}",
                 style = RioluType.caption,
                 color = t.textTertiary,
             )
@@ -253,7 +269,7 @@ internal fun AppearanceScreen(
         Spacer(modifier = Modifier.height(RioluSpace.md))
 
         Text(
-            text = "安装包里只有系统字体，宋体这类字体做成资源包放在发布页，需要时下载完整字形，占的空间随时能删。",
+            text = "安装包里只有系统字体。其余字体放在发布页的字体目录里，应用只认清单，目录里加了新字体，这里就会多出一项，不用更新应用。",
             style = RioluType.footnote,
             color = t.textTertiary,
         )
@@ -262,7 +278,7 @@ internal fun AppearanceScreen(
     pending?.let { pack ->
         FontPackDialog(
             pack = pack,
-            state = serifState,
+            state = pendingState ?: FontPackState.Missing,
             onDownload = { scope.launch { FontStore.install(context, pack) } },
             onDismiss = { pending = null },
         )
@@ -300,8 +316,8 @@ private fun FontPackDialog(
                     is FontPackState.Downloading -> {
                         val percent = if (state.total > 0) state.bytes * 100 / state.total else 0L
                         Text(
-                            text = "已下载 ${FontPacks.sizeText(state.bytes)} / " +
-                                FontPacks.sizeText(state.total) + "（$percent%）",
+                            text = "已下载 ${FontCatalog.sizeText(state.bytes)} / " +
+                                FontCatalog.sizeText(state.total) + "（$percent%）",
                             style = RioluType.caption,
                             color = t.textSecondary,
                         )
@@ -315,7 +331,7 @@ private fun FontPackDialog(
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = "线路 ${state.source.ifBlank { "探测中" }} · " +
-                                "${FontPacks.sizeText(state.speedBps)}/s",
+                                "${FontCatalog.sizeText(state.speedBps)}/s",
                             style = RioluType.caption,
                             color = t.textTertiary,
                         )
@@ -327,7 +343,7 @@ private fun FontPackDialog(
 
                     else -> {
                         Text(
-                            text = "${pack.note}，约 ${FontPacks.sizeText(pack.sizeBytes)}。",
+                            text = "${pack.note}，约 ${FontCatalog.sizeText(pack.sizeBytes)}。",
                             style = RioluType.body,
                             color = t.textSecondary,
                         )
@@ -485,10 +501,35 @@ private fun Swatch(color: Color, border: Color? = null) {
     )
 }
 
-/** 字体卡：用「永」字自证字形，字族本身随选项变化 */
+/** 页面里的一个字体选项：内置字体没有资源包，需要下载的带包信息 */
+private data class FontOption(
+    val fontId: String,
+    val label: String,
+    val pack: FontPack?,
+)
+
+private fun fontOptions(packs: List<FontPack>): List<FontOption> = buildList {
+    AppFont.entries.forEach { add(FontOption(fontId = it.id, label = it.label, pack = null)) }
+    packs.forEach { add(FontOption(fontId = it.fontId, label = it.label, pack = it)) }
+}
+
+private fun fontLabel(fontId: String, packs: List<FontPack>): String {
+    AppFont.entries.firstOrNull { it.id == fontId }?.let { return it.label }
+    return packs.firstOrNull { it.fontId == fontId }?.label ?: "黑体"
+}
+
+/** 某个资源包当前处于哪一档状态：内存里的进度优先，其次看磁盘 */
+private fun packState(
+    context: android.content.Context,
+    pack: FontPack,
+    states: Map<String, FontPackState>,
+): FontPackState = states[pack.id]
+    ?: if (FontStore.isInstalled(context, pack)) FontPackState.Installed else FontPackState.Missing
+
+/** 字体卡：用「永」字自证字形，需要下载的字体在卡面标出体积与进度 */
 @Composable
 private fun FontCard(
-    font: AppFont,
+    option: FontOption,
     selected: Boolean,
     state: FontPackState,
     onClick: () -> Unit,
@@ -497,9 +538,15 @@ private fun FontCard(
     val t = LocalTokens.current
     val scale = LocalFontScale.current.factor
     val shape = RoundedCornerShape(14.dp)
+    // 只有装好的资源包才能用它的字形预览，没装时先用系统字体占位
+    val family = if (option.pack == null || state is FontPackState.Installed) {
+        appFontFamily(option.fontId)
+    } else {
+        FontFamily.Default
+    }
     Column(
         modifier = modifier
-            .height(100.dp)
+            .height(104.dp)
             .clip(shape)
             .background(if (selected) t.textPrimary else t.bgSurface)
             .border(1.dp, if (selected) t.textPrimary else t.border, shape)
@@ -514,7 +561,7 @@ private fun FontCard(
         Text(
             text = "永",
             style = TextStyle(
-                fontFamily = appFontFamily(font),
+                fontFamily = family,
                 fontSize = (26 * scale).sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (selected) t.textInverse else t.textPrimary,
@@ -522,19 +569,19 @@ private fun FontCard(
         )
         Spacer(modifier = Modifier.height(2.dp))
         Text(
-            text = font.label,
+            text = option.label,
             style = RioluType.caption,
             color = if (selected) t.textInverse.copy(alpha = 0.7f) else t.textTertiary,
+            maxLines = 1,
         )
-        // 需要下载的字体在卡面下方标出状态，不用再进二级页猜
         val hint = when (state) {
-            FontPackState.Missing -> "资源包 ${FontPacks.sizeText(FontPacks.serif.sizeBytes)}"
+            FontPackState.Missing -> "资源包 ${FontCatalog.sizeText(option.pack?.sizeBytes ?: 0L)}"
             is FontPackState.Downloading -> {
                 val percent = if (state.total > 0) state.bytes * 100 / state.total else 0L
                 "下载中 $percent%"
             }
+            is FontPackState.Failed -> "下载失败，点此重试"
             FontPackState.Installed -> null
-            is FontPackState.Failed -> "下载失败，重试"
         }
         if (hint != null) {
             Spacer(modifier = Modifier.height(2.dp))

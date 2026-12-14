@@ -13,8 +13,8 @@
 | 路径 | 内容 |
 | --- | --- |
 | `app/` | 应用工程（界面、数据、内核接入） |
-| `fonts.json` | 字体资源包清单（包体、体积、摘要），与 `FontPacks.kt` 保持一致 |
-| `scripts/pack-fonts.sh` | 打包字体资源包并打印体积与摘要 |
+| `fonts/` | 字体资源包与清单 `fonts.json`，应用运行时按清单加载 |
+| `scripts/fonts-manifest.py` | 按 `fonts/` 里的压缩包重写清单（体积、摘要自动算） |
 | `kernel.json` | 内核版本清单，客户端检查更新时读取 |
 | `CHANGELOG.md` | 发版说明，打 tag 时取对应段落作为发布页正文 |
 | `.github/workflows/` | 打 tag 自动构建并发布 |
@@ -43,19 +43,27 @@ keyPassword=...
 
 ## 字体资源包
 
-安装包只带系统字体。宋体这类需要完整字形的字体打成资源包，放在发布页的 `v0.0.1-fonts` 标签下，
-应用内「外观 → 字体」点选时提示体积并下载，下完校验摘要、解压到私有目录，之后按文件取字；随时可删。
+安装包只带系统字体。其余字体打成压缩包放在仓库的 `fonts/` 目录，配一份 `fonts.json` 清单：
+客户端启动时（以及打开主题页时）拉这份清单，按清单里的地址下载、按摘要校验、解压到私有目录后按文件取字。
 
-发布或更新资源包：
+**加一款字体只需要三步，不用改代码、不用重新发版：**
 
 ```bash
-# 原始字形放在 fonts-original/，不入库
-./scripts/pack-fonts.sh serif          # 输出 build/fontpack/serif.zip 与体积、摘要
+# 1. 把字体压缩包放进 fonts/（里面放 ttf/otf，OFL 等可再分发授权）
+cp 某字体.zip fonts/newfont.zip
 
-gh release upload v0.0.1-fonts build/fontpack/serif.zip fonts.json -R Lisir2002/VPN --clobber
+# 2. 重算清单：新包自动补一条，已登记的包保留名称与说明
+python3 scripts/fonts-manifest.py
+
+# 3. 手改 fonts/fonts.json 里新包的中文名与说明，然后提交
+git add fonts && git commit -m "新增某某字体资源包" && git push
 ```
 
-体积或摘要变了要同步改三处：`FontPacks.kt` 的 `sizeBytes` 与 `sha256`、`fonts.json`、以及上面这条上传命令的文件。
+推送后用户打开「我的 → 主题 → 字体」就能看到新字体，点击下载即可，应用无需更新。
+清单里的 `base` 指向仓库 `fonts/` 目录的原始地址，包也可以改成发布页直链（填 `url` 字段覆盖 `base + file`）。
+
+字体授权一律记在 `fonts/LICENSES.md`，新增字体记得补一行。
+早前发过的 `v0.0.1-fonts` 发布页是这套做法的前身，现在应用只读仓库目录，那个发布页可以不用管。
 
 ## 发版
 

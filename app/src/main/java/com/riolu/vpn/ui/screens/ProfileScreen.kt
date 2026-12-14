@@ -56,6 +56,8 @@ import com.riolu.vpn.ui.screens.profile.ProfilePage
 import com.riolu.vpn.ui.screens.profile.expiryText
 import com.riolu.vpn.ui.screens.profile.kernelStatusText
 import com.riolu.vpn.ui.screens.profile.trafficFraction
+import com.riolu.vpn.ui.fonts.FontCatalog
+import com.riolu.vpn.ui.theme.AppFont
 import com.riolu.vpn.ui.theme.Appearance
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluSpace
@@ -89,6 +91,11 @@ fun ProfileScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val t = LocalTokens.current
+    // 主题摘要里的字体名要跟着资源包目录走，目录里加了字体这里也能显示对
+    val fontPacks by FontCatalog.packs.collectAsState()
+    val fontLabel = AppFont.entries.firstOrNull { it.id == appearance.fontId }?.label
+        ?: fontPacks.firstOrNull { it.fontId == appearance.fontId }?.label
+        ?: "黑体"
     var page by rememberSaveable { mutableStateOf<String?>(null) }
     var lineSheetOpen by remember { mutableStateOf(false) }
     var needsPermission by remember { mutableStateOf(AppPermissions.missing(context) != null) }
@@ -225,7 +232,7 @@ fun ProfileScreen(
                     RioluDivider()
                     RioluNavRow(
                         title = "主题",
-                        value = appearance.summary(),
+                        value = appearance.summary(fontLabel),
                         onClick = { page = ProfilePage.Appearance.name },
                     )
                     RioluDivider()

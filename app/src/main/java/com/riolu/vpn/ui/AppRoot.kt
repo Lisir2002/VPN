@@ -57,6 +57,7 @@ import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.PermissionDialog
 import com.riolu.vpn.ui.components.RioluNotice
 import com.riolu.vpn.ui.components.rememberGlassBarTokens
+import com.riolu.vpn.ui.fonts.FontCatalog
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.screens.AppRoutingScreen
 import com.riolu.vpn.ui.screens.HomeScreen
@@ -97,6 +98,13 @@ fun AppRoot(repo: Repository) {
         WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !tokens.isDark
     }
 
+    // 字体目录在启动时读一次：缓存先顶上，随后拉最新清单，主题页才有完整的字体列表
+    val appContext = LocalContext.current
+    LaunchedEffect(Unit) {
+        FontCatalog.loadCache(appContext)
+        FontCatalog.refresh(appContext)
+    }
+
     val barTokens = rememberGlassBarTokens()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     // 滚动容器末尾留白：胶囊高度 + 与导航栏的间距 + 导航栏高度 + 一点呼吸
@@ -107,7 +115,7 @@ fun AppRoot(repo: Repository) {
     CompositionLocalProvider(
         LocalDensity provides Density(density = baseDensity.density, fontScale = 1f),
         LocalTokens provides tokens,
-        LocalAppFont provides appearance.font,
+        LocalAppFont provides appearance.fontId,
         LocalFontScale provides appearance.scale,
         LocalBarReserve provides barReserve,
     ) {
