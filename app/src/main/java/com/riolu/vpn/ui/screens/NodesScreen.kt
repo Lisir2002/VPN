@@ -2,7 +2,7 @@ package com.riolu.vpn.ui.screens
 
 import com.riolu.vpn.ui.components.HideBottomBar
 import com.riolu.vpn.ui.components.LocalBarReserve
-import com.riolu.vpn.ui.components.ScreenHeader
+import com.riolu.vpn.ui.components.RioluTopBar
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -208,7 +208,7 @@ fun NodesScreen(
             .background(t.bgBase),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            ScreenHeader(
+            RioluTopBar(
                 title = "全球节点",
                 subtitle = when {
                     timeouts.values.any { it } -> "${nodes.size} 个 · ${timeouts.values.count { it }} 个超时"

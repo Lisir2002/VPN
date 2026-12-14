@@ -2,7 +2,7 @@ package com.riolu.vpn.ui.screens
 
 import com.riolu.vpn.ui.components.HideBottomBar
 import com.riolu.vpn.ui.components.LocalBarReserve
-import com.riolu.vpn.ui.components.ScreenHeader
+import com.riolu.vpn.ui.components.RioluTopBar
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -163,7 +163,7 @@ fun HomeScreen(
             .background(t.bgBase),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            ScreenHeader(
+            RioluTopBar(
                 title = "精灵VPN",
                 actions = {
                     DarkIconButton(

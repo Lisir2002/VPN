@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -64,7 +63,7 @@ import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluSegmented
 import com.riolu.vpn.ui.components.RioluTextField
-import com.riolu.vpn.ui.components.ScreenHeader
+import com.riolu.vpn.ui.components.RioluTopBar
 import com.riolu.vpn.ui.components.ScreenPadding
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.reconnectVpn
@@ -152,21 +151,11 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            // 本页盖在主界面之上，状态栏区域要自己让出来
-            .background(t.bgBase)
-            .statusBarsPadding(),
+            // 状态栏留白由顶栏统一处理，这里只铺底色
+            .background(t.bgBase),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-        ScreenHeader(
-            title = "分应用代理",
-            leading = {
-                RioluIconButton(
-                    icon = RioluIcons.back,
-                    contentDescription = "返回",
-                    onClick = onBack,
-                )
-            },
-        )
+        RioluTopBar(title = "分应用代理", onBack = onBack)
 
         Box(
             modifier = Modifier

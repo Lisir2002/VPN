@@ -42,7 +42,7 @@ import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluNavRow
 import com.riolu.vpn.ui.components.RioluTag
-import com.riolu.vpn.ui.components.ScreenHeader
+import com.riolu.vpn.ui.components.RioluTopBar
 import com.riolu.vpn.ui.components.SectionTitle
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.screens.profile.AccountScreen
@@ -128,7 +128,7 @@ fun ProfileScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         // 顶栏固定，滚动只发生在下面的内容区
-        ScreenHeader(
+        RioluTopBar(
             title = "我的",
             actions = {
                 RioluIconButton(

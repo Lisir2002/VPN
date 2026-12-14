@@ -222,13 +222,16 @@ private fun MainScaffold(
                 onBack = { detailNode = null },
             )
         } else {
-            Scaffold(containerColor = tokens.bgBase) { padding ->
+            // 系统栏内边距不在这里处理：顶栏让状态栏、底栏让导航栏，各自负责一层
+            Scaffold(
+                containerColor = tokens.bgBase,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            ) { _ ->
                 // 内容铺到屏幕底部，底栏背后才有可模糊的画面；
                 // 末尾留白交给各页滚动容器按 LocalBarReserve 处理
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = padding.calculateTopPadding())
                         .hazeSource(state = hazeState),
                 ) {
                     CompositionLocalProvider(LocalBarChrome provides barChrome) {

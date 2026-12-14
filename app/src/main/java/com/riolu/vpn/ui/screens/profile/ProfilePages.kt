@@ -17,7 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluIconButton
-import com.riolu.vpn.ui.components.ScreenHeader
+import com.riolu.vpn.ui.components.RioluTopBar
 import com.riolu.vpn.ui.components.ScreenPadding
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.LocalTokens
@@ -47,16 +47,7 @@ internal fun ProfileSubPage(
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         // 标题行留在滚动容器之外：二级页翻到底时返回键也在原位
-        ScreenHeader(
-            title = title,
-            leading = {
-                RioluIconButton(
-                    icon = RioluIcons.back,
-                    contentDescription = "返回",
-                    onClick = onBack,
-                )
-            },
-        )
+        RioluTopBar(title = title, onBack = onBack)
         Column(
             modifier = Modifier
                 .weight(1f)

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.statusBars
@@ -56,6 +57,7 @@ import com.riolu.vpn.data.Repository
 import com.riolu.vpn.data.Speed
 import com.riolu.vpn.data.VpnStatus
 import com.riolu.vpn.ui.formatSpeed
+import com.riolu.vpn.ui.components.ScreenHeaderHeight
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.rememberVpnConnector
 import com.riolu.vpn.ui.stopVpn
@@ -175,8 +177,11 @@ fun NodeDetailScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
+                // 与其它页面同一套顶栏高度与留白，返回键位置不随手换页
                 .statusBarsPadding()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
+                .heightIn(min = ScreenHeaderHeight)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             DarkIconButton(
                 icon = RioluIcons.back,

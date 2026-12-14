@@ -1,7 +1,7 @@
 package com.riolu.vpn.ui.screens
 
 import com.riolu.vpn.ui.components.LocalBarReserve
-import com.riolu.vpn.ui.components.ScreenHeader
+import com.riolu.vpn.ui.components.RioluTopBar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -57,7 +57,7 @@ fun SubscriptionScreen(repo: Repository) {
             .fillMaxSize()
             .background(t.bgBase),
     ) {
-        ScreenHeader(
+        RioluTopBar(
             title = "使用",
             subtitle = if (records.isEmpty()) null else "${records.size} 条记录",
         )

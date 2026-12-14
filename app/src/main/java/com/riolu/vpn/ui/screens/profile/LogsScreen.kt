@@ -26,6 +26,7 @@ import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.system.AppPermissions
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluIconButton
+import com.riolu.vpn.ui.components.RioluTopBar
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluSpace
@@ -46,34 +47,22 @@ internal fun LogsScreen(onBack: () -> Unit) {
     val publicDir = !AppPermissions.needsAllFilesAccess()
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = RioluSpace.sm, vertical = RioluSpace.xs),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            RioluIconButton(
-                icon = RioluIcons.back,
-                contentDescription = "返回",
-                onClick = onBack,
-            )
-            Text(
-                text = ProfilePage.Logs.title,
-                style = RioluType.title,
-                color = t.textPrimary,
-                modifier = Modifier.weight(1f).padding(start = RioluSpace.xs),
-            )
-            RioluIconButton(
-                icon = RioluIcons.refresh,
-                contentDescription = "刷新",
-                onClick = { snapshot = RioluLogger.tailLines(LOG_PAGE_LIMIT) },
-            )
-            RioluIconButton(
-                icon = RioluIcons.copy,
-                contentDescription = "复制全部",
-                onClick = { clipboard.setText(AnnotatedString(snapshot.joinToString("\n"))) },
-            )
-        }
+        RioluTopBar(
+            title = ProfilePage.Logs.title,
+            onBack = onBack,
+            actions = {
+                RioluIconButton(
+                    icon = RioluIcons.refresh,
+                    contentDescription = "刷新",
+                    onClick = { snapshot = RioluLogger.tailLines(LOG_PAGE_LIMIT) },
+                )
+                RioluIconButton(
+                    icon = RioluIcons.copy,
+                    contentDescription = "复制全部",
+                    onClick = { clipboard.setText(AnnotatedString(snapshot.joinToString("\n"))) },
+                )
+            },
+        )
 
         Column(modifier = Modifier.padding(horizontal = RioluSpace.sm)) {
             Text(
