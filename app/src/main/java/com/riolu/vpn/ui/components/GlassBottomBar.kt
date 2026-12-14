@@ -176,12 +176,12 @@ val DarkGlassBarTokens = GlassBarTokens(
     indicatorWidth = 44.dp,
     indicatorHeight = 32.dp,
     glassBackground = Color.Transparent,
-    glassTint = Color.Black.copy(alpha = 0.22f),
+    glassTint = Color.Transparent,
     indicatorFill = Color.White.copy(alpha = 0.10f),
-    blurRadius = 10.dp,
+    blurRadius = 0.dp,
     blurDepth = 1f,
     refractionStrength = 1f,
-    refractionDisplacement = 24.dp,
+    refractionDisplacement = 28.dp,
     refractionHeightFraction = 0.55f,
     refractionFoldStrength = 0.30f,
     specularIntensity = 0.16f,
@@ -191,7 +191,7 @@ val DarkGlassBarTokens = GlassBarTokens(
     edgeOutline = Color.Black.copy(alpha = 0.60f),
     edgeOutlineVertical = 0.10f,
     contrast = 0f,
-    whitePoint = -0.25f,
+    whitePoint = -0.35f,
     chromaMultiplier = 0.9f,
     ambientResponse = 0f,
     contentSelected = Color.White,
@@ -220,12 +220,12 @@ val LightGlassBarTokens = GlassBarTokens(
     indicatorWidth = 44.dp,
     indicatorHeight = 32.dp,
     glassBackground = Color.Transparent,
-    glassTint = Color.White.copy(alpha = 0.20f),
+    glassTint = Color.Transparent,
     indicatorFill = Color.Black.copy(alpha = 0.06f),
-    blurRadius = 10.dp,
+    blurRadius = 0.dp,
     blurDepth = 1f,
     refractionStrength = 1f,
-    refractionDisplacement = 24.dp,
+    refractionDisplacement = 28.dp,
     refractionHeightFraction = 0.55f,
     refractionFoldStrength = 0.30f,
     specularIntensity = 0.28f,
@@ -604,20 +604,25 @@ fun BoxScope.GlassBarCanvas(tokens: GlassBarTokens = rememberGlassBarTokens()) {
 fun BoxScope.GlassBarScrim(tokens: GlassBarTokens = rememberGlassBarTokens()) {
     val t = LocalTokens.current
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    // 整幅宽、上沿再往上多留一截：内容在贴到胶囊之前就已经淡下去，
+    // 卡片的描边不会顶在圆角上被硬切成一条悬空的竖线。
+    // 因为压在采样层里，胶囊内外的取色仍然来自同一层，不会一边亮一边暗。
     Box(
         modifier = Modifier
             .align(Alignment.BottomCenter)
             .fillMaxWidth()
-            .padding(horizontal = tokens.horizontalMargin)
             .padding(bottom = tokens.bottomMargin + navBottom)
-            .height(tokens.actionHeight)
-            .clip(RoundedCornerShape(tokens.actionHeight / 2))
+            .height(tokens.actionHeight + ScrimOverhang)
             .background(
                 Brush.verticalGradient(
                     0f to Color.Transparent,
-                    0.55f to t.bgBase.copy(alpha = 0.44f),
-                    1f to t.bgBase.copy(alpha = 0.64f),
+                    0.30f to t.bgBase.copy(alpha = 0.26f),
+                    0.62f to t.bgBase.copy(alpha = 0.52f),
+                    1f to t.bgBase.copy(alpha = 0.86f),
                 ),
             ),
     )
 }
+
+/** 压暗层比胶囊高出的一截，给内容留出淡出的距离 */
+private val ScrimOverhang = 26.dp
