@@ -3,6 +3,7 @@ package com.riolu.vpn.ui
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -12,12 +13,18 @@ import androidx.compose.ui.platform.LocalContext
 import com.riolu.vpn.vpn.RioluVpnService
 import java.util.Locale
 
+/** 以前台服务方式拉起隧道服务，服务进来第一件事就是挂常驻通知 */
+private fun Context.startVpnService(intent: Intent) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
+    else startService(intent)
+}
+
 /** 启动隧道。node 为空时沿用内核当前选中的节点 */
 fun Context.startVpn(node: String?) {
     val intent = Intent(this, RioluVpnService::class.java)
         .setAction(RioluVpnService.ACTION_CONNECT)
         .putExtra(RioluVpnService.EXTRA_NODE, node)
-    startService(intent)
+    startVpnService(intent)
 }
 
 /**
@@ -28,7 +35,7 @@ fun Context.switchVpnNode(node: String) {
     val intent = Intent(this, RioluVpnService::class.java)
         .setAction(RioluVpnService.ACTION_SWITCH)
         .putExtra(RioluVpnService.EXTRA_NODE, node)
-    startService(intent)
+    startVpnService(intent)
 }
 
 /** 名单变更后重建隧道：断开再用同一节点接上 */
@@ -36,13 +43,13 @@ fun Context.reconnectVpn(node: String?) {
     val intent = Intent(this, RioluVpnService::class.java)
         .setAction(RioluVpnService.ACTION_RECONNECT)
         .putExtra(RioluVpnService.EXTRA_NODE, node)
-    startService(intent)
+    startVpnService(intent)
 }
 
 fun Context.stopVpn() {
     val intent = Intent(this, RioluVpnService::class.java)
         .setAction(RioluVpnService.ACTION_DISCONNECT)
-    startService(intent)
+    startVpnService(intent)
 }
 
 /**

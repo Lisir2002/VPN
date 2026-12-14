@@ -41,16 +41,31 @@ class RioluVpnService : VpnService() {
     private var tunnelFd: Int? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_CONNECT -> connect(intent.getStringExtra(EXTRA_NODE))
+        val action = intent?.action
+        if (action == null) {
+            // 进程被系统按粘性重建：隧道描述符与内核都随旧进程一起没了，
+            // 留一个没有前台通知的空服务只会被再次清理，直接退出
+            stopSelf()
+            return START_STICKY
+        }
+        when (action) {
+            ACTION_CONNECT -> {
+                // 进服务先挂常驻通知升到前台，再去拉订阅、建网卡，
+                // 避免连接窗口期内服务还留在后台被系统回收
+                promoteToForeground("正在连接…")
+                connect(intent.getStringExtra(EXTRA_NODE))
+            }
             ACTION_SWITCH -> switchNode(intent.getStringExtra(EXTRA_NODE))
             ACTION_DISCONNECT -> {
                 RioluLogger.i("VpnService", "收到断开指令")
                 disconnect("收到断开指令")
             }
-            ACTION_RECONNECT -> reconnect(intent.getStringExtra(EXTRA_NODE))
+            ACTION_RECONNECT -> {
+                promoteToForeground("正在重建…")
+                reconnect(intent.getStringExtra(EXTRA_NODE))
+            }
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -82,15 +97,15 @@ class RioluVpnService : VpnService() {
         scope.launch {
             val container = (applicationContext as RioluApp).container
             if (!CoreManager.ensureConfig(applicationContext, container.portal)) {
-                status.value = VpnStatus.Failed("订阅获取失败，请检查网络")
+                abandon("订阅获取失败，请检查网络")
                 return@launch
             }
             val descriptor = runCatching { establish() }.getOrNull()
             if (descriptor == null) {
-                status.value = VpnStatus.Failed("无法建立隧道，请确认已授予 VPN 权限")
+                abandon("无法建立隧道，请确认已授予 VPN 权限")
                 return@launch
             }
-            startForegroundNotification(node)
+            updateNotification(node)
             // 描述符的所有权随 detachFd 转移给内核，由内核在关闭时释放
             val fd = descriptor.detachFd()
             tunnelFd = fd
@@ -98,7 +113,7 @@ class RioluVpnService : VpnService() {
             val started = CoreManager.start(applicationContext, container.secretStore, fd)
             if (!started.ok) {
                 runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
-                status.value = VpnStatus.Failed("内核启动失败：${started.error ?: "未知原因"}")
+                abandon("内核启动失败：${started.error ?: "未知原因"}")
                 return@launch
             }
             if (!node.isNullOrBlank()) {
@@ -131,34 +146,14 @@ class RioluVpnService : VpnService() {
                 return@launch
             }
             status.value = VpnStatus.Connected(node)
-            startForegroundNotification(node)
+            updateNotification(node)
         }
     }
 
     /** 常驻通知：隧道期间驻留前台，提示用户 VPN 正在运行 */
-    private fun startForegroundNotification(node: String?) {
+    private fun promoteToForeground(text: String) {
         runCatching {
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(
-                NotificationChannel(
-                    CHANNEL_ID,
-                    "隧道状态",
-                    NotificationManager.IMPORTANCE_LOW,
-                ).apply { setShowBadge(false) },
-            )
-            val contentIntent = PendingIntent.getActivity(
-                this,
-                0,
-                Intent(this, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE,
-            )
-            val notification = Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_stat_tunnel)
-                .setContentTitle("精灵VPN")
-                .setContentText(if (node.isNullOrBlank()) "隧道已连接" else "隧道已连接 · $node")
-                .setContentIntent(contentIntent)
-                .setOngoing(true)
-                .build()
+            val notification = buildNotification(text)
             // 带类型的重载在高版本系统上才存在，低版本退回普通前台服务
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
@@ -172,6 +167,39 @@ class RioluVpnService : VpnService() {
         }.onFailure {
             RioluLogger.e("VpnService", "驻留前台失败", it)
         }
+    }
+
+    /** 连接成功后把通知文案换成当前节点，通知本身仍在前台 */
+    private fun updateNotification(node: String?) {
+        runCatching {
+            val text = if (node.isNullOrBlank()) "隧道已连接" else "隧道已连接 · $node"
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification(text))
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_ID,
+                "隧道状态",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply { setShowBadge(false) },
+        )
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_tunnel)
+            .setContentTitle("精灵VPN")
+            .setContentText(text)
+            .setContentIntent(contentIntent)
+            .setOngoing(true)
+            .build()
     }
 
     /** 把内核运行日志转存到应用日志，隧道出问题时能直接看到内核说了什么 */
@@ -237,6 +265,14 @@ class RioluVpnService : VpnService() {
 
     private fun disconnect(reason: String) {
         scope.launch { shutdown(reason) }
+    }
+
+    /** 连接中途失败：撤掉前台通知并退出服务，不留一个空壳驻留 */
+    private fun abandon(message: String) {
+        RioluLogger.w("VpnService", "连接放弃：$message")
+        status.value = VpnStatus.Failed(message)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
     }
 
     /** 断开动作本身：停内核、撤通知、状态回落，供断开与重连共用 */
