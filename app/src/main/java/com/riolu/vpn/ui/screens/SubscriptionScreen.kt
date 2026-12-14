@@ -47,7 +47,7 @@ import com.riolu.vpn.ui.theme.RioluType
  * 整页只有一条滚动容器，内容铺到屏幕底部，底栏背后始终有可折射的画面。
  */
 @Composable
-fun SubscriptionScreen(repo: Repository) {
+fun SubscriptionScreen(repo: Repository, onBack: (() -> Unit)? = null) {
     val records by repo.flowRecords.collectAsState()
     val user by repo.user.collectAsState()
     val t = LocalTokens.current

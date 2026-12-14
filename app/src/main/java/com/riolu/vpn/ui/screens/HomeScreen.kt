@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.riolu.vpn.data.FlowRecord
 import com.riolu.vpn.data.NodeInfo
 import com.riolu.vpn.ui.AppCatalog
 import com.riolu.vpn.data.Repository
@@ -79,6 +80,7 @@ import com.riolu.vpn.ui.enterUp
 import com.riolu.vpn.ui.formatSpeed
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
+import com.riolu.vpn.ui.components.RioluMetric
 import com.riolu.vpn.ui.components.RioluSegmented
 import com.riolu.vpn.ui.components.RioluTag
 import com.riolu.vpn.ui.reconnectVpn
@@ -115,6 +117,7 @@ fun HomeScreen(
     repo: Repository,
     onOpenNode: (String) -> Unit,
     onOpenRouting: () -> Unit,
+    onOpenUsage: () -> Unit,
 ) {
     val t = LocalTokens.current
     val user by repo.user.collectAsState()
@@ -127,6 +130,7 @@ fun HomeScreen(
     val favorites by repo.favorites.collectAsState()
     val speed by repo.speed.collectAsState()
     val testing by repo.testing.collectAsState()
+    val flowRecords by repo.flowRecords.collectAsState()
     val planRefreshing by repo.planRefreshing.collectAsState()
     val planUpdatedAt by repo.planUpdatedAt.collectAsState()
     val routingMode by repo.routingMode.collectAsState()
@@ -215,6 +219,8 @@ fun HomeScreen(
                         allowed = routingAllowed,
                         denied = routingDenied,
                         connectedNode = (status as? VpnStatus.Connected)?.node,
+                        records = flowRecords,
+                        onOpenUsage = onOpenUsage,
                         onModeChange = { mode ->
                             repo.saveRouting(mode, routingAllowed, routingDenied)
                             val live = status as? VpnStatus.Connected
@@ -765,9 +771,11 @@ private fun HomeCardPager(
     connectedNode: String?,
     onModeChange: (AppRoutingMode) -> Unit,
     onManage: () -> Unit,
+    records: List<FlowRecord>,
+    onOpenUsage: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val pager = rememberPagerState(pageCount = { 2 })
+    val pager = rememberPagerState(pageCount = { 3 })
     // 字号可调，卡片高度跟着放大，避免大字时把内容挤掉
     val scale = LocalFontScale.current.factor.coerceIn(0.9f, 1.15f)
     val cardHeight: Dp = (384 * scale).dp
@@ -793,7 +801,7 @@ private fun HomeCardPager(
                         routingLabel = routingSummary,
                         onOpenRouting = onManage,
                     )
-                    else -> TunnelCard(
+                    1 -> TunnelCard(
                         mode = routingMode,
                         allowed = allowed,
                         denied = denied,
@@ -801,12 +809,13 @@ private fun HomeCardPager(
                         onModeChange = onModeChange,
                         onManage = onManage,
                     )
+                    else -> UsageCard(records = records, onOpenAll = onOpenUsage)
                 }
             }
         }
         Spacer(modifier = Modifier.height(10.dp))
         PagerDots(
-            count = 2,
+            count = 3,
             current = pager.currentPage,
             onSelect = { scope.launch { pager.animateScrollToPage(it) } },
         )
@@ -1028,6 +1037,76 @@ private fun StrippedHint(text: String) {
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 12.dp),
+        )
+    }
+}
+
+/**
+ * 使用记录卡：最近几条扣费明细摊在首页，看一眼就知道今天用了多少。
+ *
+ * 只放最近三条，更多记录交给整页；整张卡可点，和「查看全部」是同一个去处。
+ */
+@Composable
+private fun UsageCard(
+    records: List<FlowRecord>,
+    onOpenAll: () -> Unit,
+) {
+    val t = LocalTokens.current
+    val recent = remember(records) { records.take(3) }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(20.dp))
+            .background(t.bgSurface)
+            .clickable(onClick = onOpenAll)
+            .padding(20.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(text = "使用记录", style = RioluType.headline, color = t.textPrimary)
+            Spacer(modifier = Modifier.weight(1f))
+            RioluTag(text = if (records.isEmpty()) "暂无" else "${records.size} 条")
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = if (recent.isEmpty()) "连上节点用一会儿，这里会出现每次的扣费明细" else "最近三次的上下行与合计",
+            style = RioluType.caption,
+            color = t.textSecondary,
+            maxLines = 2,
+        )
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            recent.forEach { record ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = record.date,
+                            style = RioluType.bodyStrong,
+                            color = t.textPrimary,
+                            maxLines = 1,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            RioluMetric(icon = RioluIcons.upload, text = record.upload)
+                            RioluMetric(icon = RioluIcons.download, text = record.download)
+                        }
+                    }
+                    Text(
+                        text = record.total,
+                        style = RioluType.label,
+                        color = t.textPrimary,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.weight(1f))
+        RioluButton(
+            text = if (records.isEmpty()) "看看怎么用" else "查看全部记录",
+            onClick = onOpenAll,
+            modifier = Modifier.fillMaxWidth(),
+            style = RioluButtonStyle.Secondary,
         )
     }
 }

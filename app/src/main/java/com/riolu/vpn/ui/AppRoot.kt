@@ -60,6 +60,7 @@ import com.riolu.vpn.ui.components.rememberGlassBarTokens
 import com.riolu.vpn.ui.fonts.FontCatalog
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.screens.AppRoutingScreen
+import com.riolu.vpn.ui.screens.ComingSoonScreen
 import com.riolu.vpn.ui.screens.HomeScreen
 import com.riolu.vpn.ui.screens.LoginScreen
 import com.riolu.vpn.ui.screens.NodeDetailScreen
@@ -83,7 +84,7 @@ import kotlinx.coroutines.delay
 enum class MainTab(val label: String, val icon: ImageVector) {
     Home("首页", RioluIcons.home),
     Nodes("节点", RioluIcons.nodes),
-    Subscription("使用", RioluIcons.subscription),
+    ComingSoon("待开发", RioluIcons.clock),
     Profile("我的", RioluIcons.profile),
 }
 
@@ -175,6 +176,7 @@ private fun MainScaffold(
     var tab by rememberSaveable { mutableStateOf(MainTab.Home) }
     var detailNode by rememberSaveable { mutableStateOf<String?>(null) }
     var routingOpen by rememberSaveable { mutableStateOf(false) }
+    var usageOpen by rememberSaveable { mutableStateOf(false) }
     val notice by repo.notice.collectAsState()
     val context = LocalContext.current
     val hazeState = rememberHazeState()
@@ -199,8 +201,12 @@ private fun MainScaffold(
         }
     }
 
-    BackHandler(enabled = detailNode != null || routingOpen) {
-        if (routingOpen) routingOpen = false else detailNode = null
+    BackHandler(enabled = detailNode != null || routingOpen || usageOpen) {
+        when {
+            usageOpen -> usageOpen = false
+            routingOpen -> routingOpen = false
+            else -> detailNode = null
+        }
     }
 
     val tokens = LocalTokens.current
@@ -213,7 +219,9 @@ private fun MainScaffold(
             .background(tokens.bgBase),
     ) {
         val detail = detailNode
-        if (routingOpen) {
+        if (usageOpen) {
+            SubscriptionScreen(repo = repo, onBack = { usageOpen = false })
+        } else if (routingOpen) {
             AppRoutingScreen(repo = repo, onBack = { routingOpen = false })
         } else if (detail != null) {
             NodeDetailScreen(
@@ -240,9 +248,16 @@ private fun MainScaffold(
                                 repo = repo,
                                 onOpenNode = { detailNode = it },
                                 onOpenRouting = { routingOpen = true },
+                                onOpenUsage = { usageOpen = true },
                             )
                             MainTab.Nodes -> NodesScreen(repo = repo, onOpenNode = { detailNode = it })
-                            MainTab.Subscription -> SubscriptionScreen(repo = repo)
+                            MainTab.ComingSoon -> ComingSoonScreen(
+                                title = "这一栏还在开发",
+                                description = "以后会放订阅与用量相关的设置，具体形态还在定。",
+                                hint = "现在用量与记录都在首页第三张卡片上，点一下就能看全部。",
+                                actionText = "回首页看用量",
+                                onAction = { tab = MainTab.Home },
+                            )
                             MainTab.Profile -> ProfileScreen(
                                 repo = repo,
                                 appearance = appearance,
