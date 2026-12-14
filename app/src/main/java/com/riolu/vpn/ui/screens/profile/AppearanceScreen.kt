@@ -3,8 +3,10 @@ package com.riolu.vpn.ui.screens.profile
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -64,7 +66,7 @@ import com.riolu.vpn.ui.theme.isDarkNow
 import kotlinx.coroutines.launch
 
 /**
- * 主题页：深浅模式、七套取自传统色谱的配色、三种字体、四档字号。
+ * 主题页：深浅模式、取自传统色谱的多套配色、三种字体、四档字号。
  *
  * 所有选项点一下立即生效并落盘，页面本身就在用这套主题，
  * 相当于所见即所得的预览。
@@ -122,21 +124,20 @@ internal fun AppearanceScreen(
 
         SectionTitle(text = "主题")
         Spacer(modifier = Modifier.height(RioluSpace.xs))
-        val rows = ThemePalette.entries.chunked(2)
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            rows.forEach { pair ->
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    pair.forEach { palette ->
-                        PaletteCard(
-                            palette = palette,
-                            selected = palette == appearance.palette,
-                            dark = dark,
-                            onClick = { onAppearance(appearance.copy(palette = palette)) },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
-                }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            ThemePalette.entries.forEach { palette ->
+                PaletteCard(
+                    palette = palette,
+                    selected = palette == appearance.palette,
+                    dark = dark,
+                    onClick = { onAppearance(appearance.copy(palette = palette)) },
+                    modifier = Modifier.width(150.dp),
+                )
             }
         }
 
