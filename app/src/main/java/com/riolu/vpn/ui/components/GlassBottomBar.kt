@@ -126,7 +126,7 @@ data class GlassBarTokens(
     val edgeOutline: Color,
     /** 描边在上下两侧的强度，左右两侧固定为完整强度 */
     val edgeOutlineVertical: Float,
-    /** 调色：对比度，-1 到 1 */
+    /** 调色：对比度，-1 到 1。负值会把暗部抬向中灰，越压越灰，不能用来压暗 */
     val contrast: Float,
     /** 调色：白点，-1 到 1。深色取负值，避免暗部被整体抬亮 */
     val whitePoint: Float,
@@ -155,8 +155,8 @@ data class GlassBarTokens(
 
 /**
  * 深色主题底栏：纯透明折射。
- * 调色整体压暗并关掉环境光抬亮——底栏背后是卡片、白字和彩色标记时，
- * 不压暗就会在玻璃上浮出一层灰雾。
+ * 暗部压暗只靠白点（向黑混），对比度保持 0：负对比度会把暗部抬向中灰，
+ * 深色背景会被抬成一片中性灰，就是胶囊上那层白雾。
  */
 val DarkGlassBarTokens = GlassBarTokens(
     horizontalMargin = 16.dp,
@@ -182,8 +182,8 @@ val DarkGlassBarTokens = GlassBarTokens(
     rimHighlightWidth = 1.dp,
     edgeOutline = Color.Black.copy(alpha = 0.60f),
     edgeOutlineVertical = 0.10f,
-    contrast = -0.45f,
-    whitePoint = -0.45f,
+    contrast = 0f,
+    whitePoint = -0.35f,
     chromaMultiplier = 0.9f,
     ambientResponse = 0f,
     contentSelected = Color.White,
