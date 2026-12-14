@@ -173,12 +173,12 @@ val DarkGlassBarTokens = GlassBarTokens(
     blurRadius = 0.dp,
     blurDepth = 1f,
     refractionStrength = 1f,
-    refractionDisplacement = 34.dp,
+    refractionDisplacement = 28.dp,
     refractionHeightFraction = 0.55f,
     refractionFoldStrength = 0.30f,
-    specularIntensity = 0.38f,
+    specularIntensity = 0.16f,
     edgeShadow = Color.Black.copy(alpha = 0.14f),
-    rimHighlightIntensity = 0.25f,
+    rimHighlightIntensity = 0.32f,
     rimHighlightWidth = 1.dp,
     edgeOutline = Color.Black.copy(alpha = 0.60f),
     edgeOutlineVertical = 0.10f,
@@ -217,10 +217,10 @@ val LightGlassBarTokens = GlassBarTokens(
     blurRadius = 0.dp,
     blurDepth = 1f,
     refractionStrength = 1f,
-    refractionDisplacement = 34.dp,
+    refractionDisplacement = 28.dp,
     refractionHeightFraction = 0.55f,
     refractionFoldStrength = 0.30f,
-    specularIntensity = 0.52f,
+    specularIntensity = 0.28f,
     edgeShadow = Color.Black.copy(alpha = 0.14f),
     rimHighlightIntensity = 0.70f,
     rimHighlightWidth = 1.dp,
@@ -448,7 +448,15 @@ fun glassPillStyle(tokens: GlassBarTokens, shape: RoundedCornerShape): GlassStyl
                 depth = OpticalSizeValue.Fixed(tokens.blurDepth),
             ),
         )
+        // 镜面高光收窄：指数越大越像一条贴着上缘的细亮线。
+        // 指数偏小时高光会铺满整条胶囊，压在深色卡片上就成了一层灰白雾。
         specularIntensity(tokens.specularIntensity)
+        specularExponent(SpecularExponent)
+        fresnelExponent(FresnelExponent)
+        lightPosition(Alignment.TopCenter)
+        // 不把背景内容的法线混进材质：混进去等于给整片胶囊加一层磨砂灰，
+        // 大面积纯色卡片上尤其明显，折射细节反而被吃掉
+        contentNormalBlend(0f)
         edgeShadow(tokens.edgeShadow)
         rimHighlight(tokens.rimHighlightIntensity, tokens.rimHighlightWidth, 0f)
         edgeOutline(
@@ -461,6 +469,12 @@ fun glassPillStyle(tokens: GlassBarTokens, shape: RoundedCornerShape): GlassStyl
         whitePoint(tokens.whitePoint)
         chromaMultiplier(tokens.chromaMultiplier)
     }
+
+/** 镜面高光收拢程度，越大高光越窄、越贴着上缘 */
+private const val SpecularExponent = 64f
+
+/** 边缘反射收拢程度，越大边缘光越薄 */
+private const val FresnelExponent = 4f
 
 /** 浮动操作条占掉的高度：胶囊 + 与底边间距 + 导航栏 + 一点呼吸，供滚动容器留白 */
 fun glassActionBarReserve(tokens: GlassBarTokens, navigationBottom: Dp): Dp =
@@ -538,11 +552,11 @@ fun GlassCapsule(
 }
 
 /**
- * 底栏背后的画布。
+ * 底栏画布。
  *
- * 分两段：胶囊下沿到屏幕底部是纯设计色，玻璃最底部取色稳定不被内容染色；
- * 胶囊背后由全透明渐浓，上半仍然透出并折射内容，下半收干净。
- * 任何浮在内容上的玻璃条都要垫这层，否则条下面会露出未收拾的页面内容。
+ * 只负责胶囊下方那段：从胶囊下沿到屏幕最底部收成纯设计色，
+ * 页面内容不会从胶囊底下漏出一条亮线。胶囊所在的区域交给 [GlassBarScrim]，
+ * 画在这里没有用——玻璃只采样内容层，画在外面的东西它看不到。
  */
 @Composable
 fun BoxScope.GlassBarCanvas(tokens: GlassBarTokens = rememberGlassBarTokens()) {
@@ -555,17 +569,46 @@ fun BoxScope.GlassBarCanvas(tokens: GlassBarTokens = rememberGlassBarTokens()) {
             .height(tokens.bottomMargin + navBottom)
             .background(t.bgBase),
     )
+    // 胶囊下沿往下 14dp 由透明收到实色，避免内容被硬切一条线
     Box(
         modifier = Modifier
             .align(Alignment.BottomCenter)
             .fillMaxWidth()
             .padding(bottom = tokens.bottomMargin + navBottom)
-            .height(tokens.actionHeight)
+            .height(14.dp)
             .background(
                 Brush.verticalGradient(
                     0f to t.bgBase.copy(alpha = 0f),
-                    0.45f to t.bgBase.copy(alpha = 0.18f),
                     1f to t.bgBase,
+                ),
+            ),
+    )
+}
+
+/**
+ * 胶囊背后的一层压暗，必须画在采样层内部（页面内容之上、胶囊之下）。
+ *
+ * 玻璃只采样内容层：胶囊两侧看到的是原始内容，胶囊里看到的却是玻璃采样出来的内容。
+ * 如果只压暗外侧，胶囊就成了画面里唯一发亮的一块，压在浅色卡片上就是"白蒙蒙"。
+ * 把压暗放进采样层，胶囊内外取到的亮度一致，玻璃才像一块真的摆在内容上的玻璃。
+ */
+@Composable
+fun BoxScope.GlassBarScrim(tokens: GlassBarTokens = rememberGlassBarTokens()) {
+    val t = LocalTokens.current
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    Box(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .padding(horizontal = tokens.horizontalMargin)
+            .padding(bottom = tokens.bottomMargin + navBottom)
+            .height(tokens.actionHeight)
+            .clip(RoundedCornerShape(tokens.actionHeight / 2))
+            .background(
+                Brush.verticalGradient(
+                    0f to Color.Transparent,
+                    0.55f to t.bgBase.copy(alpha = 0.44f),
+                    1f to t.bgBase.copy(alpha = 0.64f),
                 ),
             ),
     )

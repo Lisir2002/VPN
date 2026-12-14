@@ -49,6 +49,7 @@ import com.riolu.vpn.system.AppPermissions
 import com.riolu.vpn.system.PermissionKind
 import com.riolu.vpn.ui.components.BarChrome
 import com.riolu.vpn.ui.components.GlassBarCanvas
+import com.riolu.vpn.ui.components.GlassBarScrim
 import com.riolu.vpn.ui.components.GlassBarItem
 import com.riolu.vpn.ui.components.GlassBottomBar
 import com.riolu.vpn.ui.components.glassActionBarReserve
@@ -239,43 +240,45 @@ private fun MainScaffold(
                 // 内容铺到屏幕底部，底栏背后才有可折射的画面；
                 // 末尾留白交给各页滚动容器按 LocalBarReserve 处理
                 Box(modifier = Modifier.fillMaxSize()) {
-                    // 采样层只包页面内容：画布和底栏都在这一层外面，
+                    // 采样层只包页面内容：画布和底栏在这一层外面，
                     // 否则玻璃会把画布的渐变压平，材质看上去只剩一块实色
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .hazeSource(state = hazeState),
                     ) {
-                    CompositionLocalProvider(LocalBarChrome provides barChrome) {
-                        when (tab) {
-                            MainTab.Home -> HomeScreen(
-                                repo = repo,
-                                onOpenNode = { detailNode = it },
-                                onOpenRouting = { routingOpen = true },
-                                onOpenUsage = { usageOpen = true },
-                            )
-                            MainTab.Nodes -> NodesScreen(repo = repo, onOpenNode = { detailNode = it })
-                            MainTab.ComingSoon -> ComingSoonScreen(
-                                title = "这一栏还在开发",
-                                description = "以后会放订阅与用量相关的设置，具体形态还在定。",
-                                hint = "现在用量与记录都在首页第三张卡片上，点一下就能看全部。",
-                                actionText = "回首页看用量",
-                                onAction = { tab = MainTab.Home },
-                            )
-                            MainTab.Profile -> ProfileScreen(
-                                repo = repo,
-                                appearance = appearance,
-                                onAppearance = onAppearance,
-                            )
+                        CompositionLocalProvider(LocalBarChrome provides barChrome) {
+                            when (tab) {
+                                MainTab.Home -> HomeScreen(
+                                    repo = repo,
+                                    onOpenNode = { detailNode = it },
+                                    onOpenRouting = { routingOpen = true },
+                                    onOpenUsage = { usageOpen = true },
+                                )
+                                MainTab.Nodes -> NodesScreen(repo = repo, onOpenNode = { detailNode = it })
+                                MainTab.ComingSoon -> ComingSoonScreen(
+                                    title = "这一栏还在开发",
+                                    description = "以后会放订阅与用量相关的设置，具体形态还在定。",
+                                    hint = "现在用量与记录都在首页第三张卡片上，点一下就能看全部。",
+                                    actionText = "回首页看用量",
+                                    onAction = { tab = MainTab.Home },
+                                )
+                                MainTab.Profile -> ProfileScreen(
+                                    repo = repo,
+                                    appearance = appearance,
+                                    onAppearance = onAppearance,
+                                )
+                            }
+                        }
+
+                        // 压暗和内容同属一层：玻璃只采样这一层，
+                        // 放在外面它就看不到，胶囊会比两侧亮出一截
+                        if (!barChrome.hidden) {
+                            GlassBarScrim(tokens = barTokens)
                         }
                     }
 
-                    }
-
-                    // 底栏画布分两段，都画在内容之上、底栏之下：
-                    // 下段从胶囊下沿到屏幕最底部是纯设计色，底栏最底部的取色不再受页面内容影响；
-                    // 上段盖在胶囊背后，由全透明渐浓，胶囊上半仍然透出内容并保留折射。
-                    // 底栏隐藏时画布一起撤掉，子页与弹层要能一直看到内容。
+                    // 画布只收拾胶囊下方那段，胶囊区域由上面的压暗负责
                     if (!barChrome.hidden) {
                         GlassBarCanvas(tokens = barTokens)
                     }
