@@ -106,6 +106,12 @@ data class FlowRecord(
 /** 实时速率，单位字节每秒 */
 data class Speed(val up: Long = 0L, val down: Long = 0L)
 
+/** 全量测速的进度：done 为已测完的节点数，total 为参与测速的总数 */
+data class TestProgress(val done: Int, val total: Int) {
+    val fraction: Float
+        get() = if (total <= 0) 0f else (done.toFloat() / total).coerceIn(0f, 1f)
+}
+
 /** 隧道状态 */
 sealed interface VpnStatus {
     data object Disconnected : VpnStatus

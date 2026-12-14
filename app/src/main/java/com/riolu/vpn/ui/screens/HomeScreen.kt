@@ -7,6 +7,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -72,6 +74,7 @@ import com.riolu.vpn.data.NodeInfo
 import com.riolu.vpn.ui.AppCatalog
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.data.Speed
+import com.riolu.vpn.data.TestProgress
 import com.riolu.vpn.data.UserSummary
 import com.riolu.vpn.data.VpnStatus
 import com.riolu.vpn.data.formatGb
@@ -130,6 +133,7 @@ fun HomeScreen(
     val favorites by repo.favorites.collectAsState()
     val speed by repo.speed.collectAsState()
     val testing by repo.testing.collectAsState()
+    val testProgress by repo.testProgress.collectAsState()
     val flowRecords by repo.flowRecords.collectAsState()
     val planRefreshing by repo.planRefreshing.collectAsState()
     val planUpdatedAt by repo.planUpdatedAt.collectAsState()
@@ -203,14 +207,14 @@ fun HomeScreen(
                         node = currentNode,
                         delay = selected?.let { delays[it] },
                         speed = speed,
+                        progress = testProgress,
                         onToggle = {
                             if (status is VpnStatus.Connected) {
                                 context.stopVpn()
                             } else if (selected != null) {
                                 connect(selected)
                             } else {
-                                // 没选过节点：先全量测速挑最低延迟，选好再连
-                                repo.postNotice("正在测速，选延迟最低的节点")
+                                // 没选过节点：先全量测速挑最低延迟，进度显示在连接卡片上
                                 scope.launch {
                                     val best = repo.pickBestNode()
                                     if (best == null) {
@@ -329,6 +333,7 @@ private fun ConnectionCard(
     node: NodeInfo?,
     delay: Int?,
     speed: Speed,
+    progress: TestProgress?,
     onToggle: () -> Unit,
     routingLabel: String,
     onOpenRouting: () -> Unit,
@@ -338,16 +343,20 @@ private fun ConnectionCard(
     val connected = status is VpnStatus.Connected
     val connecting = status is VpnStatus.Connecting
     val failed = status is VpnStatus.Failed
+    // 测速只在未连接时占据卡片主位：已连接时的自动测速不该盖掉连接状态
+    val measuring = progress != null && !connected
 
-    val title = when (status) {
-        is VpnStatus.Connected -> "已连接"
-        is VpnStatus.Connecting -> "正在连接"
-        is VpnStatus.Failed -> "连接失败"
-        VpnStatus.Disconnected -> "未连接"
+    val title = when {
+        measuring -> "正在测速"
+        status is VpnStatus.Connected -> "已连接"
+        status is VpnStatus.Connecting -> "正在连接"
+        status is VpnStatus.Failed -> "连接失败"
+        else -> "未连接"
     }
-    val subtitle = when (status) {
-        is VpnStatus.Failed -> status.message
-        is VpnStatus.Connected -> if (speed.up + speed.down > 0) {
+    val subtitle = when {
+        measuring -> "已测 ${progress!!.done} / ${progress.total} 个节点，选延迟最低的连接"
+        status is VpnStatus.Failed -> status.message
+        status is VpnStatus.Connected -> if (speed.up + speed.down > 0) {
             "↑ ${formatSpeed(speed.up)} · ↓ ${formatSpeed(speed.down)}"
         } else {
             node?.displayName ?: "已建立隧道"
@@ -364,7 +373,7 @@ private fun ConnectionCard(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        ConnectRing(status = status, onClick = onToggle)
+        ConnectRing(status = status, busy = measuring, onClick = onToggle)
         Spacer(modifier = Modifier.height(16.dp))
         Text(
             text = title,
@@ -378,23 +387,28 @@ private fun ConnectionCard(
             overflow = TextOverflow.Ellipsis,
         )
         Spacer(modifier = Modifier.height(12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            DelayTierBar(delay = delay)
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = if (delay == null) "未测速" else "${delay}ms",
-                style = if (delay == null) {
-                    delayStyle(t).copy(color = t.textTertiary)
-                } else {
-                    delayStyle(t)
-                },
-            )
+        if (measuring) {
+            TestProgressRow(progress = progress!!)
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                DelayTierBar(delay = delay)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (delay == null) "未测速" else "${delay}ms",
+                    style = if (delay == null) {
+                        delayStyle(t).copy(color = t.textTertiary)
+                    } else {
+                        delayStyle(t)
+                    },
+                )
+            }
         }
         Spacer(modifier = Modifier.height(16.dp))
         ConnectButton(
             connected = connected,
             connecting = connecting,
             failed = failed,
+            measuring = measuring,
             onClick = onToggle,
         )
         Spacer(modifier = Modifier.height(10.dp))
@@ -422,24 +436,63 @@ private fun ConnectionCard(
     }
 }
 
-/** 连接环：未连接灰环，连接中进度色旋转呼吸，已连接成功色环，失败危险色环 */
+/**
+ * 测速进度：一条细进度条加百分比，替代延迟档位条出现在同一位置，
+ * 让卡片在测速期间高度与其它状态一致，不会跳一下。
+ */
+@Composable
+private fun TestProgressRow(progress: TestProgress) {
+    val t = LocalTokens.current
+    val target = progress.fraction
+    val shown by animateFloatAsState(
+        targetValue = target,
+        animationSpec = tween(280, easing = FastOutSlowInEasing),
+        label = "testProgress",
+    )
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            modifier = Modifier
+                .width(160.dp)
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(t.divider),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(shown)
+                    .clip(CircleShape)
+                    .background(t.progressColor),
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "${(target * 100).toInt()}%",
+            style = delayStyle(t).copy(color = t.textTertiary),
+        )
+    }
+}
+
+/** 连接环：未连接灰环，连接或测速中进度色旋转呼吸，已连接成功色环，失败危险色环 */
 @Composable
 private fun ConnectRing(
     status: VpnStatus,
+    busy: Boolean = false,
     onClick: () -> Unit,
 ) {
     val t = LocalTokens.current
     val connecting = status is VpnStatus.Connecting
-    val ringColor = when (status) {
-        is VpnStatus.Connected -> t.successColor
-        is VpnStatus.Connecting -> t.progressColor
-        is VpnStatus.Failed -> t.dangerColor
-        VpnStatus.Disconnected -> t.borderStrong
+    val active = connecting || busy
+    val ringColor = when {
+        connecting || busy -> t.progressColor
+        status is VpnStatus.Connected -> t.successColor
+        status is VpnStatus.Failed -> t.dangerColor
+        else -> t.borderStrong
     }
 
     val spin: Float
     val breathe: Float
-    if (connecting) {
+    if (active) {
         val transition = rememberInfiniteTransition(label = "connectRing")
         spin = transition.animateFloat(
             initialValue = 0f,
@@ -489,7 +542,7 @@ private fun ConnectRing(
                 size = arcSize,
                 style = Stroke(stroke),
             )
-            if (connecting) {
+            if (active) {
                 drawArc(
                     color = ringColor.copy(alpha = breathe),
                     startAngle = spin,
@@ -512,7 +565,11 @@ private fun ConnectRing(
             }
         }
         Icon(
-            imageVector = if (status is VpnStatus.Failed) RioluIcons.warning else RioluIcons.power,
+            imageVector = when {
+                busy -> RioluIcons.speed
+                status is VpnStatus.Failed -> RioluIcons.warning
+                else -> RioluIcons.power
+            },
             contentDescription = null,
             tint = when (status) {
                 is VpnStatus.Failed -> t.dangerColor
@@ -530,16 +587,19 @@ private fun ConnectButton(
     connected: Boolean,
     connecting: Boolean,
     failed: Boolean,
+    measuring: Boolean,
     onClick: () -> Unit,
 ) {
     val t = LocalTokens.current
     val label = when {
+        measuring -> "测速中"
         connected -> "断开"
         connecting -> "正在连接"
         failed -> "重试"
         else -> "连接"
     }
     val filled = !connected
+    val disabled = connecting || measuring
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -549,8 +609,8 @@ private fun ConnectButton(
             .then(
                 if (filled) Modifier else Modifier.border(1.dp, t.borderStrong, CircleShape),
             )
-            .clickable(enabled = !connecting, onClick = onClick)
-            .alpha(if (connecting) 0.5f else 1f),
+            .clickable(enabled = !disabled, onClick = onClick)
+            .alpha(if (disabled) 0.5f else 1f),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -771,6 +831,7 @@ private fun HomeCardPager(
     node: NodeInfo?,
     delay: Int?,
     speed: Speed,
+    progress: TestProgress?,
     onToggle: () -> Unit,
     routingMode: AppRoutingMode,
     routingSummary: String,
@@ -805,6 +866,7 @@ private fun HomeCardPager(
                         node = node,
                         delay = delay,
                         speed = speed,
+                        progress = progress,
                         onToggle = onToggle,
                         routingLabel = routingSummary,
                         onOpenRouting = onManage,

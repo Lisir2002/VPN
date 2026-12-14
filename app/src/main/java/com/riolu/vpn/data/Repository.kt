@@ -75,6 +75,9 @@ class Repository(
 
     /** 正在测速的节点，卡片上转圈而不是把延迟清空 */
     val measuringNames = MutableStateFlow<Set<String>>(emptySet())
+
+    /** 全量测速的进度，非空表示正在测：done 为已测完的节点数，total 为总数 */
+    val testProgress = MutableStateFlow<TestProgress?>(null)
     val selected = MutableStateFlow<String?>(null)
     val favorites = MutableStateFlow(loadFavorites())
     val subscriptionUrl = MutableStateFlow<String?>(null)
@@ -732,6 +735,7 @@ class Repository(
                 return
             }
             measuringNames.value = targets.map { it.name }.toSet()
+            testProgress.value = TestProgress(done = 0, total = targets.size)
             targets.chunked(6).forEach { chunk ->
                 val results = chunk.map { endpoint ->
                     scope.async(Dispatchers.IO) { endpoint.name to handshakeDelay(endpoint) }
@@ -748,9 +752,11 @@ class Repository(
                     timeouts.value = timeouts.value + ok.keys.associateWith { false }
                 }
                 measuringNames.value = measuringNames.value - chunk.map { it.name }.toSet()
+                testProgress.value = testProgress.value?.let { it.copy(done = it.done + chunk.size) }
             }
         } finally {
             measuringNames.value = emptySet()
+            testProgress.value = null
             testing.value = false
         }
     }
@@ -765,13 +771,13 @@ class Repository(
     /**
      * 还没有指定节点时的选线：先全量测速，再取延迟最低且没有超时的那一个。
      *
-     * 已有测速结果就直接用来挑，不重复测一遍；全部测速都失败时退回列表首个节点，
-     * 由连接流程去暴露实际不可用。
+     * 每次都重新测，网络状况随时会变，复用旧结果容易挑到已经不快的节点；
+     * 全部测速都失败时退回列表首个节点，由连接流程去暴露实际不可用。
      */
     suspend fun pickBestNode(): String? {
         val candidates = nodes.value
         if (candidates.isEmpty()) return null
-        if (delays.value.isEmpty()) measureAll()
+        measureAll()
         val best = candidates
             .filter { timeouts.value[it.name] != true }
             .mapNotNull { node -> delays.value[node.name]?.let { node to it } }
