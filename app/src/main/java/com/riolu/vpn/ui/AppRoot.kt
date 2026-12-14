@@ -235,13 +235,16 @@ private fun MainScaffold(
                 containerColor = tokens.bgBase,
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
             ) { _ ->
-                // 内容铺到屏幕底部，底栏背后才有可模糊的画面；
+                // 内容铺到屏幕底部，底栏背后才有可折射的画面；
                 // 末尾留白交给各页滚动容器按 LocalBarReserve 处理
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .hazeSource(state = hazeState),
-                ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // 采样层只包页面内容：画布和底栏都在这一层外面，
+                    // 否则玻璃会把画布的渐变压平，材质看上去只剩一块实色
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .hazeSource(state = hazeState),
+                    ) {
                     CompositionLocalProvider(LocalBarChrome provides barChrome) {
                         when (tab) {
                             MainTab.Home -> HomeScreen(
@@ -264,6 +267,8 @@ private fun MainScaffold(
                                 onAppearance = onAppearance,
                             )
                         }
+                    }
+
                     }
 
                     // 底栏画布分两段，都画在内容之上、底栏之下：
