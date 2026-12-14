@@ -51,6 +51,7 @@ import com.riolu.vpn.ui.components.BarChrome
 import com.riolu.vpn.ui.components.GlassBarCanvas
 import com.riolu.vpn.ui.components.GlassBarItem
 import com.riolu.vpn.ui.components.GlassBottomBar
+import com.riolu.vpn.ui.components.glassActionBarReserve
 import com.riolu.vpn.ui.components.LocalBarChrome
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.LocalBarReserve
@@ -109,7 +110,7 @@ fun AppRoot(repo: Repository) {
     val barTokens = rememberGlassBarTokens()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     // 滚动容器末尾留白：胶囊高度 + 与导航栏的间距 + 导航栏高度 + 一点呼吸
-    val barReserve = barTokens.barHeight + barTokens.bottomMargin + navBottom + 8.dp
+    val barReserve = glassActionBarReserve(barTokens, navBottom)
     // 屏蔽系统字体大小对 sp 的二次放大：界面尺寸按 dp 固定，
     // 字号只由应用内的字号设置决定，两处叠加会把固定高度的组件挤爆
     val baseDensity = LocalDensity.current

@@ -79,8 +79,8 @@ import kotlin.math.roundToInt
 /** 底栏玻璃的全部可调参数，深浅主题各给一套；颜色只取中性灰阶 */
 @Immutable
 data class GlassBarTokens(
-    /** 胶囊高度，不含导航栏 inset */
-    val barHeight: Dp,
+    /** 胶囊高度，不含导航栏 inset。底栏与浮动操作条共用这一颗胶囊，只有这一个高度 */
+    val actionHeight: Dp,
     /** 左右外边距，胶囊浮在内容之上 */
     val horizontalMargin: Dp,
     /** 胶囊与导航栏之间的间距 */
@@ -144,9 +144,7 @@ data class GlassBarTokens(
     /** 指示器位移弹簧 */
     val indicatorDamping: Float,
     val indicatorStiffness: Float,
-    /** 浮动操作条高度 */
-    val actionHeight: Dp,
-    /** 浮动操作条内左右内边距 */
+    /** 胶囊内左右内边距 */
     val actionPadding: Dp,
     /** 按压缩放弹簧 */
     val pressDamping: Float,
@@ -161,15 +159,14 @@ data class GlassBarTokens(
  * 不压暗就会在玻璃上浮出一层灰雾。
  */
 val DarkGlassBarTokens = GlassBarTokens(
-    barHeight = 52.dp,
     horizontalMargin = 16.dp,
     bottomMargin = 12.dp,
     contentPadding = 24.dp,
-    iconSize = 22.dp,
+    iconSize = 24.dp,
     labelSize = 11.sp,
     labelWeight = FontWeight.Medium,
     indicatorWidth = 44.dp,
-    indicatorHeight = 28.dp,
+    indicatorHeight = 32.dp,
     glassBackground = Color.Transparent,
     glassTint = Color.Transparent,
     indicatorFill = Color.White.copy(alpha = 0.10f),
@@ -206,15 +203,14 @@ val DarkGlassBarTokens = GlassBarTokens(
  * 浅色主题底栏：浅色保底底，轮廓光更亮，未选色按实测对比度上调到 58%。
  */
 val LightGlassBarTokens = GlassBarTokens(
-    barHeight = 52.dp,
     horizontalMargin = 16.dp,
     bottomMargin = 12.dp,
     contentPadding = 24.dp,
-    iconSize = 22.dp,
+    iconSize = 24.dp,
     labelSize = 11.sp,
     labelWeight = FontWeight.Medium,
     indicatorWidth = 44.dp,
-    indicatorHeight = 28.dp,
+    indicatorHeight = 32.dp,
     glassBackground = Color.Transparent,
     glassTint = Color.Transparent,
     indicatorFill = Color.Black.copy(alpha = 0.06f),
@@ -282,7 +278,6 @@ fun GlassBottomBar(
     tokens: GlassBarTokens = rememberGlassBarTokens(),
 ) {
     val density = LocalDensity.current
-    val pill = RoundedCornerShape(tokens.barHeight / 2)
     val indicatorPx = with(density) {
         Size(tokens.indicatorWidth.toPx(), tokens.indicatorHeight.toPx())
     }
@@ -314,34 +309,15 @@ fun GlassBottomBar(
         }
     }
 
-    val glassStyle = remember(tokens, pill) { glassPillStyle(tokens, pill) }
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = tokens.horizontalMargin)
-            .navigationBarsPadding()
-            .padding(bottom = tokens.bottomMargin),
+    GlassCapsule(
+        hazeState = hazeState,
+        tokens = tokens,
+        modifier = modifier,
     ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(tokens.barHeight)
-                .onGloballyPositioned { capsuleOrigin = it.boundsInWindow().topLeft }
-                .shadow(
-                    elevation = tokens.shadowElevation,
-                    shape = pill,
-                    clip = false,
-                    ambientColor = tokens.shadowColor,
-                    spotColor = tokens.shadowColor,
-                )
-                .clip(pill)
-                .hazeGlass(
-                    input = HazeInput.Backdrop(hazeState),
-                    style = glassStyle,
-                    // 全分辨率采样，避免大半径模糊被降采样后发糊发块
-                    performanceMode = HazePerformanceMode.Quality,
-                ),
+                .fillMaxSize()
+                .onGloballyPositioned { capsuleOrigin = it.boundsInWindow().topLeft },
         ) {
             Box(
                 modifier = Modifier
@@ -503,6 +479,31 @@ fun GlassActionBar(
     tokens: GlassBarTokens = rememberGlassBarTokens(),
     content: @Composable RowScope.() -> Unit,
 ) {
+    GlassCapsule(hazeState = hazeState, tokens = tokens, modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = tokens.actionPadding),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            content = content,
+        )
+    }
+}
+
+/**
+ * 液态玻璃胶囊本体：底栏与浮动操作条只调它，不各自拼一遍材质。
+ *
+ * 高度只取 tokens.actionHeight，边距、圆角、折射、轮廓光、外投影都在这里定死，
+ * 所以主界面底栏和子页面底部那条是同一颗胶囊，换一处两边一起变。
+ */
+@Composable
+fun GlassCapsule(
+    hazeState: HazeState,
+    modifier: Modifier = Modifier,
+    tokens: GlassBarTokens = rememberGlassBarTokens(),
+    content: @Composable BoxScope.() -> Unit,
+) {
     val pill = RoundedCornerShape(tokens.actionHeight / 2)
     val glassStyle = remember(tokens, pill) { glassPillStyle(tokens, pill) }
 
@@ -513,7 +514,7 @@ fun GlassActionBar(
             .navigationBarsPadding()
             .padding(bottom = tokens.bottomMargin),
     ) {
-        Row(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(tokens.actionHeight)
@@ -528,11 +529,9 @@ fun GlassActionBar(
                 .hazeGlass(
                     input = HazeInput.Backdrop(hazeState),
                     style = glassStyle,
+                    // 全分辨率采样，避免大半径模糊被降采样后发糊发块
                     performanceMode = HazePerformanceMode.Quality,
-                )
-                .padding(horizontal = tokens.actionPadding),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ),
             content = content,
         )
     }
@@ -561,7 +560,7 @@ fun BoxScope.GlassBarCanvas(tokens: GlassBarTokens = rememberGlassBarTokens()) {
             .align(Alignment.BottomCenter)
             .fillMaxWidth()
             .padding(bottom = tokens.bottomMargin + navBottom)
-            .height(tokens.barHeight)
+            .height(tokens.actionHeight)
             .background(
                 Brush.verticalGradient(
                     0f to t.bgBase.copy(alpha = 0f),
