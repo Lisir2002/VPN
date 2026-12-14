@@ -11,6 +11,10 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -42,6 +46,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -531,4 +536,38 @@ fun GlassActionBar(
             content = content,
         )
     }
+}
+
+/**
+ * 底栏背后的画布。
+ *
+ * 分两段：胶囊下沿到屏幕底部是纯设计色，玻璃最底部取色稳定不被内容染色；
+ * 胶囊背后由全透明渐浓，上半仍然透出并折射内容，下半收干净。
+ * 任何浮在内容上的玻璃条都要垫这层，否则条下面会露出未收拾的页面内容。
+ */
+@Composable
+fun BoxScope.GlassBarCanvas(tokens: GlassBarTokens = rememberGlassBarTokens()) {
+    val t = LocalTokens.current
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    Box(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .height(tokens.bottomMargin + navBottom)
+            .background(t.bgBase),
+    )
+    Box(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .padding(bottom = tokens.bottomMargin + navBottom)
+            .height(tokens.barHeight)
+            .background(
+                Brush.verticalGradient(
+                    0f to t.bgBase.copy(alpha = 0f),
+                    0.45f to t.bgBase.copy(alpha = 0.18f),
+                    1f to t.bgBase,
+                ),
+            ),
+    )
 }

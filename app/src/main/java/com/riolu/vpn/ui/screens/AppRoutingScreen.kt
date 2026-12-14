@@ -52,6 +52,7 @@ import com.riolu.vpn.ui.AppCatalog
 import com.riolu.vpn.ui.AppCategory
 import com.riolu.vpn.ui.AppEntry
 import com.riolu.vpn.ui.components.GlassActionBar
+import com.riolu.vpn.ui.components.GlassBarCanvas
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.glassActionBarReserve
 import com.riolu.vpn.ui.components.rememberGlassBarTokens
@@ -361,6 +362,9 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
         }
         }
         }
+
+        // 和主界面底栏同一层画布：胶囊下方收成设计色，胶囊背后透明渐浓
+        GlassBarCanvas(tokens = barTokens)
 
         // 操作条常驻：没选应用时按钮灰掉，选了才可点
         val needPick = edit != AppRoutingMode.Global && chosen.isEmpty()

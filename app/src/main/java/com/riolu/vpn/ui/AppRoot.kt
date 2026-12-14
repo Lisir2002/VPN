@@ -46,6 +46,7 @@ import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.system.AppPermissions
 import com.riolu.vpn.system.PermissionKind
 import com.riolu.vpn.ui.components.BarChrome
+import com.riolu.vpn.ui.components.GlassBarCanvas
 import com.riolu.vpn.ui.components.GlassBarItem
 import com.riolu.vpn.ui.components.GlassBottomBar
 import com.riolu.vpn.ui.components.LocalBarChrome
@@ -238,27 +239,7 @@ private fun MainScaffold(
                     // 上段盖在胶囊背后，由全透明渐浓，胶囊上半仍然透出内容并保留折射。
                     // 底栏隐藏时画布一起撤掉，子页与弹层要能一直看到内容。
                     if (!barChrome.hidden) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .height(barTokens.bottomMargin + navBottom)
-                                .background(tokens.bgBase),
-                        )
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .padding(bottom = barTokens.bottomMargin + navBottom)
-                                .height(barTokens.barHeight)
-                                .background(
-                                    Brush.verticalGradient(
-                                        0f to tokens.bgBase.copy(alpha = 0f),
-                                        0.45f to tokens.bgBase.copy(alpha = 0.18f),
-                                        1f to tokens.bgBase,
-                                    ),
-                                ),
-                        )
+                        GlassBarCanvas(tokens = barTokens)
                     }
                 }
             }
