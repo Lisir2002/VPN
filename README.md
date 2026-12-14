@@ -1,33 +1,42 @@
 # 精灵VPN
 
-安卓端 VPN 客户端，Kotlin + Jetpack Compose，内核使用 mihomo。
+Android VPN 客户端，包名 `com.riolu.vpn`。界面用 Kotlin + Jetpack Compose，代理内核为 mihomo。
 
-- 包名：`com.riolu.vpn`
-- 只构建 `arm64-v8a`
-- 内核本体不进安装包，首次使用时按版本清单下载并校验
-- 安装包里只有系统字体，宋体等字体做成资源包放发布页，需要时按需下载
-- 应用自身也按发布页更新，走同一套线路选择
+## 功能
 
-## 目录
+- 账号登录、节点列表、节点测速与收藏
+- 隧道连接、连接期热切换节点、断线状态如实回落
+- 分应用代理（全局 / 仅选定 / 排除选定），名单变更后重建隧道生效
+- 套餐余量、流量明细、签到
+- 主题：深浅模式、三十余套国风配色、字体资源包、四档字号
+- 内核与应用自身的在线更新
 
-| 路径 | 内容 |
+## 技术栈
+
+| 项 | 版本 |
 | --- | --- |
-| `app/` | 应用工程（界面、数据、内核接入） |
-| `fonts/` | 字体资源包与清单 `fonts.json`，应用运行时按清单加载 |
-| `scripts/fonts-manifest.py` | 按 `fonts/` 里的压缩包重写清单（体积、摘要自动算） |
-| `kernel.json` | 内核版本清单，客户端检查更新时读取 |
-| `CHANGELOG.md` | 发版说明，打 tag 时取对应段落作为发布页正文 |
-| `.github/workflows/` | 打 tag 自动构建并发布 |
+| 语言 | Kotlin 2.4 |
+| 界面 | Jetpack Compose 1.12 |
+| 构建 | AGP 9.5 / Gradle 9.9 |
+| SDK | compileSdk 37 / targetSdk 35 / minSdk 26 |
+| 目标架构 | arm64-v8a |
+
+## 环境要求
+
+- JDK 17
+- Android SDK（compileSdk 37、build-tools 36.0.0）
+- 本地调试需在 `local.properties` 指定 `sdk.dir`
 
 ## 构建
 
-需要 JDK 17 与 Android SDK（`compileSdk 37`）。
-
 ```bash
+export JAVA_HOME=/path/to/jdk-17
 ./gradlew :app:assembleRelease
 ```
 
-签名凭据从工程根目录的 `keystore.properties` 读取，这个文件和 `keystore/` 都不入库：
+只编译校验可跑 `./gradlew :app:compileDebugKotlin`。
+
+签名凭据从工程根目录的 `keystore.properties` 读取，该文件与 `keystore/` 均不入库：
 
 ```properties
 storeFile=keystore/riolu-release.jks
@@ -36,57 +45,41 @@ keyAlias=...
 keyPassword=...
 ```
 
-## 权限
+## 项目结构
 
-除联网与前台服务外，分应用代理需要列出设备上全部已装应用，清单里声明了读取应用列表的权限。
-该权限随安装生效、不需要单独授权，只在打开分应用代理时读取一次，不做其它用途。
+| 路径 | 内容 |
+| --- | --- |
+| `app/src/main/java/com/riolu/vpn/ui/` | 界面：页面、组件、图标、主题 |
+| `app/src/main/java/com/riolu/vpn/vpn/` | 隧道服务、内核生命周期与配置 |
+| `app/src/main/java/com/riolu/vpn/net/` | 门户接口、线路探测、凭证存储 |
+| `app/src/main/java/com/riolu/vpn/data/` | 数据仓库与状态流 |
+| `fonts/` | 字体资源包与清单 `fonts.json` |
+| `scripts/fonts-manifest.py` | 按 `fonts/` 内容重算清单 |
+| `kernel.json` | 内核版本清单 |
+| `.github/workflows/release.yml` | 打 tag 自动构建并发布 |
 
-## 界面约定
+## 资源下发
 
-- 顶栏统一用 `ui/components/RioluTopBar.kt`：高度、左右留白、状态栏留白都在组件里，页面只传标题、副标题、返回动作与右侧按钮。
-- 根布局不要再加 `statusBarsPadding`，状态栏由顶栏负责；主壳层的 `Scaffold` 关闭了系统栏内边距，底栏自己让出导航栏。
-- 搜索一律挂在顶栏上：页面建一份 `rememberSearchState()`，传给 `RioluTopBar(search = ...)`，列表用 `search.query` 过滤。顶栏负责搜索按钮、展开与收起动画、清空关键词、返回键优先收起，页面不再自己画搜索框。
-- 页面顺序固定为「顶栏 → 滚动内容」，需要悬浮按钮时叠在内容之上、底栏之下。
-- 卡片不描边：`RioluCard` 与节点卡统一用 `cardFill(tokens)` 的竖向渐变（顶部抬亮 3.5%），靠卡面与背景的明度差分层。选中态需要标记时再加描边，未选中一律不加，避免深色底上出现一圈亮线。
-- 底部只有一颗液态玻璃胶囊，定义在 `ui/components/GlassBottomBar.kt` 的 `GlassCapsule`：主界面底栏（`GlassBottomBar`）和子页面底部操作条（`GlassActionBar`）都是它，高度取 `GlassBarTokens.actionHeight`，材质、折射、边距、外投影只在这里定一次。
-- 玻璃只采样页面内容：内容层挂 `hazeSource`，`GlassBarCanvas` 和胶囊都画在采样层外面，否则渐变色会被揉进材质里，折射看不出来。
+内核与字体都不进安装包，按清单在运行时下载。
 
-## 字体资源包
-
-安装包只带系统字体。其余字体打成压缩包放在仓库的 `fonts/` 目录，配一份 `fonts.json` 清单：
-客户端启动时（以及打开主题页时）拉这份清单，按清单里的地址下载、按摘要校验、解压到私有目录后按文件取字。
-
-**加一款字体只需要三步，不用改代码、不用重新发版：**
-
-```bash
-# 1. 把字体压缩包放进 fonts/（里面放 ttf/otf，OFL 等可再分发授权）
-cp 某字体.zip fonts/newfont.zip
-
-# 2. 重算清单：新包自动补一条，已登记的包保留名称与说明
-python3 scripts/fonts-manifest.py
-
-# 3. 手改 fonts/fonts.json 里新包的中文名与说明，然后提交
-git add fonts && git commit -m "新增某某字体资源包" && git push
-```
-
-推送后用户打开「我的 → 主题 → 字体」就能看到新字体，点击下载即可，应用无需更新。
-清单里的 `base` 指向仓库 `fonts/` 目录的原始地址，包也可以改成发布页直链（填 `url` 字段覆盖 `base + file`）。
-
-字体授权一律记在 `fonts/LICENSES.md`，新增字体记得补一行。
-早前发过的 `v0.0.1-fonts` 发布页是这套做法的前身，现在应用只读仓库目录，那个发布页可以不用管。
+- 内核：`kernel.json` 给出版本、地址、大小与 SHA-256；下载先探测直连与公共代理线路，挑最先应答的一条，断线换线续传，落盘前核对摘要。
+- 字体：`fonts/fonts.json` 给出包名、地址、摘要与说明。新增字体只需把压缩包放进 `fonts/`、跑一次 `python3 scripts/fonts-manifest.py`、补上中文名与说明后提交，无需改代码或发版。
 
 ## 发版
 
-先在 `app/build.gradle.kts` 里把版本号改好，再到 `CHANGELOG.md` 补一段说明，然后推 tag：
+1. 修改 `app/build.gradle.kts` 的 `versionCode` 与 `versionName`
+2. 在 `CHANGELOG.md` 顶部补一段对应版本的说明
+3. 提交后打 tag 并推送
 
 ```bash
-git tag v0.0.1-rc3
-git push origin v0.0.1-rc3
+git tag v0.0.1-rc30
+git push origin v0.0.1-rc30
 ```
 
-Actions 会核对 tag 与 `versionName` 是否一致，构建正式签名包，并把 `CHANGELOG.md` 里对应段落写进 Release。
+Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CHANGELOG.md` 中对应段落写入 Release 正文。
+`v*-kernel` 与 `v*-fonts` 标签不触发应用构建。
 
-Actions 用到的密钥在仓库的 Settings → Secrets and variables → Actions 里配置：
+仓库 Secrets 需配置：
 
 | 名称 | 内容 |
 | --- | --- |
@@ -95,7 +88,24 @@ Actions 用到的密钥在仓库的 Settings → Secrets and variables → Actio
 | `KEY_ALIAS` | 密钥别名 |
 | `KEY_PASSWORD` | 密钥口令 |
 
-## 内核发布
+## 权限说明
 
-内核以 `v*-kernel` 形式的 tag 发布，压缩包挂在 Release 上，并把版本、地址、大小与校验值写进 `kernel.json`。
-客户端下载时会先探测直连与几个公共代理线路，挑最先应答的一条，中途断线自动换线续传；内容一律按清单里的 SHA-256 核对。
+| 权限 | 用途 |
+| --- | --- |
+| `BIND_VPN_SERVICE` | 系统绑定隧道服务 |
+| `FOREGROUND_SERVICE` / `_SPECIAL_USE` | 隧道期间前台驻留 |
+| `POST_NOTIFICATIONS` | 显示隧道状态通知 |
+| `QUERY_ALL_PACKAGES` | 分应用代理列出可代理的应用，不做其它用途 |
+| `MANAGE_EXTERNAL_STORAGE` | 日志写入公共目录，未授权时改存应用私有目录 |
+
+## 设计约定
+
+- 顶栏统一使用 `ui/components/RioluTopBar.kt`，状态栏留白由组件负责，页面不再叠加 `statusBarsPadding`
+- 搜索挂在顶栏：页面持有 `rememberSearchState()`，交给自己与顶栏共用
+- 卡片不描边，靠 `cardFill(tokens)` 的轻微竖向渐变与背景区分层次，仅在选中态加描边
+- 底部导航与子页操作条共用 `GlassCapsule`，材质参数集中在 `GlassBarTokens`
+- 代码注释描述功能与原因，版本与阶段信息只写在 `CHANGELOG.md` 与提交信息里
+
+## 许可
+
+字体资源包遵循各自授权，逐项记录在 `fonts/LICENSES.md`。

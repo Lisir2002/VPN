@@ -3,6 +3,7 @@ package com.riolu.vpn.ui.screens
 import com.riolu.vpn.ui.components.HideBottomBar
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluTopBar
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -483,36 +484,46 @@ private fun ConnectRing(
     val t = LocalTokens.current
     val connecting = status is VpnStatus.Connecting
     val active = connecting || busy
-    val ringColor = when {
-        connecting || busy -> t.progressColor
+    // 颜色与形态都走过渡：旋转弧淡出、整环淡入，进度色到成功色渐变，不硬切
+    val targetColor = when {
+        active -> t.progressColor
         status is VpnStatus.Connected -> t.successColor
         status is VpnStatus.Failed -> t.dangerColor
         else -> t.borderStrong
     }
+    val ringColor by animateColorAsState(
+        targetValue = targetColor,
+        animationSpec = tween(STATUS_TRANSITION_MILLIS, easing = FastOutSlowInEasing),
+        label = "ringColor",
+    )
+    val activeWeight by animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = tween(STATUS_TRANSITION_MILLIS, easing = FastOutSlowInEasing),
+        label = "ringActive",
+    )
+    val fillWeight by animateFloatAsState(
+        targetValue = if (status is VpnStatus.Connected) 1f else 0f,
+        animationSpec = tween(STATUS_TRANSITION_MILLIS, easing = FastOutSlowInEasing),
+        label = "ringFill",
+    )
 
-    val spin: Float
-    val breathe: Float
-    if (active) {
-        val transition = rememberInfiniteTransition(label = "connectRing")
-        spin = transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing)),
-            label = "spin",
-        ).value
-        breathe = transition.animateFloat(
-            initialValue = 0.45f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(1200, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "breathe",
-        ).value
-    } else {
-        spin = 0f
-        breathe = 1f
-    }
+    // 旋转与呼吸常驻运行，只在可见时体现，省一次动画控制器的启停抖动
+    val transition = rememberInfiniteTransition(label = "connectRing")
+    val spin = transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing)),
+        label = "spin",
+    ).value
+    val breathe = transition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "breathe",
+    ).value
 
     Box(
         modifier = Modifier
@@ -520,12 +531,12 @@ private fun ConnectRing(
             .clickable { onClick() },
         contentAlignment = Alignment.Center,
     ) {
-        if (status is VpnStatus.Connected) {
+        if (fillWeight > 0f) {
             Box(
                 modifier = Modifier
                     .size(132.dp)
                     .clip(CircleShape)
-                    .background(t.status.successFill),
+                    .background(t.status.successFill.copy(alpha = t.status.successFill.alpha * fillWeight)),
             )
         }
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -542,25 +553,28 @@ private fun ConnectRing(
                 size = arcSize,
                 style = Stroke(stroke),
             )
-            if (active) {
+            // 静止态整环：进入连接或测速时淡出
+            if (activeWeight < 1f) {
                 drawArc(
-                    color = ringColor.copy(alpha = breathe),
-                    startAngle = spin,
-                    sweepAngle = 90f,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = Stroke(stroke, cap = StrokeCap.Round),
-                )
-            } else {
-                drawArc(
-                    color = ringColor,
+                    color = ringColor.copy(alpha = (1f - activeWeight) * ringColor.alpha),
                     startAngle = -90f,
                     sweepAngle = 360f,
                     useCenter = false,
                     topLeft = topLeft,
                     size = arcSize,
                     style = Stroke(stroke),
+                )
+            }
+            // 进行态旋转弧：连接成功时随颜色渐变一起淡出，交回绿色整环
+            if (activeWeight > 0f) {
+                drawArc(
+                    color = ringColor.copy(alpha = breathe * activeWeight),
+                    startAngle = spin,
+                    sweepAngle = 90f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(stroke, cap = StrokeCap.Round),
                 )
             }
         }
@@ -580,6 +594,9 @@ private fun ConnectRing(
         )
     }
 }
+
+/** 卡片状态切换的过渡时长：颜色、形态都按这个节奏走，快慢一致 */
+private const val STATUS_TRANSITION_MILLIS = 460
 
 /** 主连接按钮：暗色下冷白底黑字，连接态改为描边，不整块填充状态色 */
 @Composable
