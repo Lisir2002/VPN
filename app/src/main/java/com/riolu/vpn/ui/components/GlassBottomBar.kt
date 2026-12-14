@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -138,6 +139,10 @@ data class GlassBarTokens(
     /** 指示器位移弹簧 */
     val indicatorDamping: Float,
     val indicatorStiffness: Float,
+    /** 浮动操作条高度 */
+    val actionHeight: Dp,
+    /** 浮动操作条内左右内边距 */
+    val actionPadding: Dp,
     /** 按压缩放弹簧 */
     val pressDamping: Float,
     val pressStiffness: Float,
@@ -183,6 +188,8 @@ val DarkGlassBarTokens = GlassBarTokens(
     contentUnselected = Color.White.copy(alpha = 0.55f),
     shadowElevation = 20.dp,
     shadowColor = Color.Black.copy(alpha = 0.30f),
+    actionHeight = 64.dp,
+    actionPadding = 8.dp,
     indicatorDamping = 0.62f,
     indicatorStiffness = 380f,
     pressDamping = 0.62f,
@@ -226,6 +233,8 @@ val LightGlassBarTokens = GlassBarTokens(
     contentUnselected = Color.Black.copy(alpha = 0.58f),
     shadowElevation = 12.dp,
     shadowColor = Color.Black.copy(alpha = 0.08f),
+    actionHeight = 64.dp,
+    actionPadding = 8.dp,
     indicatorDamping = 0.62f,
     indicatorStiffness = 380f,
     pressDamping = 0.62f,
@@ -300,35 +309,7 @@ fun GlassBottomBar(
         }
     }
 
-    val glassStyle = remember(tokens) {
-        GlassStyle.regular.then {
-            shape(pill)
-            backgroundColor(tokens.glassBackground)
-            tint(tokens.glassTint)
-            optics(
-                GlassOptics.regular.copy(
-                    refractionStrength = tokens.refractionStrength,
-                    refractionDisplacement = tokens.refractionDisplacement,
-                    refractionHeightFraction = tokens.refractionHeightFraction,
-                    refractionFoldStrength = tokens.refractionFoldStrength,
-                    blurRadius = OpticalSizeValue.Fixed(tokens.blurRadius),
-                    depth = OpticalSizeValue.Fixed(tokens.blurDepth),
-                ),
-            )
-            specularIntensity(tokens.specularIntensity)
-            edgeShadow(tokens.edgeShadow)
-            rimHighlight(tokens.rimHighlightIntensity, tokens.rimHighlightWidth, 0f)
-            edgeOutline(
-                tokens.edgeOutline,
-                0.7.dp,
-                topAndBottomStrength = tokens.edgeOutlineVertical,
-            )
-            ambientResponse(tokens.ambientResponse)
-            contrast(tokens.contrast)
-            whitePoint(tokens.whitePoint)
-            chromaMultiplier(tokens.chromaMultiplier)
-        }
-    }
+    val glassStyle = remember(tokens, pill) { glassPillStyle(tokens, pill) }
 
     Box(
         modifier = modifier
@@ -465,3 +446,89 @@ private fun Modifier.graphicsScale(scale: Float): Modifier =
         scaleX = scale
         scaleY = scale
     }
+
+/**
+ * 折射玻璃胶囊的统一样式。
+ *
+ * 底栏与浮动操作条共用这一份参数，材质、轮廓光、折射强度才能保持一致。
+ */
+fun glassPillStyle(tokens: GlassBarTokens, shape: RoundedCornerShape): GlassStyle =
+    GlassStyle.regular.then {
+        shape(shape)
+        backgroundColor(tokens.glassBackground)
+        tint(tokens.glassTint)
+        optics(
+            GlassOptics.regular.copy(
+                refractionStrength = tokens.refractionStrength,
+                refractionDisplacement = tokens.refractionDisplacement,
+                refractionHeightFraction = tokens.refractionHeightFraction,
+                refractionFoldStrength = tokens.refractionFoldStrength,
+                blurRadius = OpticalSizeValue.Fixed(tokens.blurRadius),
+                depth = OpticalSizeValue.Fixed(tokens.blurDepth),
+            ),
+        )
+        specularIntensity(tokens.specularIntensity)
+        edgeShadow(tokens.edgeShadow)
+        rimHighlight(tokens.rimHighlightIntensity, tokens.rimHighlightWidth, 0f)
+        edgeOutline(
+            tokens.edgeOutline,
+            0.7.dp,
+            topAndBottomStrength = tokens.edgeOutlineVertical,
+        )
+        ambientResponse(tokens.ambientResponse)
+        contrast(tokens.contrast)
+        whitePoint(tokens.whitePoint)
+        chromaMultiplier(tokens.chromaMultiplier)
+    }
+
+/** 浮动操作条占掉的高度：胶囊 + 与底边间距 + 导航栏 + 一点呼吸，供滚动容器留白 */
+fun glassActionBarReserve(tokens: GlassBarTokens, navigationBottom: Dp): Dp =
+    tokens.actionHeight + tokens.bottomMargin + navigationBottom + 8.dp
+
+/**
+ * 浮动操作条。
+ *
+ * 和第二层底栏同一套材质：浮在内容之上、对背后内容做折射与轮廓光，
+ * 左侧放一句结论，右侧放这页唯一的主动作。内容滚到它下面时会透出来。
+ */
+@Composable
+fun GlassActionBar(
+    hazeState: HazeState,
+    modifier: Modifier = Modifier,
+    tokens: GlassBarTokens = rememberGlassBarTokens(),
+    content: @Composable RowScope.() -> Unit,
+) {
+    val pill = RoundedCornerShape(tokens.actionHeight / 2)
+    val glassStyle = remember(tokens, pill) { glassPillStyle(tokens, pill) }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = tokens.horizontalMargin)
+            .navigationBarsPadding()
+            .padding(bottom = tokens.bottomMargin),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(tokens.actionHeight)
+                .shadow(
+                    elevation = tokens.shadowElevation,
+                    shape = pill,
+                    clip = false,
+                    ambientColor = tokens.shadowColor,
+                    spotColor = tokens.shadowColor,
+                )
+                .clip(pill)
+                .hazeGlass(
+                    input = HazeInput.Backdrop(hazeState),
+                    style = glassStyle,
+                    performanceMode = HazePerformanceMode.Quality,
+                )
+                .padding(horizontal = tokens.actionPadding),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            content = content,
+        )
+    }
+}

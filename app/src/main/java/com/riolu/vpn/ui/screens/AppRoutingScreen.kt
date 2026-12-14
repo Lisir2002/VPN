@@ -16,9 +16,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -47,7 +51,10 @@ import com.riolu.vpn.data.VpnStatus
 import com.riolu.vpn.ui.AppCatalog
 import com.riolu.vpn.ui.AppCategory
 import com.riolu.vpn.ui.AppEntry
+import com.riolu.vpn.ui.components.GlassActionBar
 import com.riolu.vpn.ui.components.LocalBarReserve
+import com.riolu.vpn.ui.components.glassActionBarReserve
+import com.riolu.vpn.ui.components.rememberGlassBarTokens
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluCard
@@ -67,6 +74,8 @@ import com.riolu.vpn.ui.theme.RioluType
 import com.riolu.vpn.ui.theme.warningColor
 import com.riolu.vpn.vpn.AppRoutingMode
 import com.riolu.vpn.vpn.RioluVpnService
+import dev.chrisbanes.haze.hazeSource
+import dev.chrisbanes.haze.rememberHazeState
 
 /** 类别筛选项：-1 表示全部，其余对应 AppCategory 的下标 */
 private const val CATEGORY_ALL = -1
@@ -134,13 +143,19 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
         }
     }
 
-    Column(
+    val hazeState = rememberHazeState()
+    val barTokens = rememberGlassBarTokens()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val reserve = glassActionBarReserve(barTokens, navBottom)
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             // 本页盖在主界面之上，状态栏区域要自己让出来
             .background(t.bgBase)
             .statusBarsPadding(),
     ) {
+        Column(modifier = Modifier.fillMaxSize()) {
         ScreenHeader(
             title = "分应用代理",
             leading = {
@@ -152,15 +167,20 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
             },
         )
 
-        LazyColumn(
+        Box(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .hazeSource(hazeState),
+        ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 start = ScreenPadding,
                 end = ScreenPadding,
                 top = 4.dp,
-                bottom = 24.dp + LocalBarReserve.current,
+                // 列表末尾给浮动操作条让位，最后一项不会被胶囊压住
+                bottom = reserve + 8.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -339,31 +359,49 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
                 }
             }
         }
+        }
+        }
 
-        if (dirty) {
-            Column(modifier = Modifier.fillMaxWidth().background(t.bgSurface)) {
-                RioluDivider()
-                Box(
-                    modifier = Modifier.padding(
-                        start = ScreenPadding,
-                        end = ScreenPadding,
-                        top = 10.dp,
-                        bottom = 10.dp + LocalBarReserve.current,
-                    ),
-                ) {
-                    val needPick = edit != AppRoutingMode.Global && chosen.isEmpty()
-                    RioluButton(
-                        text = when {
-                            needPick -> "先选一个应用"
-                            status is VpnStatus.Connected -> "保存并重连"
-                            else -> "保存"
-                        },
-                        onClick = { save() },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !needPick,
+        // 操作条常驻：没选应用时按钮灰掉，选了才可点
+        val needPick = edit != AppRoutingMode.Global && chosen.isEmpty()
+        // 有改动才允许点：选好应用或换了模式都算改动
+        val canSave = !needPick && dirty
+        GlassActionBar(
+            hazeState = hazeState,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            tokens = barTokens,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = when {
+                        needPick -> "还没选应用"
+                        edit == AppRoutingMode.Global -> "全局模式"
+                        edit == AppRoutingMode.Deny -> "排除 ${chosen.size} 个"
+                        else -> "已选 ${chosen.size} 个"
+                    },
+                    style = RioluType.captionLarge,
+                    color = if (needPick) t.textTertiary else t.textPrimary,
+                    maxLines = 1,
+                )
+                if (!needPick) {
+                    Text(
+                        text = if (dirty) "改动待保存" else "已是最新",
+                        style = RioluType.footnote,
+                        color = t.textTertiary,
+                        maxLines = 1,
                     )
                 }
             }
+            RioluButton(
+                text = when {
+                    needPick -> "先选一个应用"
+                    !dirty -> "已保存"
+                    status is VpnStatus.Connected -> "保存并重连"
+                    else -> "保存"
+                },
+                onClick = { save() },
+                enabled = canSave,
+            )
         }
     }
 }
