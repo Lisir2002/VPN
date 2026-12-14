@@ -137,6 +137,7 @@ fun HomeScreen(
     HideBottomBar(subscriptionOpen)
 
     val currentNode = remember(nodes, selected) { nodes.firstOrNull { it.name == selected } }
+    val routingSummary = AppRouting.summary(routingMode, routingAllowed, routingDenied)
 
     // 热切换的过渡态：请求发出后先让卡片亮一下，状态流回到目标节点时自动收起
     var switchingNode by remember { mutableStateOf<String?>(null) }
@@ -205,6 +206,7 @@ fun HomeScreen(
                             }
                         },
                         routingMode = routingMode,
+                        routingSummary = routingSummary,
                         allowed = routingAllowed,
                         denied = routingDenied,
                         connectedNode = (status as? VpnStatus.Connected)?.node,
@@ -309,6 +311,8 @@ private fun ConnectionCard(
     delay: Int?,
     speed: Speed,
     onToggle: () -> Unit,
+    routingLabel: String,
+    onOpenRouting: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val t = LocalTokens.current
@@ -374,6 +378,28 @@ private fun ConnectionCard(
             failed = failed,
             onClick = onToggle,
         )
+        Spacer(modifier = Modifier.height(10.dp))
+        // 分应用入口留在这里：不必滑到第二张卡也能知道当前分流并进去改
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable { onOpenRouting() }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "分应用 · $routingLabel",
+                style = TextStyle(fontSize = 12.sp, color = t.textSecondary),
+                maxLines = 1,
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Icon(
+                imageVector = RioluIcons.chevronRight,
+                contentDescription = null,
+                tint = t.textTertiary,
+                modifier = Modifier.size(14.dp),
+            )
+        }
     }
 }
 
@@ -728,6 +754,7 @@ private fun HomeCardPager(
     speed: Speed,
     onToggle: () -> Unit,
     routingMode: AppRoutingMode,
+    routingSummary: String,
     allowed: Set<String>,
     denied: Set<String>,
     connectedNode: String?,
@@ -738,7 +765,7 @@ private fun HomeCardPager(
     val pager = rememberPagerState(pageCount = { 2 })
     // 字号可调，卡片高度跟着放大，避免大字时把内容挤掉
     val scale = LocalFontScale.current.factor.coerceIn(0.9f, 1.15f)
-    val cardHeight: Dp = (360 * scale).dp
+    val cardHeight: Dp = (384 * scale).dp
 
     Column(modifier = Modifier.fillMaxWidth()) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -758,6 +785,8 @@ private fun HomeCardPager(
                         delay = delay,
                         speed = speed,
                         onToggle = onToggle,
+                        routingLabel = routingSummary,
+                        onOpenRouting = onManage,
                     )
                     else -> TunnelCard(
                         mode = routingMode,
