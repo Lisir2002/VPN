@@ -95,11 +95,19 @@ data class GlassBarTokens(
     val indicatorHeight: Dp,
     /** 垫在折射内容下的底色，纯透明玻璃取全透明 */
     val glassBackground: Color,
-    /** 玻璃本体着色：把背罩内容混向这个颜色，纯透明玻璃取全透明 */
+    /**
+     * 玻璃本体着色：把背罩内容混向这个颜色。
+     * 深色主题混一点黑，边缘折射出来的内容不会再亮过胶囊本身；
+     * 取全透明时背后文字会保持原亮度，在圆角处看起来像"内容直接漏出来"。
+     */
     val glassTint: Color,
     /** 选中指示器填充色 */
     val indicatorFill: Color,
-    /** 深度模糊半径 */
+    /**
+     * 深度模糊半径。
+     * 取 0 时折射内容保持原样清晰，底下的文字仍然可读，
+     * 玻璃看起来只是"照抄"了背后的画面；给一点模糊才像一块真的玻璃。
+     */
     val blurRadius: Dp,
     /**
      * 扩散深度，0 到 1。低于 1 时材质会把未模糊的原内容按比例混回，
@@ -168,12 +176,12 @@ val DarkGlassBarTokens = GlassBarTokens(
     indicatorWidth = 44.dp,
     indicatorHeight = 32.dp,
     glassBackground = Color.Transparent,
-    glassTint = Color.Transparent,
+    glassTint = Color.Black.copy(alpha = 0.22f),
     indicatorFill = Color.White.copy(alpha = 0.10f),
-    blurRadius = 0.dp,
+    blurRadius = 10.dp,
     blurDepth = 1f,
     refractionStrength = 1f,
-    refractionDisplacement = 28.dp,
+    refractionDisplacement = 24.dp,
     refractionHeightFraction = 0.55f,
     refractionFoldStrength = 0.30f,
     specularIntensity = 0.16f,
@@ -183,7 +191,7 @@ val DarkGlassBarTokens = GlassBarTokens(
     edgeOutline = Color.Black.copy(alpha = 0.60f),
     edgeOutlineVertical = 0.10f,
     contrast = 0f,
-    whitePoint = -0.35f,
+    whitePoint = -0.25f,
     chromaMultiplier = 0.9f,
     ambientResponse = 0f,
     contentSelected = Color.White,
@@ -212,12 +220,12 @@ val LightGlassBarTokens = GlassBarTokens(
     indicatorWidth = 44.dp,
     indicatorHeight = 32.dp,
     glassBackground = Color.Transparent,
-    glassTint = Color.Transparent,
+    glassTint = Color.White.copy(alpha = 0.20f),
     indicatorFill = Color.Black.copy(alpha = 0.06f),
-    blurRadius = 0.dp,
+    blurRadius = 10.dp,
     blurDepth = 1f,
     refractionStrength = 1f,
-    refractionDisplacement = 28.dp,
+    refractionDisplacement = 24.dp,
     refractionHeightFraction = 0.55f,
     refractionFoldStrength = 0.30f,
     specularIntensity = 0.28f,
