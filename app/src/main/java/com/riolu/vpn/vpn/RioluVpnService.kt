@@ -44,6 +44,15 @@ class RioluVpnService : VpnService() {
     /** 交给内核的隧道描述符，用于确认系统建的网卡是否还活着 */
     private var tunnelFd: Int? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        // 覆盖安装或旧进程残留时，通知中心可能还挂着上一版的旧卡片；
+        // 新通知挂上前先把同编号卡片撤掉，避免新旧图标叠在一起
+        runCatching {
+            getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         if (action == null) {
