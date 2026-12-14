@@ -218,9 +218,20 @@ fun RioluInfoRow(
             .padding(vertical = RioluSpace.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text = label, style = RioluType.body, color = t.textSecondary)
+        Text(
+            text = label,
+            style = RioluType.body,
+            color = t.textSecondary,
+            maxLines = 1,
+        )
         Spacer(modifier = Modifier.weight(1f))
-        Text(text = value, style = RioluType.body, color = valueColor)
+        Text(
+            text = value,
+            style = RioluType.body,
+            color = valueColor,
+            maxLines = 1,
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+        )
     }
 }
 

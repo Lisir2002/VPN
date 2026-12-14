@@ -5,6 +5,7 @@ import com.riolu.vpn.ui.components.ScreenHeader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -106,29 +107,43 @@ fun SubscriptionScreen(repo: Repository) {
     }
 }
 
-/** 单条扣费明细：日期与上下行在左，合计在右 */
+/** 单条扣费明细：首行日期与合计对齐两端，上下行与倍率在下面一行，放不下时自动换行 */
 @Composable
 private fun FlowRecordCard(record: FlowRecord, modifier: Modifier = Modifier) {
     val t = LocalTokens.current
     RioluCard(modifier = modifier.fillMaxWidth()) {
-        Row(
+        Column(
             modifier = Modifier.padding(horizontal = RioluSpace.md, vertical = RioluSpace.sm),
-            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(text = record.date, style = RioluType.body, color = t.textPrimary)
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(RioluSpace.sm)) {
-                    RioluMetric(icon = RioluIcons.upload, text = record.upload)
-                    RioluMetric(icon = RioluIcons.download, text = record.download)
-                    Text(
-                        text = "${record.rate} 倍",
-                        style = RioluType.caption,
-                        color = t.textTertiary,
-                    )
-                }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = record.date,
+                    style = RioluType.body,
+                    color = t.textPrimary,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = record.total,
+                    style = RioluType.label,
+                    color = t.textPrimary,
+                    maxLines = 1,
+                )
             }
-            Text(text = record.total, style = RioluType.label, color = t.textPrimary)
+            Spacer(modifier = Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(RioluSpace.sm),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                RioluMetric(icon = RioluIcons.upload, text = record.upload)
+                RioluMetric(icon = RioluIcons.download, text = record.download)
+                Text(
+                    text = "${record.rate} 倍",
+                    style = RioluType.caption,
+                    color = t.textTertiary,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

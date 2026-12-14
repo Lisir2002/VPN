@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
@@ -18,7 +19,7 @@ import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
 
-/** 顶栏固定高度：各主页面共用，切换标签时标题不会上下跳 */
+/** 顶栏基准高度：各主页面共用，切换标签时标题不会上下跳 */
 val ScreenHeaderHeight = 56.dp
 
 /** 页面左右留白：顶栏标题与正文卡片左边缘对齐 */
@@ -42,7 +43,8 @@ fun ScreenHeader(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(ScreenHeaderHeight)
+            // 大字号的标题加副标题会比基准高度高，允许撑开但不塌陷
+            .heightIn(min = ScreenHeaderHeight)
             .padding(horizontal = ScreenPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Start,

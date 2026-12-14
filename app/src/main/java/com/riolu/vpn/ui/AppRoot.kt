@@ -34,6 +34,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
@@ -99,7 +101,11 @@ fun AppRoot(repo: Repository) {
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     // 滚动容器末尾留白：胶囊高度 + 与导航栏的间距 + 导航栏高度 + 一点呼吸
     val barReserve = barTokens.barHeight + barTokens.bottomMargin + navBottom + 8.dp
+    // 屏蔽系统字体大小对 sp 的二次放大：界面尺寸按 dp 固定，
+    // 字号只由应用内的字号设置决定，两处叠加会把固定高度的组件挤爆
+    val baseDensity = LocalDensity.current
     CompositionLocalProvider(
+        LocalDensity provides Density(density = baseDensity.density, fontScale = 1f),
         LocalTokens provides tokens,
         LocalAppFont provides appearance.font,
         LocalFontScale provides appearance.scale,
