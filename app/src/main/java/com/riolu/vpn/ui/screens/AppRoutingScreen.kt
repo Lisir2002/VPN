@@ -64,6 +64,7 @@ import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluSegmented
 import com.riolu.vpn.ui.components.RioluTextField
 import com.riolu.vpn.ui.components.RioluTopBar
+import com.riolu.vpn.ui.components.SearchState
 import com.riolu.vpn.ui.components.ScreenPadding
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.reconnectVpn
@@ -98,7 +99,9 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
     var edit by remember(mode) { mutableStateOf(mode) }
     var allow by remember(savedAllow) { mutableStateOf(savedAllow) }
     var deny by remember(savedDeny) { mutableStateOf(savedDeny) }
-    var keyword by remember { mutableStateOf("") }
+    // 搜索统一交给顶栏：这里只持有状态
+    val search = remember { SearchState() }
+    val keyword = search.query
     var category by remember { mutableIntStateOf(CATEGORY_ALL) }
 
     var entries by remember { mutableStateOf<List<AppEntry>>(emptyList()) }
@@ -155,7 +158,12 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
             .background(t.bgBase),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-        RioluTopBar(title = "分应用代理", onBack = onBack)
+        RioluTopBar(
+            title = "分应用代理",
+            onBack = onBack,
+            search = search,
+            searchHint = "搜索应用名称或包名",
+        )
 
         Box(
             modifier = Modifier
@@ -209,14 +217,6 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
                     }
                 }
             } else {
-                item(key = "search") {
-                    RioluTextField(
-                        value = keyword,
-                        onValueChange = { keyword = it },
-                        placeholder = "搜索应用名称或包名",
-                    )
-                }
-
                 item(key = "categories") {
                     Row(
                         modifier = Modifier

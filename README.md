@@ -45,6 +45,7 @@ keyPassword=...
 
 - 顶栏统一用 `ui/components/RioluTopBar.kt`：高度、左右留白、状态栏留白都在组件里，页面只传标题、副标题、返回动作与右侧按钮。
 - 根布局不要再加 `statusBarsPadding`，状态栏由顶栏负责；主壳层的 `Scaffold` 关闭了系统栏内边距，底栏自己让出导航栏。
+- 搜索一律挂在顶栏上：页面建一份 `rememberSearchState()`，传给 `RioluTopBar(search = ...)`，列表用 `search.query` 过滤。顶栏负责搜索按钮、展开与收起动画、清空关键词、返回键优先收起，页面不再自己画搜索框。
 - 页面顺序固定为「顶栏 → 滚动内容」，需要悬浮按钮时叠在内容之上、底栏之下。
 
 ## 字体资源包

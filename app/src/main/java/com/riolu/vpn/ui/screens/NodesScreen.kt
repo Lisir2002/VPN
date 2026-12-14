@@ -3,6 +3,7 @@ package com.riolu.vpn.ui.screens
 import com.riolu.vpn.ui.components.HideBottomBar
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluTopBar
+import com.riolu.vpn.ui.components.SearchState
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -40,9 +41,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,19 +55,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -150,13 +143,13 @@ fun NodesScreen(
     }
 
     var nodeScope by rememberSaveable { mutableStateOf(NodeScope.All) }
-    var query by rememberSaveable { mutableStateOf("") }
+    // 搜索统一交给顶栏：这里只持有状态，顶栏负责按钮、展开、收起与清空
+    val search = remember { SearchState() }
+    val query = search.query
     var quickContinent by rememberSaveable { mutableStateOf<String?>(null) }
     var applied by remember { mutableStateOf(NodeFilter()) }
     var draft by remember { mutableStateOf(NodeFilter()) }
     var sheetOpen by rememberSaveable { mutableStateOf(false) }
-    var searchOpen by rememberSaveable { mutableStateOf(false) }
-    val keyboard = LocalSoftwareKeyboardController.current
 
     val scoped = remember(nodes, favorites, nodeScope, query, quickContinent, timeouts) {
         val keyword = query.trim()
@@ -178,12 +171,6 @@ fun NodesScreen(
     }
     val visible = remember(scoped, applied, delays) {
         scoped.filter { matchesFilter(it, applied, delays) }
-    }
-
-    BackHandler(enabled = searchOpen) {
-        searchOpen = false
-        query = ""
-        keyboard?.hide()
     }
 
     // 筛选与订阅弹层盖住整页时，底栏让位
@@ -215,6 +202,8 @@ fun NodesScreen(
                     nodes.isNotEmpty() -> "${nodes.size} 个节点"
                     else -> null
                 },
+                search = search,
+                searchHint = "搜索国家、城市或节点关键词…",
                 leading = {
                     Icon(
                         imageVector = RioluIcons.globe,
@@ -228,12 +217,6 @@ fun NodesScreen(
                         Text(text = "测速中", style = hintStyle(t))
                         Spacer(modifier = Modifier.width(2.dp))
                     }
-                    HeaderIconButton(
-                        icon = RioluIcons.search,
-                        description = "搜索节点",
-                        tint = if (searchOpen || query.isNotBlank()) t.textPrimary else t.textSecondary,
-                        onClick = { searchOpen = !searchOpen },
-                    )
                     HeaderIconButton(
                         icon = RioluIcons.speed,
                         description = "测速全部",
@@ -251,28 +234,6 @@ fun NodesScreen(
                     )
                 },
             )
-
-            // 搜索条只在点开时占位，收起后列表直接贴回顶栏
-            AnimatedVisibility(
-                visible = searchOpen,
-                enter = expandVertically(expandFrom = Alignment.Top, animationSpec = tween(220)) +
-                    fadeIn(animationSpec = tween(180)),
-                exit = shrinkVertically(shrinkTowards = Alignment.Top, animationSpec = tween(200)) +
-                    fadeOut(animationSpec = tween(140)),
-            ) {
-                NodesSearchField(
-                    value = query,
-                    onValueChange = { query = it },
-                    autoFocus = searchOpen,
-                    onClose = {
-                        searchOpen = false
-                        query = ""
-                        keyboard?.hide()
-                    },
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                )
-            }
-
 
             ScopeTabs(
                 current = nodeScope,
@@ -403,83 +364,6 @@ private fun HeaderIconButton(
             contentDescription = description,
             tint = tint,
             modifier = Modifier.size(22.dp),
-        )
-    }
-}
-
-@Composable
-private fun NodesSearchField(
-    value: String,
-    onValueChange: (String) -> Unit,
-    autoFocus: Boolean,
-    onClose: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val t = LocalTokens.current
-    val focusRequester = remember { FocusRequester() }
-    val keyboard = LocalSoftwareKeyboardController.current
-    LaunchedEffect(autoFocus) {
-        if (autoFocus) {
-            // 展开动画先跑一段，再抢焦点，键盘弹起不会打断过渡
-            delay(160)
-            runCatching { focusRequester.requestFocus() }
-            keyboard?.show()
-        }
-    }
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(46.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(t.bgSurface)
-            .padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = RioluIcons.search,
-            contentDescription = null,
-            tint = t.textSecondary,
-            modifier = Modifier.size(18.dp),
-        )
-        Spacer(modifier = Modifier.width(10.dp))
-        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (value.isEmpty()) {
-                Text(text = "搜索国家、城市或节点关键词…", style = hintStyle(t))
-            }
-            BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
-                singleLine = true,
-                textStyle = TextStyle(fontSize = 15.sp, color = t.textPrimary),
-                cursorBrush = SolidColor(t.textPrimary),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .focusRequester(focusRequester),
-            )
-        }
-        if (value.isNotEmpty()) {
-            Icon(
-                imageVector = RioluIcons.close,
-                contentDescription = "清空搜索",
-                tint = t.textSecondary,
-                modifier = Modifier
-                    .size(18.dp)
-                    .clickable { onValueChange("") },
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-        }
-        Text(
-            text = "取消",
-            style = hintStyle(t),
-            modifier = Modifier
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onClose,
-                )
-                .padding(start = 4.dp, end = 2.dp, top = 10.dp, bottom = 10.dp),
         )
     }
 }

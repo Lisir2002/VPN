@@ -1,6 +1,17 @@
 package com.riolu.vpn.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.togetherWith
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -8,13 +19,27 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.LocalTokens
@@ -39,6 +64,7 @@ val ScreenPadding = 20.dp
  * @param subtitle 标题下的一句话，放数量、状态这类信息
  * @param onBack 传了就在左侧画返回键，二级页与覆盖页都用这个
  * @param leading 需要别的左侧内容时用，与 onBack 二选一
+ * @param search 传了就在右侧放搜索按钮，点开时标题行整行换成输入框，收起时清空关键词
  * @param actions 右侧动作，按钮顺序即书写顺序
  */
 @Composable
@@ -48,9 +74,18 @@ fun RioluTopBar(
     subtitle: String? = null,
     onBack: (() -> Unit)? = null,
     leading: (@Composable () -> Unit)? = null,
+    search: SearchState? = null,
+    searchHint: String = "搜索",
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     val t = LocalTokens.current
+    val searching = search?.active == true
+    val keyboard = LocalSoftwareKeyboardController.current
+    // 搜索展开时返回键先收起搜索，不直接退页面
+    BackHandler(enabled = searching) {
+        search?.close()
+        keyboard?.hide()
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -64,36 +99,144 @@ fun RioluTopBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Start,
         ) {
-            if (onBack != null) {
-                RioluIconButton(
-                    icon = RioluIcons.back,
-                    contentDescription = "返回",
-                    onClick = onBack,
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-            }
-            if (leading != null) {
-                leading()
-                Spacer(modifier = Modifier.width(10.dp))
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = RioluType.title,
-                    color = t.textPrimary,
-                    maxLines = 1,
-                )
-                if (subtitle != null) {
-                    Text(
-                        text = subtitle,
-                        style = RioluType.caption,
-                        color = t.textTertiary,
-                        maxLines = 1,
-                    )
+            // 标题行与搜索行共用一个槽位，切换时淡入淡出并轻微横移，各页面观感一致
+            AnimatedContent(
+                targetState = searching,
+                transitionSpec = {
+                    (fadeIn(tween(160)) + slideInHorizontally(tween(160)) { it / 10 }) togetherWith
+                        (fadeOut(tween(120)) + slideOutHorizontally(tween(120)) { -it / 10 })
+                },
+                label = "topBarSearch",
+            ) { inSearch ->
+                if (inSearch && search != null) {
+                    SearchRow(state = search, hint = searchHint)
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (onBack != null) {
+                            RioluIconButton(
+                                icon = RioluIcons.back,
+                                contentDescription = "返回",
+                                onClick = onBack,
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                        }
+                        if (leading != null) {
+                            leading()
+                            Spacer(modifier = Modifier.width(10.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = title,
+                                style = RioluType.title,
+                                color = t.textPrimary,
+                                maxLines = 1,
+                            )
+                            if (subtitle != null) {
+                                Text(
+                                    text = subtitle,
+                                    style = RioluType.caption,
+                                    color = t.textTertiary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        actions()
+                        if (search != null) {
+                            RioluIconButton(
+                                icon = RioluIcons.search,
+                                contentDescription = "搜索",
+                                tint = if (search.engaged) t.textPrimary else t.textSecondary,
+                                onClick = { search.toggle() },
+                            )
+                        }
+                    }
                 }
             }
-            actions()
         }
+    }
+}
+
+/**
+ * 顶栏里的搜索输入行。
+ *
+ * 与标题行同一高度、同一圆角、同一底色，展开后自动抢焦点弹键盘，
+ * 关闭时清空关键词，列表随之恢复全量。
+ */
+@Composable
+private fun SearchRow(state: SearchState, hint: String) {
+    val t = LocalTokens.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusRequester = remember { FocusRequester() }
+    // 等切换动画跑一小段再抢焦点，键盘弹起不会打断过渡
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(140)
+        runCatching { focusRequester.requestFocus() }
+        keyboard?.show()
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .height(40.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(t.bgFill)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = RioluIcons.search,
+                contentDescription = null,
+                tint = t.textSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (state.query.isEmpty()) {
+                    Text(text = hint, style = RioluType.body, color = t.textTertiary, maxLines = 1)
+                }
+                BasicTextField(
+                    value = state.query,
+                    onValueChange = { state.query = it },
+                    singleLine = true,
+                    textStyle = RioluType.body.copy(color = t.textPrimary),
+                    cursorBrush = SolidColor(t.textPrimary),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester),
+                )
+            }
+            if (state.query.isNotEmpty()) {
+                Icon(
+                    imageVector = RioluIcons.close,
+                    contentDescription = "清空搜索",
+                    tint = t.textTertiary,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .clickable { state.query = "" },
+                )
+            }
+        }
+        Text(
+            text = "取消",
+            style = RioluType.body,
+            color = t.textSecondary,
+            modifier = Modifier
+                .clip(RoundedCornerShape(10.dp))
+                .clickable {
+                    keyboard?.hide()
+                    state.close()
+                }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        )
     }
 }
 
