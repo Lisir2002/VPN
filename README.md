@@ -4,8 +4,11 @@ Android VPN 客户端，包名 `com.riolu.vpn`。界面用 Kotlin + Jetpack Comp
 
 ## 功能
 
-- 账号登录、节点列表、节点测速与收藏
+- 账号登录与游客模式（不登录也能进入应用，账号相关功能按需登录）
+- 节点列表、节点测速与收藏
 - 隧道连接、连接期热切换节点、断线状态如实回落
+- 顶栏问号帮助：各页面的说明文字集中在右上角问号里，页面保持清爽
+- 运行日志：按级别筛选、关键词搜索、展开堆栈、清空与分享导出
 - 分应用代理（全局 / 仅选定 / 排除选定），名单变更后重建隧道生效
 - 套餐余量、流量明细、签到
 - 主题：深浅模式、三十余套国风配色、字体资源包、四档字号
@@ -53,6 +56,7 @@ keyPassword=...
 | `app/src/main/java/com/riolu/vpn/vpn/` | 隧道服务、内核生命周期与配置 |
 | `app/src/main/java/com/riolu/vpn/net/` | 门户接口、线路探测、凭证存储 |
 | `app/src/main/java/com/riolu/vpn/data/` | 数据仓库与状态流 |
+| `app/src/main/java/com/riolu/vpn/log/` | 日志门面、落盘存储、崩溃捕获与日志行解析 |
 | `fonts/` | 字体资源包与清单 `fonts.json` |
 | `scripts/fonts-manifest.py` | 按 `fonts/` 内容重算清单 |
 | `kernel.json` | 内核版本清单 |
@@ -68,7 +72,7 @@ keyPassword=...
 ## 发版
 
 1. 修改 `app/build.gradle.kts` 的 `versionCode` 与 `versionName`
-2. 在 `CHANGELOG.md` 顶部补一段对应版本的说明
+2. 在 `CHANGELOG.md` 中把「未发布」一节的改动整理到新的 `## v0.0.1-rcXX` 段落；版本标题行保持纯版本号，否则版本清单解析会多出异常条目
 3. 提交后打 tag 并推送
 
 ```bash
@@ -103,7 +107,10 @@ Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CH
 ## 设计约定
 
 - 顶栏统一使用 `ui/components/RioluTopBar.kt`，状态栏留白由组件负责，页面不再叠加 `statusBarsPadding`
+- 页面说明统一走顶栏的 `help` 参数（`HelpContent` / `HelpIconButton`），页面正文不再堆长段解释
 - 搜索挂在顶栏：页面持有 `rememberSearchState()`，交给自己与顶栏共用
+- 登录态共四种：检查中、未登录、游客与已登录；游客模式只开放本地功能，账号与订阅相关入口会引导登录
+- 日志统一经 `log/RioluLogger` 写入：发布版保留 INFO 及以上到内存与文件，logcat 只保留 WARN 及以上；日志行格式变化时同步更新 `LogEntryParser`
 - 卡片不描边，靠 `cardFill(tokens)` 的轻微竖向渐变与背景区分层次，仅在选中态加描边
 - 底部导航与子页操作条共用 `GlassCapsule`，材质参数集中在 `GlassBarTokens`
 - 代码注释描述功能与原因，版本与阶段信息只写在 `CHANGELOG.md` 与提交信息里
