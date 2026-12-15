@@ -182,6 +182,7 @@ class Repository(
     fun renameConversation(id: String, title: String) = conversation.rename(id, title)
     fun toggleConversationPin(id: String) = conversation.togglePin(id)
     fun deleteConversation(id: String) = conversation.delete(id)
+    fun reorderConversations(orderedIds: List<String>) = conversation.reorder(orderedIds)
 
     // —— UI 反馈 ——
     fun postNotice(text: String) {
