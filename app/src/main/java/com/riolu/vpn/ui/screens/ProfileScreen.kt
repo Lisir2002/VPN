@@ -169,7 +169,11 @@ fun ProfileScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(interactionSource = accountInteraction, indication = null) {
-                        if (isGuest) onLogin?.invoke() else page = ProfilePage.Account.name
+                        if (isGuest) {
+                            onLogin?.invoke()
+                        } else {
+                            page = ProfilePage.Account.name
+                        }
                     },
             ) {
                 Column(modifier = Modifier.padding(RioluSpace.md)) {
