@@ -13,6 +13,7 @@ Android VPN 客户端，包名 `com.riolu.vpn`。界面用 Kotlin + Jetpack Comp
 - 套餐余量、流量明细、签到
 - 主题：深浅模式、三十余套国风配色、字体资源包、四档字号
 - 内核与应用自身的在线更新
+- 对话列表：本机保存的 agent 对话可新建、重命名、置顶、删除与搜索（对话内容页待接入）
 
 ## 技术栈
 
@@ -111,6 +112,7 @@ Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CH
 - 搜索挂在顶栏：页面持有 `rememberSearchState()`，交给自己与顶栏共用
 - 登录态共四种：检查中、未登录、游客与已登录；游客模式只开放本地功能，账号与订阅相关入口会引导登录
 - 日志统一经 `log/RioluLogger` 写入：发布版保留 INFO 及以上到内存与文件，logcat 只保留 WARN 及以上；日志行格式变化时同步更新 `LogEntryParser`
+- 对话列表由 `data/ConversationRepository` 落盘到本机 SharedPreferences（`riolu_conversations`），JSON 编解码集中在 `ConversationCodec` 并配单元测试；置顶在前、其余按更新时间倒序
 - 卡片不描边，靠 `cardFill(tokens)` 的轻微竖向渐变与背景区分层次，仅在选中态加描边
 - 底部导航与子页操作条共用 `GlassCapsule`，材质参数集中在 `GlassBarTokens`
 - 代码注释描述功能与原因，版本与阶段信息只写在 `CHANGELOG.md` 与提交信息里

@@ -1,5 +1,6 @@
 package com.riolu.vpn.data
 
+import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.AuthState
 import com.riolu.vpn.core.model.FlowRecord
 import com.riolu.vpn.core.model.NodeInfo
@@ -41,6 +42,7 @@ class Repository(
     private val kernel: KernelRepository,
     private val appUpdater: AppUpdateRepository,
     private val routing: RoutingRepository,
+    private val conversation: ConversationRepository,
     private val coreApi: CoreApi,
 ) {
 
@@ -170,6 +172,16 @@ class Repository(
         routing.saveRouting(mode, allowed, denied)
 
     fun routingSummary(): String = routing.routingSummary()
+
+    // —— 对话列表域转发 ——
+    val conversations = conversation.conversations
+
+    fun createConversation(title: String? = null): AgentConversation =
+        conversation.create(title)
+
+    fun renameConversation(id: String, title: String) = conversation.rename(id, title)
+    fun toggleConversationPin(id: String) = conversation.togglePin(id)
+    fun deleteConversation(id: String) = conversation.delete(id)
 
     // —— UI 反馈 ——
     fun postNotice(text: String) {

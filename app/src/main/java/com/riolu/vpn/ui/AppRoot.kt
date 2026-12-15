@@ -64,7 +64,7 @@ import com.riolu.vpn.ui.components.rememberGlassBarTokens
 import com.riolu.vpn.ui.fonts.FontCatalog
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.screens.AppRoutingScreen
-import com.riolu.vpn.ui.screens.ComingSoonScreen
+import com.riolu.vpn.ui.screens.ConversationsScreen
 import com.riolu.vpn.ui.screens.HomeScreen
 import com.riolu.vpn.ui.screens.LoginScreen
 import com.riolu.vpn.ui.screens.NodeDetailScreen
@@ -88,7 +88,7 @@ import kotlinx.coroutines.delay
 enum class MainTab(val label: String, val icon: ImageVector) {
     Home("首页", RioluIcons.home),
     Nodes("节点", RioluIcons.nodes),
-    ComingSoon("待开发", RioluIcons.clock),
+    Chat("对话", RioluIcons.chat),
     Profile("我的", RioluIcons.profile),
 }
 
@@ -283,13 +283,7 @@ private fun MainScaffold(
                                     isGuest = isGuest,
                                     onLogin = onLogin,
                                 )
-                                MainTab.ComingSoon -> ComingSoonScreen(
-                                    title = "这一栏还在开发",
-                                    description = "以后会放订阅与用量相关的设置，具体形态还在定。",
-                                    hint = "现在用量与记录都在首页第三张卡片上，点一下就能看全部。",
-                                    actionText = "回首页看用量",
-                                    onAction = { tab = MainTab.Home },
-                                )
+                                MainTab.Chat -> ConversationsScreen(repo = repo)
                                 MainTab.Profile -> ProfileScreen(
                                     repo = repo,
                                     appearance = appearance,
