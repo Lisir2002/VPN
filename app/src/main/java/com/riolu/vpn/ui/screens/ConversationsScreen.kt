@@ -5,6 +5,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -46,7 +47,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -433,11 +440,54 @@ private fun ConversationItem(
                 shadowElevation = if (dragging) 10.dp.toPx() else 0f
                 shape = RioluShape.card
                 clip = true
-            }
-            .background(t.bgFill),
+            },
     ) {
+        // 左滑露出的操作区是一块独立的渐变画布：左边缘贴着卡片渐隐、右边缘不透明，
+        // 画布边界绑定卡片位移，整体再跟着滑开进度渐显
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val revealed = reveal.coerceIn(0f, actionsWidthPx)
+            if (revealed <= 0f) return@Canvas
+            val fade = (revealed / actionsWidthPx).coerceIn(0f, 1f)
+            val start = size.width - revealed
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colorStops = arrayOf(
+                        0f to t.bgFill.copy(alpha = 0f),
+                        0.5f to t.bgFill.copy(alpha = 0.5f * fade),
+                        1f to t.bgFill.copy(alpha = fade),
+                    ),
+                    startX = start,
+                    endX = size.width,
+                ),
+                topLeft = Offset(start, 0f),
+                size = Size(revealed, size.height),
+            )
+        }
         Row(
-            modifier = Modifier.matchParentSize(),
+            modifier = Modifier
+                .matchParentSize()
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .drawWithContent {
+                    drawContent()
+                    val revealed = reveal.coerceIn(0f, actionsWidthPx)
+                    if (revealed <= 0f) return@drawWithContent
+                    val fade = (revealed / actionsWidthPx).coerceIn(0f, 1f)
+                    val start = size.width - revealed
+                    // 操作本身也按同一方向淡出：靠卡片一端更透，靠外一端不透明
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colorStops = arrayOf(
+                                0f to Color.Black.copy(alpha = 0.55f * fade),
+                                1f to Color.Black.copy(alpha = fade),
+                            ),
+                            startX = start,
+                            endX = size.width,
+                        ),
+                        topLeft = Offset(start, 0f),
+                        size = Size(revealed, size.height),
+                        blendMode = BlendMode.DstIn,
+                    )
+                },
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
