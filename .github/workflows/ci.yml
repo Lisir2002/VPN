@@ -39,5 +39,18 @@ jobs:
       - name: 单元测试
         run: ./gradlew :app:testDebugUnitTest
 
+      - name: 编译调试包
+        run: ./gradlew :app:assembleDebug
+
       - name: Android Lint
         run: ./gradlew :app:lintDebug
+
+      - name: 上传 Lint 报告
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: lint-report
+          path: |
+            app/build/reports/lint-results-debug.*
+            app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt
+          if-no-files-found: ignore
