@@ -446,4 +446,28 @@ object RioluIcons {
         lineTo(12f, 16f)
         lineTo(18.5f, 9.5f)
     }
+
+    /** 显示密钥：眼睛轮廓加瞳孔 */
+    val eye = lineIcon("eye") {
+        moveTo(2.8f, 12f)
+        curveTo(5.6f, 7.4f, 8.6f, 6f, 12f, 6f)
+        curveTo(15.4f, 6f, 18.4f, 7.4f, 21.2f, 12f)
+        curveTo(18.4f, 16.6f, 15.4f, 18f, 12f, 18f)
+        curveTo(8.6f, 18f, 5.6f, 16.6f, 2.8f, 12f)
+        close()
+        circle(12f, 12f, 2.8f)
+    }
+
+    /** 隐藏密钥：在眼睛上划一条斜线 */
+    val eyeOff = lineIcon("eyeOff") {
+        moveTo(2.8f, 12f)
+        curveTo(5.6f, 7.4f, 8.6f, 6f, 12f, 6f)
+        curveTo(15.4f, 6f, 18.4f, 7.4f, 21.2f, 12f)
+        curveTo(18.4f, 16.6f, 15.4f, 18f, 12f, 18f)
+        curveTo(8.6f, 18f, 5.6f, 16.6f, 2.8f, 12f)
+        close()
+        circle(12f, 12f, 2.8f)
+        moveTo(4.5f, 4.5f)
+        lineTo(19.5f, 19.5f)
+    }
 }

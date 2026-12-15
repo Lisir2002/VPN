@@ -14,6 +14,7 @@ Android VPN 客户端，包名 `com.riolu.vpn`。界面用 Kotlin + Jetpack Comp
 - 主题：深浅模式、三十余套国风配色、字体资源包、四档字号
 - 内核与应用自身的在线更新：下载中都可以暂停、继续或取消，暂停保留已下载的部分，继续后接着下
 - 对话列表：本机保存的 agent 对话可新建、重命名、置顶、删除、搜索与长按拖动排序；左滑时卡片不动，操作画布从右侧展开（整块不透明）；进入对话为聊天占位页
+- AI 供应商设置：支持 OpenAI、Anthropic 与 Gemini 三种上游格式，可配名称、API Key、Base URL、自定义请求头、并发上限与新版接口开关，密钥加密存本机
 
 ## 技术栈
 
@@ -115,6 +116,8 @@ Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CH
 - 登录态共四种：检查中、未登录、游客与已登录；游客模式只开放本地功能，账号与订阅相关入口会引导登录
 - 日志统一经 `log/RioluLogger` 写入：发布版保留 INFO 及以上到内存与文件，logcat 只保留 WARN 及以上；日志行格式变化时同步更新 `LogEntryParser`
 - 对话列表由 `data/ConversationRepository` 落盘到本机 SharedPreferences（`riolu_conversations`），JSON 编解码集中在 `ConversationCodec` 并配单元测试；置顶在前、其余按更新时间倒序
+- AI 供应商配置模型在 `core/model/AiProvider.kt`，默认请求地址与鉴权头由 `AiEndpoints` 统一推导（OpenAI 走 /chat/completions 或 /responses，Anthropic 走 /v1/messages 并要求 anthropic-version，Gemini 走 generateContent 或 /v1beta/interactions），界面只展示预览不再自己拼路径
+- AI 供应商整份配置（含 API Key 与自定义请求头）由 `AiProviderRepository` 写入 `SecretStore` 加密存储，不进普通偏好文件，日志不打印密钥
 - 卡片不描边，靠 `cardFill(tokens)` 的轻微竖向渐变与背景区分层次，仅在选中态加描边
 - 底部导航与子页操作条共用 `GlassCapsule`，材质参数集中在 `GlassBarTokens`；胶囊外缘的柔和垫层画在 `GlassCapsule` 里，每个底部胶囊自动带上，胶囊本体不改
 - 代码注释描述功能与原因，版本与阶段信息只写在 `CHANGELOG.md` 与提交信息里

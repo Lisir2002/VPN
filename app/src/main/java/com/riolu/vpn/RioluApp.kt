@@ -2,6 +2,7 @@ package com.riolu.vpn
 
 import android.app.Application
 import com.riolu.vpn.data.AccountRepository
+import com.riolu.vpn.data.AiProviderRepository
 import com.riolu.vpn.data.AppUpdateRepository
 import com.riolu.vpn.data.ConversationRepository
 import com.riolu.vpn.data.KernelRepository
@@ -68,6 +69,7 @@ class AppContainer(context: android.content.Context) {
     val routingRepository = RoutingRepository(context)
     val appUpdateRepository = AppUpdateRepository(context, notice)
     val conversationRepository = ConversationRepository(context)
+    val aiProviderRepository = AiProviderRepository(secretStore)
 
     // T04 核心域
     val nodeRepository = NodeRepository(context, portal, coreApi, notice, lastError, busy)
@@ -92,6 +94,7 @@ class AppContainer(context: android.content.Context) {
         appUpdater = appUpdateRepository,
         routing = routingRepository,
         conversation = conversationRepository,
+        aiProvider = aiProviderRepository,
         coreApi = coreApi,
     )
 }

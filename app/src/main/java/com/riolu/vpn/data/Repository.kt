@@ -1,6 +1,7 @@
 package com.riolu.vpn.data
 
 import com.riolu.vpn.core.model.AgentConversation
+import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AuthState
 import com.riolu.vpn.core.model.FlowRecord
 import com.riolu.vpn.core.model.NodeInfo
@@ -43,6 +44,7 @@ class Repository(
     private val appUpdater: AppUpdateRepository,
     private val routing: RoutingRepository,
     private val conversation: ConversationRepository,
+    private val aiProvider: AiProviderRepository,
     private val coreApi: CoreApi,
 ) {
 
@@ -189,6 +191,13 @@ class Repository(
     fun toggleConversationPin(id: String) = conversation.togglePin(id)
     fun deleteConversation(id: String) = conversation.delete(id)
     fun reorderConversations(orderedIds: List<String>) = conversation.reorder(orderedIds)
+
+    // —— AI 供应商域转发 ——
+    val aiProviders = aiProvider.providers
+
+    fun saveAiProvider(provider: AiProvider): AiProvider = aiProvider.save(provider)
+    fun deleteAiProvider(id: String) = aiProvider.delete(id)
+    fun setAiProviderEnabled(id: String, enabled: Boolean) = aiProvider.setEnabled(id, enabled)
 
     // —— UI 反馈 ——
     fun postNotice(text: String) {

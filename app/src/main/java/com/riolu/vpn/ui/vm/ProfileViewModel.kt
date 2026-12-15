@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.FlowRecord
 import com.riolu.vpn.core.model.NodeInfo
 import com.riolu.vpn.core.model.UserSummary
@@ -75,6 +76,8 @@ data class ProfileUiState(
     // 主题
     val packStates: Map<String, FontPackState> = emptyMap(),
     val catalogHint: String? = null,
+    // AI 供应商
+    val aiProviders: List<AiProvider> = emptyList(),
 )
 
 /** 分片中间态：combine 一次最多 5 路，30 路分 6 片，前 5 片再合成一个头片 */
@@ -214,7 +217,8 @@ class ProfileViewModel(
         ) { kernelPaused, appDownloadPaused ->
             ProfileChunk7(kernelPaused, appDownloadPaused)
         },
-    ) { head, c6, c7 ->
+        repo.aiProviders,
+    ) { head, c6, c7, providers ->
         ProfileUiState(
             user = head.c1.user,
             kernelStatus = head.c1.kernelStatus,
@@ -248,6 +252,7 @@ class ProfileViewModel(
             flowRecords = c6.flowRecords,
             packStates = c6.packStates,
             catalogHint = c6.catalogHint,
+            aiProviders = providers,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -347,6 +352,14 @@ class ProfileViewModel(
 
     /** 继续字体包下载 */
     fun resumeFont(pack: FontPack) = FontStore.resume(pack)
+
+    // —— AI 供应商 ——
+
+    fun saveAiProvider(provider: AiProvider): AiProvider = repo.saveAiProvider(provider)
+
+    fun deleteAiProvider(id: String) = repo.deleteAiProvider(id)
+
+    fun setAiProviderEnabled(id: String, enabled: Boolean) = repo.setAiProviderEnabled(id, enabled)
 
     companion object {
         /** 工厂注入 AppContainer.repository，不引入 DI 框架 */

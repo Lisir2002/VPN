@@ -77,6 +77,8 @@ fun RioluTextField(
     keyboardType: KeyboardType = KeyboardType.Text,
     visualTransformation: VisualTransformation = VisualTransformation.None,
     enabled: Boolean = true,
+    /** 输入框右侧的附加按钮，例如显示 / 隐藏密钥 */
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     val t = LocalTokens.current
     val interactionSource = remember { MutableInteractionSource() }
@@ -105,11 +107,17 @@ fun RioluTextField(
             .border(1.dp, border, RioluShape.pill)
             .padding(horizontal = RioluSpace.md),
         decorationBox = { inner ->
-            Box(contentAlignment = Alignment.CenterStart) {
-                if (value.isEmpty()) {
-                    Text(text = placeholder, style = RioluType.body, color = t.textTertiary)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) {
+                        Text(text = placeholder, style = RioluType.body, color = t.textTertiary)
+                    }
+                    inner()
                 }
-                inner()
+                if (trailing != null) trailing()
             }
         },
     )

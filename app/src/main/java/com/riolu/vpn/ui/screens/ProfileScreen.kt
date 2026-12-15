@@ -51,6 +51,7 @@ import com.riolu.vpn.ui.components.SectionTitle
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.screens.profile.AboutScreen
 import com.riolu.vpn.ui.screens.profile.AccountScreen
+import com.riolu.vpn.ui.screens.profile.AiProvidersScreen
 import com.riolu.vpn.ui.screens.profile.AppearanceScreen
 import com.riolu.vpn.ui.screens.profile.KernelScreen
 import com.riolu.vpn.ui.screens.profile.LineSheet
@@ -95,6 +96,7 @@ fun ProfileScreen(
     val routingAllowed = state.routingAllowed
     val routingDenied = state.routingDenied
     val routingSummary = AppRouting.summary(routingMode, routingAllowed, routingDenied)
+    val aiProviders = state.aiProviders
     val context = LocalContext.current
     val t = LocalTokens.current
     // 主题摘要里的字体名要跟着资源包目录走，目录里加了字体这里也能显示对
@@ -138,6 +140,10 @@ fun ProfileScreen(
                 repo = repo,
                 onBack = { page = null },
                 onOpenUpdate = { page = ProfilePage.Update.name },
+            )
+            ProfilePage.AiProviders -> AiProvidersScreen(
+                repo = repo,
+                onBack = { page = null },
             )
         }
         return
@@ -277,6 +283,15 @@ fun ProfileScreen(
                     )
                     RioluDivider()
                     RioluNavRow(
+                        title = "AI 供应商",
+                        value = when {
+                            aiProviders.isEmpty() -> "未配置"
+                            else -> "已启用 ${aiProviders.count { it.enabled }} / ${aiProviders.size}"
+                        },
+                        onClick = { page = ProfilePage.AiProviders.name },
+                    )
+                    RioluDivider()
+                    RioluNavRow(
                         title = "运行日志",
                         onClick = { page = ProfilePage.Logs.name },
                     )
@@ -350,7 +365,7 @@ private val ProfileHelp = HelpContent(
         ),
         HelpSection(
             heading = "应用设置",
-            body = "线路、内核组件、权限、分应用代理、主题与运行日志都在这里集中管理。",
+            body = "线路、内核组件、权限、分应用代理、主题、AI 供应商与运行日志都在这里集中管理；AI 供应商的 API Key 加密存在本机。",
         ),
     ),
 )
