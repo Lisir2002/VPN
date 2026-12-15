@@ -27,9 +27,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.runtime.mutableStateOf
+import com.riolu.vpn.data.Repository
+import com.riolu.vpn.ui.vm.ProfileViewModel
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,7 +65,6 @@ import com.riolu.vpn.ui.theme.accentOf
 import com.riolu.vpn.ui.theme.appFontFamily
 import com.riolu.vpn.ui.theme.tokens
 import com.riolu.vpn.ui.theme.isDarkNow
-import kotlinx.coroutines.launch
 
 /**
  * 主题页：深浅模式、取自传统色谱的多套配色、三种字体、四档字号。
@@ -73,6 +74,7 @@ import kotlinx.coroutines.launch
  */
 @Composable
 internal fun AppearanceScreen(
+    repo: Repository,
     appearance: Appearance,
     onAppearance: (Appearance) -> Unit,
     onBack: () -> Unit,
@@ -80,18 +82,19 @@ internal fun AppearanceScreen(
     val t = LocalTokens.current
     val dark = appearance.isDarkNow()
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    // T-Profile：4 处 collectAsState 聚合为单一 ProfileUiState，交互与视觉零变化
+    val vm: ProfileViewModel = viewModel(factory = ProfileViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
     // 订阅安装状态与字体目录：下载进度、完成、目录更新都要实时反映到卡面
-    val packStates by FontStore.states.collectAsState()
-    val packs by FontCatalog.packs.collectAsState()
-    val catalogHint by FontCatalog.hint.collectAsState()
+    val packStates = state.packStates
+    val packs = state.fontPacks
+    val catalogHint = state.catalogHint
     var pending by remember { mutableStateOf<FontPack?>(null) }
     val pendingState = pending?.let { packState(context, it, packStates) }
 
     // 打开页面时顺手拉一次目录，发布页加了新字体不用更新应用
     LaunchedEffect(Unit) {
-        FontCatalog.loadCache(context)
-        FontCatalog.refresh(context)
+        vm.refreshFonts(context)
     }
 
     // 下载完成时把字体切过去，用户点的那一下不该白点
@@ -220,7 +223,7 @@ internal fun AppearanceScreen(
                                     if (appearance.fontId == pack.fontId) {
                                         onAppearance(appearance.copy(fontId = AppFont.System.id))
                                     }
-                                    scope.launch { FontStore.remove(context, pack) }
+                                    vm.removeFont(context, pack)
                                 }
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                         )
@@ -282,7 +285,7 @@ internal fun AppearanceScreen(
         FontPackDialog(
             pack = pack,
             state = pendingState ?: FontPackState.Missing,
-            onDownload = { scope.launch { FontStore.install(context, pack) } },
+            onDownload = { vm.installFont(context, pack) },
             onDismiss = { pending = null },
         )
     }

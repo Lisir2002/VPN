@@ -38,6 +38,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,6 +48,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.core.model.VpnStatus
+import com.riolu.vpn.ui.vm.RoutingViewModel
 import com.riolu.vpn.ui.AppCatalog
 import com.riolu.vpn.ui.AppCategory
 import com.riolu.vpn.ui.AppEntry
@@ -75,7 +77,6 @@ import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
 import com.riolu.vpn.ui.theme.warningColor
 import com.riolu.vpn.vpn.AppRoutingMode
-import com.riolu.vpn.core.tunnel.TunnelStateHolder
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 
@@ -92,10 +93,13 @@ private const val CATEGORY_ALL = -1
 internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
     val t = LocalTokens.current
     val context = LocalContext.current
-    val status by TunnelStateHolder.status.collectAsState()
-    val mode by repo.routingMode.collectAsState()
-    val savedAllow by repo.routingAllowed.collectAsState()
-    val savedDeny by repo.routingDenied.collectAsState()
+    // 末批：4 处 collectAsState 聚合为单一 RoutingUiState，交互与视觉零变化
+    val vm: RoutingViewModel = viewModel(factory = RoutingViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val status = state.status
+    val mode = state.mode
+    val savedAllow = state.savedAllow
+    val savedDeny = state.savedDeny
 
     var edit by remember(mode) { mutableStateOf(mode) }
     var allow by remember(savedAllow) { mutableStateOf(savedAllow) }
@@ -137,13 +141,13 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
     }
 
     fun save() {
-        repo.saveRouting(edit, allow, deny)
+        vm.saveRouting(edit, allow, deny)
         val connected = status as? VpnStatus.Connected
         if (connected != null) {
             context.reconnectVpn(connected.node)
-            repo.postNotice("已保存，正在重建隧道")
+            vm.postNotice("已保存，正在重建隧道")
         } else {
-            repo.postNotice("已保存，下次连接时生效")
+            vm.postNotice("已保存，下次连接时生效")
         }
     }
 

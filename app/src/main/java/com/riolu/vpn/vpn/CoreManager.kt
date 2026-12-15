@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.ConnectivityManager
 import com.riolu.vpn.log.Diagnostics
 import com.riolu.vpn.log.RioluLogger
-import com.riolu.vpn.net.PortalClient
 import com.riolu.vpn.net.SecretStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -53,30 +52,23 @@ object CoreManager {
     }
 
     /**
-     * 保证本地有一份可用的订阅配置。
-     * 订阅地址可能已经轮换，所以每次都回到首页重新解析，失败时再重试一次。
+     * 检查本地订阅配置是否可用。
+     *
+     * 订阅拉取已上移到 data 层；连接前由 UI 经 data/NodeRepository 保证配置就位，
+     * vpn 层只做本地检查，不再依赖门户客户端。
      */
-    suspend fun ensureConfig(context: Context, portal: PortalClient): Boolean =
-        withContext(Dispatchers.IO) {
-            val file = configFile(context)
-            if (file.exists() && file.length() > 0) return@withContext true
-            pullSubscription(context, portal)
-        }
+    suspend fun ensureConfig(context: Context): Boolean = withContext(Dispatchers.IO) {
+        val file = configFile(context)
+        file.exists() && file.length() > 0
+    }
 
-    /** 重新拉取订阅并覆盖本地配置 */
-    suspend fun pullSubscription(context: Context, portal: PortalClient): Boolean =
+    /** 用 data 层已拉取的订阅原文覆盖本地配置；vpn 层不感知订阅地址与门户协议 */
+    suspend fun installSubscription(context: Context, yaml: String): Boolean =
         withContext(Dispatchers.IO) {
             repeat(2) {
-                val dashboard = when (val r = portal.dashboardHtml()) {
-                    is com.riolu.vpn.core.model.PortalResult.Ok -> r.value
-                    else -> return@withContext false
-                }
-                val url = com.riolu.vpn.net.PortalParser.subscriptionUrl(dashboard)
-                    ?: return@withContext false
-                val yaml = portal.subscriptionYaml(url) ?: return@repeat
                 runCatching { configFile(context).writeText(yaml) }
-                    .onFailure { RioluLogger.e(TAG, "写入配置失败", it) }
                     .onSuccess { return@withContext true }
+                    .onFailure { RioluLogger.e(TAG, "写入配置失败", it) }
             }
             false
         }

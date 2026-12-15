@@ -35,7 +35,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -66,8 +66,7 @@ import com.riolu.vpn.ui.theme.dangerColor
 import com.riolu.vpn.ui.theme.RioluMotion
 import com.riolu.vpn.ui.theme.latencyColor
 import com.riolu.vpn.ui.theme.successColor
-import com.riolu.vpn.core.tunnel.TunnelStateHolder
-import kotlinx.coroutines.launch
+import com.riolu.vpn.ui.vm.NodesViewModel
 import com.riolu.vpn.core.model.formatSpeed
 
 /**
@@ -81,16 +80,19 @@ fun NodeDetailScreen(
     onBack: () -> Unit,
 ) {
     val t = LocalTokens.current
-    val nodes by repo.nodes.collectAsState()
-    val delays by repo.delays.collectAsState()
-    val timeouts by repo.timeouts.collectAsState()
-    val measuring by repo.measuringNames.collectAsState()
-    val favorites by repo.favorites.collectAsState()
-    val status by TunnelStateHolder.status.collectAsState()
-    val scope = rememberCoroutineScope()
+    // T05 推广：7 处 collectAsState 聚合为单一 NodesUiState，交互与视觉零变化
+    val vm: NodesViewModel = viewModel(factory = NodesViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val nodes = state.nodes
+    val delays = state.delays
+    val timeouts = state.timeouts
+    val measuring = state.measuringNames
+    val favorites = state.favorites
+    val status = state.status
+    val speed = state.speed
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val connect = rememberVpnConnector()
+    val connect = rememberVpnConnector(repo)
 
     val info = nodes.firstOrNull { it.name == node }
     val delay = delays[node]
@@ -100,7 +102,6 @@ fun NodeDetailScreen(
     val liveNode = (status as? VpnStatus.Connected)?.node
     val connected = liveNode != null
     val isCurrent = liveNode == node
-    val speed by repo.speed.collectAsState()
 
     // 本次停留在详情页期间收集到的延迟，画成一小排柱子看稳定度
     val latencyHistory = remember { mutableStateListOf<Int>() }
@@ -196,7 +197,7 @@ fun NodeDetailScreen(
                 tint = t.textPrimary,
                 onClick = {
                     clipboard.setText(AnnotatedString(node))
-                    repo.postNotice("已复制节点名称")
+                    vm.postNotice("已复制节点名称")
                 },
             )
         }
@@ -219,13 +220,13 @@ fun NodeDetailScreen(
             ) {
                 DarkFavoriteButton(
                     favorite = favorite,
-                    onClick = { repo.toggleFavorite(node) },
+                    onClick = { vm.toggleFavorite(node) },
                 )
                 DetailButton(
                     text = if (isMeasuring) "测速中" else "测速",
                     primary = false,
                     enabled = !isMeasuring,
-                    onClick = { scope.launch { repo.measure(node) } },
+                    onClick = { vm.measure(node) },
                     modifier = Modifier.weight(1f),
                 )
                 DetailButton(
@@ -241,12 +242,12 @@ fun NodeDetailScreen(
                             isCurrent -> context.stopVpn()
                             // 已连接时换节点：只切内核代理组，隧道不断开
                             connected -> {
-                                repo.markSelected(node)
+                                vm.markSelected(node)
                                 context.switchVpnNode(node)
-                                repo.postNotice("正在切换到 ${info?.displayName ?: node}")
+                                vm.postNotice("正在切换到 ${info?.displayName ?: node}")
                             }
                             else -> {
-                                repo.markSelected(node)
+                                vm.markSelected(node)
                                 connect(node)
                             }
                         }

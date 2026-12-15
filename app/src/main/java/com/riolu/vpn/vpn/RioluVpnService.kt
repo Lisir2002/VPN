@@ -117,8 +117,8 @@ class RioluVpnService : VpnService() {
         TunnelStateHolder.setStatus(VpnStatus.Connecting)
         scope.launch {
             val container = (applicationContext as RioluApp).container
-            if (!CoreManager.ensureConfig(applicationContext, container.portal)) {
-                abandon("订阅获取失败，请检查网络", startId)
+            if (!CoreManager.ensureConfig(applicationContext)) {
+                abandon("本地没有订阅配置，请先同步订阅", startId)
                 return@launch
             }
             val descriptor = runCatching { establish() }.getOrNull()

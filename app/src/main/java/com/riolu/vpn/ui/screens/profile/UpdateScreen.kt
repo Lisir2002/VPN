@@ -22,9 +22,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.runtime.mutableStateOf
+import com.riolu.vpn.ui.vm.ProfileViewModel
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,7 +48,6 @@ import com.riolu.vpn.ui.theme.dangerColor
 import com.riolu.vpn.ui.theme.progressColor
 import com.riolu.vpn.ui.theme.successColor
 import com.riolu.vpn.vpn.AppRelease
-import kotlinx.coroutines.launch
 import com.riolu.vpn.core.model.formatBytes
 import com.riolu.vpn.core.model.formatSpeed
 
@@ -60,20 +60,22 @@ import com.riolu.vpn.core.model.formatSpeed
 @Composable
 internal fun UpdateScreen(repo: Repository, onBack: () -> Unit) {
     val t = LocalTokens.current
-    val releases by repo.appReleases.collectAsState()
-    val update by repo.appUpdate.collectAsState()
-    val checking by repo.appChecking.collectAsState()
-    val checkNote by repo.appCheckNote.collectAsState()
-    val downloading by repo.appDownloading.collectAsState()
-    val progress by repo.appDownloadProgress.collectAsState()
-    val downloadError by repo.appDownloadError.collectAsState()
-    val apkPath by repo.appApkPath.collectAsState()
-    val scope = rememberCoroutineScope()
+    // T-Profile：9 处 collectAsState 聚合为单一 ProfileUiState，交互与视觉零变化
+    val vm: ProfileViewModel = viewModel(factory = ProfileViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val releases = state.appReleases
+    val update = state.appUpdate
+    val checking = state.appChecking
+    val checkNote = state.appCheckNote
+    val downloading = state.appDownloading
+    val progress = state.appDownloadProgress
+    val downloadError = state.appDownloadError
+    val apkPath = state.appApkPath
     val context = LocalContext.current
 
     // 还没查过就先查一次；已有结果时不打扰
     LaunchedEffect(Unit) {
-        if (releases.isEmpty() && !checking) repo.checkAppUpdate(quiet = true)
+        if (releases.isEmpty() && !checking) vm.checkAppUpdate(quiet = true)
     }
 
     ProfileSubPage(title = ProfilePage.Update.title, onBack = onBack) {
@@ -104,8 +106,8 @@ internal fun UpdateScreen(repo: Repository, onBack: () -> Unit) {
                 source = progress?.source,
                 downloaded = apkPath != null,
                 error = downloadError,
-                onDownload = { scope.launch { repo.downloadAppUpdate() } },
-                onCancel = { repo.cancelAppDownload() },
+                onDownload = { vm.downloadAppUpdate() },
+                onCancel = { vm.cancelAppDownload() },
                 onInstall = {
                     val allowed = context.packageManager.canRequestPackageInstalls()
                     if (!allowed) {
@@ -117,9 +119,9 @@ internal fun UpdateScreen(repo: Repository, onBack: () -> Unit) {
                                 ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                             )
                         }
-                        repo.postNotice("请在系统设置里允许「安装未知应用」")
+                        vm.postNotice("请在系统设置里允许「安装未知应用」")
                     } else {
-                        repo.installAppUpdate()
+                        vm.installAppUpdate()
                     }
                 },
             )
@@ -128,14 +130,14 @@ internal fun UpdateScreen(repo: Repository, onBack: () -> Unit) {
                 checking = checking,
                 note = checkNote,
                 hasResult = releases.isNotEmpty(),
-                onCheck = { scope.launch { repo.checkAppUpdate() } },
+                onCheck = { vm.checkAppUpdate() },
             )
         }
 
         Spacer(modifier = Modifier.height(RioluSpace.sm))
         RioluButton(
             text = if (checking) "正在检查…" else "检查更新",
-            onClick = { scope.launch { repo.checkAppUpdate() } },
+            onClick = { vm.checkAppUpdate() },
             modifier = Modifier.fillMaxWidth(),
             style = RioluButtonStyle.Outline,
             enabled = !checking && !downloading,

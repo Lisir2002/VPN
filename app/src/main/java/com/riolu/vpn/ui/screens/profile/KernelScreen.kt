@@ -13,7 +13,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.riolu.vpn.ui.vm.ProfileViewModel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
@@ -35,7 +36,6 @@ import com.riolu.vpn.ui.theme.infoColor
 import com.riolu.vpn.vpn.KernelProgress
 import com.riolu.vpn.vpn.KernelStage
 import com.riolu.vpn.vpn.KernelStatus
-import kotlinx.coroutines.launch
 import com.riolu.vpn.core.model.formatBytes
 import com.riolu.vpn.core.model.formatSpeed
 
@@ -47,21 +47,23 @@ internal fun KernelScreen(
     repo: Repository,
     onBack: () -> Unit,
 ) {
-    val kernelStatus by repo.kernelStatus.collectAsState()
-    val kernelProgress by repo.kernelProgress.collectAsState()
-    val kernelStage by repo.kernelStage.collectAsState()
-    val kernelDownloading by repo.kernelDownloading.collectAsState()
-    val kernelError by repo.kernelError.collectAsState()
-    val kernelInstalledTag by repo.kernelInstalledTag.collectAsState()
-    val kernelChecking by repo.kernelChecking.collectAsState()
-    val kernelUpdate by repo.kernelUpdate.collectAsState()
-    val kernelUpdateNote by repo.kernelUpdateNote.collectAsState()
-    val kernelNeedsRestart by repo.kernelNeedsRestart.collectAsState()
-    val scope = rememberCoroutineScope()
+    // T-Profile：11 处 collectAsState 聚合为单一 ProfileUiState，交互与视觉零变化
+    val vm: ProfileViewModel = viewModel(factory = ProfileViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val kernelStatus = state.kernelStatus
+    val kernelProgress = state.kernelProgress
+    val kernelStage = state.kernelStage
+    val kernelDownloading = state.kernelDownloading
+    val kernelError = state.kernelError
+    val kernelInstalledTag = state.kernelInstalledTag
+    val kernelChecking = state.kernelChecking
+    val kernelUpdate = state.kernelUpdate
+    val kernelUpdateNote = state.kernelUpdateNote
+    val kernelNeedsRestart = state.kernelNeedsRestart
     val t = LocalTokens.current
 
     LaunchedEffect(Unit) {
-        repo.refreshKernelStatus()
+        vm.refreshKernelStatus()
     }
 
     ProfileSubPage(title = ProfilePage.Kernel.title, onBack = onBack) {
@@ -96,7 +98,7 @@ internal fun KernelScreen(
         if (kernelNeedsRestart) {
             RioluButton(
                 text = "立即重启以启用新内核",
-                onClick = { repo.restartApp() },
+                onClick = { vm.restartApp() },
                 modifier = Modifier.fillMaxWidth(),
                 style = RioluButtonStyle.Primary,
             )
@@ -104,7 +106,7 @@ internal fun KernelScreen(
         } else if (kernelUpdate != null) {
             RioluButton(
                 text = "更新内核",
-                onClick = { scope.launch { repo.updateKernel() } },
+                onClick = { vm.updateKernel() },
                 modifier = Modifier.fillMaxWidth(),
                 style = RioluButtonStyle.Primary,
             )
@@ -112,13 +114,13 @@ internal fun KernelScreen(
         } else {
             KernelActionButton(
                 status = kernelStatus,
-                onDownload = { scope.launch { repo.downloadKernel() } },
+                onDownload = { vm.downloadKernel() },
             )
             Spacer(modifier = Modifier.height(RioluSpace.xs))
         }
         RioluButton(
             text = if (kernelChecking) "正在检查…" else "检查更新",
-            onClick = { scope.launch { repo.checkKernelUpdate() } },
+            onClick = { vm.checkKernelUpdate() },
             modifier = Modifier.fillMaxWidth(),
             style = RioluButtonStyle.Outline,
             enabled = !kernelChecking && !kernelDownloading,
@@ -138,7 +140,7 @@ internal fun KernelScreen(
         DownloadDialog(
             stage = kernelStage,
             progress = kernelProgress,
-            onCancel = { repo.cancelKernelDownload() },
+            onCancel = { vm.cancelKernelDownload() },
         )
     }
 }

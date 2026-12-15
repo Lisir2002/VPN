@@ -14,7 +14,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
+import com.riolu.vpn.ui.vm.ProfileViewModel
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
@@ -48,9 +50,12 @@ internal fun AboutScreen(
     val t = LocalTokens.current
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
-    val kernelStatus by repo.kernelStatus.collectAsState()
-    val lineName by repo.lineName.collectAsState()
-    val nodes by repo.nodes.collectAsState()
+    // T-Profile：4 处 collectAsState 聚合为单一 ProfileUiState，交互与视觉零变化
+    val vm: ProfileViewModel = viewModel(factory = ProfileViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val kernelStatus = state.kernelStatus
+    val lineName = state.lineName
+    val nodes = state.nodes
 
     ProfileSubPage(title = ProfilePage.About.title, onBack = onBack) {
         // 身份区：图标、名称、版本与一句定位

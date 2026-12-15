@@ -14,9 +14,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.runtime.mutableStateOf
+import com.riolu.vpn.ui.vm.ProfileViewModel
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,7 +43,6 @@ import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.successColor
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
-import kotlinx.coroutines.launch
 
 /**
  * 账号与套餐：只放账号本身的数据与签到，运行状态不在这一页。
@@ -52,9 +52,11 @@ internal fun AccountScreen(
     repo: Repository,
     onBack: () -> Unit,
 ) {
-    val user by repo.user.collectAsState()
-    val nodes by repo.nodes.collectAsState()
-    val scope = rememberCoroutineScope()
+    // T-Profile：3 处 collectAsState 聚合为单一 ProfileUiState，交互与视觉零变化
+    val vm: ProfileViewModel = viewModel(factory = ProfileViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val user = state.user
+    val nodes = state.nodes
     val t = LocalTokens.current
     var checkinResult by remember { mutableStateOf<String?>(null) }
     val fraction = trafficFraction(user)
@@ -118,7 +120,7 @@ internal fun AccountScreen(
         Spacer(modifier = Modifier.height(RioluSpace.lg))
         RioluButton(
             text = "每日签到",
-            onClick = { scope.launch { checkinResult = repo.checkin() } },
+            onClick = { vm.checkin { checkinResult = it } },
             modifier = Modifier.fillMaxWidth(),
             style = RioluButtonStyle.Primary,
         )

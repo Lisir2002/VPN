@@ -2,10 +2,12 @@ package com.riolu.vpn.data
 
 import android.content.Context
 import com.riolu.vpn.core.model.NodeInfo
+import com.riolu.vpn.core.model.PortalResult
 import com.riolu.vpn.core.model.TestProgress
 import com.riolu.vpn.log.Diagnostics
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.PortalClient
+import com.riolu.vpn.net.PortalParser
 import com.riolu.vpn.net.SubscriptionParser
 import com.riolu.vpn.vpn.CoreApi
 import com.riolu.vpn.vpn.CoreManager
@@ -134,6 +136,30 @@ class NodeRepository(
     }
 
     /**
+     * 从门户拉取订阅原文，最多重试一次；订阅地址解析与网络请求都收口在 data 层。
+     */
+    suspend fun fetchSubscriptionYaml(): String? = withContext(Dispatchers.IO) {
+        repeat(2) {
+            val dashboard = when (val r = portal.dashboardHtml()) {
+                is PortalResult.Ok -> r.value
+                else -> return@withContext null
+            }
+            val url = PortalParser.subscriptionUrl(dashboard) ?: return@withContext null
+            portal.subscriptionYaml(url)?.let { yaml -> return@withContext yaml }
+        }
+        null
+    }
+
+    /**
+     * 连接前保证本地有可用订阅配置：已有配置直接复用，缺失时才拉取并交给内核侧写入。
+     */
+    suspend fun ensureSubscriptionConfig(): Boolean {
+        if (CoreManager.ensureConfig(context)) return true
+        val yaml = fetchSubscriptionYaml() ?: return false
+        return CoreManager.installSubscription(context, yaml)
+    }
+
+    /**
      * 重新拉取订阅并同步节点列表。
      *
      * 已建立的隧道不会被打断：新配置只对下一次连接生效，
@@ -143,7 +169,8 @@ class NodeRepository(
         if (busy.value) return false
         busy.value = true
         return try {
-            val pulled = CoreManager.pullSubscription(context, portal)
+            val yaml = fetchSubscriptionYaml()
+            val pulled = yaml != null && CoreManager.installSubscription(context, yaml)
             if (pulled) {
                 endpoints = emptyMap()
                 delays.value = emptyMap()
@@ -303,7 +330,7 @@ class NodeRepository(
     private suspend fun loadEndpoints(): Map<String, SubscriptionParser.Endpoint> {
         if (endpoints.isNotEmpty()) return endpoints
         val file = CoreManager.configFile(context)
-        if (!file.exists() && !CoreManager.pullSubscription(context, portal)) {
+        if (!ensureSubscriptionConfig()) {
             report("订阅拉取失败，无法测速")
             return emptyMap()
         }

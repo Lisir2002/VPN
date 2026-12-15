@@ -21,9 +21,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.runtime.mutableStateOf
+import com.riolu.vpn.ui.vm.ProfileViewModel
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,7 +41,6 @@ import com.riolu.vpn.ui.theme.RioluShape
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
 import com.riolu.vpn.ui.theme.successColor
-import kotlinx.coroutines.launch
 
 /**
  * 线路弹层：打开时逐条探测，列出每条通道的延迟与是否可用，
@@ -50,17 +50,18 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun LineSheet(repo: Repository, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState()
-    val probes by repo.lineProbes.collectAsState()
-    val lineName by repo.lineName.collectAsState()
-    val busy by repo.busy.collectAsState()
+    // T-Profile：4 处 collectAsState 聚合为单一 ProfileUiState，交互与视觉零变化
+    val vm: ProfileViewModel = viewModel(factory = ProfileViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val probes = state.lineProbes
+    val lineName = state.lineName
+    val busy = state.busy
     val t = LocalTokens.current
-    val scope = rememberCoroutineScope()
     var probing by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
         probing = true
-        repo.refreshLineProbes()
-        probing = false
+        vm.refreshLineProbes(onDone = { probing = false })
     }
 
     ModalBottomSheet(
@@ -120,7 +121,7 @@ internal fun LineSheet(repo: Repository, onDismiss: () -> Unit) {
                             switching = busy,
                             onClick = {
                                 if (!probe.active) {
-                                    scope.launch { repo.switchLine(probe.base) }
+                                    vm.switchLine(probe.base)
                                 }
                             },
                         )

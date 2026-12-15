@@ -19,10 +19,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
+import com.riolu.vpn.ui.vm.ProfileViewModel
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -57,7 +58,6 @@ import com.riolu.vpn.ui.screens.profile.ProfilePage
 import com.riolu.vpn.ui.screens.profile.expiryText
 import com.riolu.vpn.ui.screens.profile.kernelStatusText
 import com.riolu.vpn.ui.screens.profile.trafficFraction
-import com.riolu.vpn.ui.fonts.FontCatalog
 import com.riolu.vpn.ui.theme.AppFont
 import com.riolu.vpn.ui.theme.Appearance
 import com.riolu.vpn.ui.theme.LocalTokens
@@ -68,7 +68,6 @@ import com.riolu.vpn.ui.theme.ThemeMode
 import com.riolu.vpn.ui.theme.dangerColor
 import com.riolu.vpn.ui.theme.successColor
 import com.riolu.vpn.ui.theme.warningColor
-import kotlinx.coroutines.launch
 
 /**
  * 我的：首页只留账号摘要与一张入口清单，运行状态、内核、权限、日志各自成独立页面。
@@ -79,20 +78,22 @@ fun ProfileScreen(
     appearance: Appearance,
     onAppearance: (Appearance) -> Unit,
 ) {
-    val user by repo.user.collectAsState()
-    val kernelStatus by repo.kernelStatus.collectAsState()
-    val lineName by repo.lineName.collectAsState()
-    val appUpdate by repo.appUpdate.collectAsState()
-    val appReleases by repo.appReleases.collectAsState()
-    val routingMode by repo.routingMode.collectAsState()
-    val routingAllowed by repo.routingAllowed.collectAsState()
-    val routingDenied by repo.routingDenied.collectAsState()
+    // T-Profile：10 处 collectAsState 聚合为单一 ProfileUiState，交互与视觉零变化
+    val vm: ProfileViewModel = viewModel(factory = ProfileViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val user = state.user
+    val kernelStatus = state.kernelStatus
+    val lineName = state.lineName
+    val appUpdate = state.appUpdate
+    val appReleases = state.appReleases
+    val routingMode = state.routingMode
+    val routingAllowed = state.routingAllowed
+    val routingDenied = state.routingDenied
     val routingSummary = AppRouting.summary(routingMode, routingAllowed, routingDenied)
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val t = LocalTokens.current
     // 主题摘要里的字体名要跟着资源包目录走，目录里加了字体这里也能显示对
-    val fontPacks by FontCatalog.packs.collectAsState()
+    val fontPacks = state.fontPacks
     val fontLabel = AppFont.entries.firstOrNull { it.id == appearance.fontId }?.label
         ?: fontPacks.firstOrNull { it.fontId == appearance.fontId }?.label
         ?: "黑体"
@@ -115,6 +116,7 @@ fun ProfileScreen(
             ProfilePage.Kernel -> KernelScreen(repo = repo, onBack = { page = null })
             ProfilePage.Permissions -> PermissionsScreen(onBack = { page = null })
             ProfilePage.Appearance -> AppearanceScreen(
+                repo = repo,
                 appearance = appearance,
                 onAppearance = onAppearance,
                 onBack = { page = null },
@@ -140,7 +142,7 @@ fun ProfileScreen(
                     icon = RioluIcons.refresh,
                     contentDescription = "刷新",
                     onClick = {
-                        scope.launch { repo.refreshUser() }
+                        vm.refreshUser()
                         needsPermission = AppPermissions.missing(context) != null
                     },
                 )
@@ -280,7 +282,7 @@ fun ProfileScreen(
             Spacer(modifier = Modifier.height(RioluSpace.lg))
             RioluButton(
                 text = "退出登录",
-                onClick = { repo.logout() },
+                onClick = { vm.logout() },
                 modifier = Modifier.fillMaxWidth(),
                 style = RioluButtonStyle.Outline,
             )
