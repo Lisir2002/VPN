@@ -50,7 +50,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -378,7 +377,7 @@ private fun ConversationItem(
     val actionsWidthPx = with(LocalDensity.current) { SwipeActionsWidth.toPx() }
     var reveal by remember { mutableFloatStateOf(0f) }
     var swipeJob by remember { mutableStateOf<Job?>(null) }
-    val tracker = remember { VelocityTracker() }
+    val swipeVelocity = remember { SwipeVelocityTracker() }
     val interaction = remember { MutableInteractionSource() }
 
     val currentExpanded by rememberUpdatedState(expanded)
@@ -486,16 +485,16 @@ private fun ConversationItem(
                     if (!dragging) {
                         detectHorizontalDragGestures(
                             onDragStart = {
-                                tracker.resetTracking()
+                                swipeVelocity.reset()
                                 currentOnSwipeStart()
                             },
                             onHorizontalDrag = { change, dragAmount ->
                                 change.consume()
-                                tracker.addPointerInputChange(change)
+                                swipeVelocity.add(change.uptimeMillis, dragAmount)
                                 reveal = (reveal - dragAmount).coerceIn(0f, actionsWidthPx)
                             },
                             onDragEnd = {
-                                val velocity = tracker.calculateVelocity().x
+                                val velocity = swipeVelocity.velocity()
                                 val open = when {
                                     velocity < -FlingVelocity -> true
                                     velocity > FlingVelocity -> false
@@ -613,6 +612,33 @@ private fun SwipeAction(
             )
         }
     }
+}
+
+/**
+ * 横向滑动的速度估算：按相邻两次事件的时间差算瞬时速度，再做一点平滑。
+ * 松手时用它判断是甩开还是收回，没有甩动时由滑开的距离决定。
+ */
+private class SwipeVelocityTracker {
+    private var lastTime = 0L
+    private var lastVelocity = 0f
+
+    fun reset() {
+        lastTime = 0L
+        lastVelocity = 0f
+    }
+
+    fun add(timeMillis: Long, deltaX: Float) {
+        if (lastTime != 0L) {
+            val dt = (timeMillis - lastTime).coerceAtLeast(1L).toFloat() / 1000f
+            val instant = deltaX / dt
+            lastVelocity = lastVelocity * 0.6f + instant * 0.4f
+        } else {
+            lastVelocity = 0f
+        }
+        lastTime = timeMillis
+    }
+
+    fun velocity(): Float = lastVelocity
 }
 
 /** 新建与重命名共用的命名弹窗，留空时由仓储回落到默认名「新对话」 */
