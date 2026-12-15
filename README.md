@@ -116,7 +116,7 @@ Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CH
 - 日志统一经 `log/RioluLogger` 写入：发布版保留 INFO 及以上到内存与文件，logcat 只保留 WARN 及以上；日志行格式变化时同步更新 `LogEntryParser`
 - 对话列表由 `data/ConversationRepository` 落盘到本机 SharedPreferences（`riolu_conversations`），JSON 编解码集中在 `ConversationCodec` 并配单元测试；置顶在前、其余按更新时间倒序
 - 卡片不描边，靠 `cardFill(tokens)` 的轻微竖向渐变与背景区分层次，仅在选中态加描边
-- 底部导航与子页操作条共用 `GlassCapsule`，材质参数集中在 `GlassBarTokens`；胶囊外缘的柔和过渡由 `GlassBarCanvas` 的垫层负责，胶囊本体不改
+- 底部导航与子页操作条共用 `GlassCapsule`，材质参数集中在 `GlassBarTokens`；胶囊外缘的柔和垫层画在 `GlassCapsule` 里，每个底部胶囊自动带上，胶囊本体不改
 - 代码注释描述功能与原因，版本与阶段信息只写在 `CHANGELOG.md` 与提交信息里
 
 ## 许可
