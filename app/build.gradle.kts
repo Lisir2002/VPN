@@ -26,8 +26,8 @@ android {
         applicationId = "com.riolu.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 40
-        versionName = "0.0.1-rc40"
+        versionCode = 41
+        versionName = "0.0.1-rc41"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
