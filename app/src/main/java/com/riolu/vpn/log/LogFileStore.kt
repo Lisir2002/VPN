@@ -1,8 +1,6 @@
 package com.riolu.vpn.log
 
 import android.content.Context
-import android.os.Build
-import android.os.Environment
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -17,8 +15,8 @@ import java.util.zip.GZIPOutputStream
 /**
  * 日志落盘：单线程异步追加，按大小与天数滚动归档。
  *
- * 目录优先写外部公共目录 /RioluVPN/logs/；未授予所有文件访问权限时，
- * 回退到应用专属外部目录（无需权限，但文件管理器看不到）。
+ * 目录固定写应用专属目录（无需任何存储权限）：优先 getExternalFilesDir("logs")，
+ * 外部存储不可用时退到 filesDir/logs。
  */
 class LogFileStore(private val context: Context) {
 
@@ -73,7 +71,7 @@ class LogFileStore(private val context: Context) {
         return runCatching { file.readLines().takeLast(max) }.getOrDefault(emptyList())
     }
 
-    /** 存储权限变化后重新解析目录，让新授权立即生效 */
+    /** 清掉目录缓存并重新解析；目录不再依赖存储权限，保留给页面刷新用 */
     fun refreshDir(): File? {
         root = null
         return ensureDir()
@@ -126,25 +124,16 @@ class LogFileStore(private val context: Context) {
 
     private fun ensureDir(): File? {
         root?.let { return it }
-        val public = publicDir()
-        root = when {
-            public != null && (public.isDirectory || public.mkdirs()) -> public
-            else -> fallbackDir()
-        }
+        root = appLogDir()
         return root
     }
 
-    private fun publicDir(): File? {
-        val external = Environment.getExternalStorageDirectory() ?: return null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            return null
-        }
-        return File(external, "RioluVPN/logs")
-    }
-
-    private fun fallbackDir(): File? {
-        val ext = context.getExternalFilesDir(null)
-        return (ext ?: context.filesDir).resolve("RioluVPN/logs")
+    /** 应用专属日志目录：外部专属目录优先，拿不到再退回内部 filesDir/logs */
+    private fun appLogDir(): File? {
+        val external = context.getExternalFilesDir("logs")
+        if (external != null && (external.isDirectory || external.mkdirs())) return external
+        val internal = File(context.filesDir, "logs")
+        return internal.takeIf { it.isDirectory || it.mkdirs() }
     }
 
     companion object {

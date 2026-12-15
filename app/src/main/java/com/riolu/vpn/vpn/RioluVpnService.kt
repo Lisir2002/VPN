@@ -342,7 +342,7 @@ class RioluVpnService : VpnService() {
      * 重连路径传 stopWhenDone = false，继续复用本服务完成重建。
      */
     private suspend fun shutdown(reason: String, startId: Int?, stopWhenDone: Boolean = true) {
-        RioluLogger.i("VpnService", "断开隧道（$reason）")
+        RioluLogger.i("VpnService", "断开隧道（${reason}）")
         stopTelemetry()
         logSocket?.cancel()
         logSocket = null

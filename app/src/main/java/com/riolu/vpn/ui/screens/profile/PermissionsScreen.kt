@@ -31,13 +31,12 @@ import com.riolu.vpn.ui.theme.RioluType
 import com.riolu.vpn.ui.theme.dangerColor
 
 /**
- * 权限管理：三项系统权限各成一段，缺失时只在这一项下面给按钮，不整页堆按钮。
+ * 权限管理：日志存储无需权限，通知与 VPN 各成一段，缺失时只在这一项下面给按钮，不整页堆按钮。
  */
 @Composable
 internal fun PermissionsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val t = LocalTokens.current
-    var needsStorage by remember { mutableStateOf(AppPermissions.needsAllFilesAccess()) }
     var needsNotification by remember { mutableStateOf(AppPermissions.needsNotification(context)) }
     var vpnGranted by remember { mutableStateOf(VpnService.prepare(context) == null) }
 
@@ -45,7 +44,6 @@ internal fun PermissionsScreen(onBack: () -> Unit) {
         contract = ActivityResultContracts.StartActivityForResult(),
     ) {
         // 从系统设置回来后重新解析权限与日志目录，新授权立即生效
-        needsStorage = AppPermissions.needsAllFilesAccess()
         needsNotification = AppPermissions.needsNotification(context)
         vpnGranted = VpnService.prepare(context) == null
         RioluLogger.currentStore()?.refreshDir()
@@ -57,13 +55,19 @@ internal fun PermissionsScreen(onBack: () -> Unit) {
     }
 
     ProfileSubPage(title = ProfilePage.Permissions.title, onBack = onBack) {
-        PermissionBlock(
-            title = "手机存储写入",
-            description = "用于把运行日志写到公共目录，方便用文件管理器取走。",
-            granted = !needsStorage,
-            actionText = "去开启",
-            onAction = { openSettings(PermissionKind.AllFiles) },
-        )
+        SectionTitle(text = "日志存储")
+        Spacer(modifier = Modifier.height(RioluSpace.xs))
+        RioluCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(horizontal = RioluSpace.md, vertical = RioluSpace.xs)) {
+                RioluInfoRow(label = "保存位置", value = "应用专属目录")
+                RioluDivider()
+                Text(
+                    text = "运行日志保存在应用专属目录，无需存储权限，可在日志页通过分享导出。",
+                    style = RioluType.caption,
+                    color = t.textTertiary,
+                )
+            }
+        }
         Spacer(modifier = Modifier.height(RioluSpace.lg))
 
         PermissionBlock(

@@ -277,7 +277,7 @@ object KernelManager {
             error.message?.contains("不一致") == true -> "下载内容与清单不一致"
             else -> error.message ?: "未知错误"
         }
-        return IOException("已试过 $routes 条线路都没成功（$reason），请换网络或稍后重试")
+        return IOException("已试过 $routes 条线路都没成功（${reason}），请换网络或稍后重试")
     }
 
     /** 取消正在进行的下载 */

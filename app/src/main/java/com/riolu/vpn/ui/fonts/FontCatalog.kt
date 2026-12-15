@@ -5,6 +5,7 @@ import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.vpn.GithubMirror
 import com.riolu.vpn.ui.theme.FONT_PACK_PREFIX
 import com.riolu.vpn.vpn.KernelManifest
+import com.riolu.vpn.vpn.ManifestVerifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -109,20 +110,32 @@ object FontCatalog {
 
     private var rawManifest: String? = null
 
+    /** 同线路下载清单原文与旁路签名（<URL>.sig），验签通过才解析 */
     private fun fetch(url: String): List<FontPack> {
+        val raw = download(url, "字体目录")
+        val sigText = download("$url.sig", "字体目录签名").toString(Charsets.UTF_8)
+        if (!ManifestVerifier.verify(raw, sigText)) {
+            RioluLogger.w(TAG, "字体目录验签失败，拒绝使用：$url")
+            throw IOException("字体目录验签失败，已拒绝使用")
+        }
+        val body = String(raw, Charsets.UTF_8)
+        val packs = parse(body)
+        if (packs.isEmpty()) throw IOException("目录里没有字体包")
+        rawManifest = body
+        return packs
+    }
+
+    /** 下载原始字节；HTTP 非 2xx 或空响应都算失败 */
+    private fun download(url: String, label: String): ByteArray {
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", "RioluVPN-Fonts")
             .get()
             .build()
-        val body = client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-            response.body?.string() ?: throw IOException("目录为空")
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw IOException("${label}返回 HTTP ${response.code}")
+            return response.body?.bytes() ?: throw IOException("${label}为空")
         }
-        val packs = parse(body)
-        if (packs.isEmpty()) throw IOException("目录里没有字体包")
-        rawManifest = body
-        return packs
     }
 
     private fun parse(json: String): List<FontPack> {

@@ -191,7 +191,7 @@ private fun MainScaffold(
     val settingsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) {
-        // 从系统设置回来后重新解析日志目录，新授权立即生效
+        // 从系统设置回来后刷新日志目录缓存
         RioluLogger.currentStore()?.refreshDir()
     }
 

@@ -2,10 +2,14 @@ package com.riolu.vpn.log
 
 import android.content.Context
 import android.util.Log
+import com.riolu.vpn.BuildConfig
 
 /**
  * 全局日志门面：双写内存环形缓冲（页面快照）与滚动文件（落盘排查），
  * 同时映射到系统 logcat，开发期可直接抓现场。
+ *
+ * release 构建（!BuildConfig.DEBUG）默认只放行 WARN 及以上写入 logcat 与日志文件，
+ * DEBUG/INFO 直接丢弃，只保留 ERROR/FATAL/WARN。
  */
 object RioluLogger {
 
@@ -22,6 +26,8 @@ object RioluLogger {
     }
 
     fun log(level: LogLevel, tag: String, message: String, throwable: Throwable? = null) {
+        // release 构建只放行 WARN 及以上（syslog 数值越小越严重），DEBUG/INFO 不落任何地方
+        if (!BuildConfig.DEBUG && level.syslog > LogLevel.WARN.syslog) return
         val record = LogRecord(
             timestamp = System.currentTimeMillis(),
             level = level,
