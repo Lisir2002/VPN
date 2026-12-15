@@ -20,13 +20,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
@@ -40,20 +40,22 @@ import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluShape
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
-import kotlinx.coroutines.launch
+import com.riolu.vpn.ui.vm.NodesViewModel
 
 /** 订阅详情弹层：地址（掩码）、节点数、上次更新时间，复制与更新都收在这里 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun NodeSubscriptionSheet(repo: Repository, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState()
-    val url by repo.subscriptionUrl.collectAsState()
-    val nodes by repo.nodes.collectAsState()
-    val subscribedAt by repo.subscribedAt.collectAsState()
-    val busy by repo.busy.collectAsState()
+    // T05 推广：4 处 collectAsState 聚合为单一 NodesUiState，交互与视觉零变化
+    val vm: NodesViewModel = viewModel(factory = NodesViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val url = state.subscriptionUrl
+    val nodes = state.nodes
+    val subscribedAt = state.subscribedAt
+    val busy = state.busy
     val clipboard = LocalClipboardManager.current
     val t = LocalTokens.current
-    val scope = rememberCoroutineScope()
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -109,7 +111,7 @@ internal fun NodeSubscriptionSheet(repo: Repository, onDismiss: () -> Unit) {
                     onClick = {
                         url?.let {
                             clipboard.setText(AnnotatedString(it))
-                            repo.postNotice("已复制订阅地址")
+                            vm.postNotice("已复制订阅地址")
                         }
                     },
                     modifier = Modifier.weight(1f),
@@ -118,7 +120,7 @@ internal fun NodeSubscriptionSheet(repo: Repository, onDismiss: () -> Unit) {
                 )
                 RioluButton(
                     text = if (busy) "更新中…" else "更新订阅",
-                    onClick = { scope.launch { repo.updateSubscription() } },
+                    onClick = { vm.updateSubscription() },
                     modifier = Modifier.weight(1f),
                     enabled = !busy,
                 )
@@ -133,4 +135,3 @@ internal fun NodeSubscriptionSheet(repo: Repository, onDismiss: () -> Unit) {
         }
     }
 }
-

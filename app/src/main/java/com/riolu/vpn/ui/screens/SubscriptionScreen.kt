@@ -19,7 +19,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
+import com.riolu.vpn.ui.vm.ProfileViewModel
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -48,8 +50,11 @@ import com.riolu.vpn.ui.theme.RioluType
  */
 @Composable
 fun SubscriptionScreen(repo: Repository, onBack: (() -> Unit)? = null) {
-    val records by repo.flowRecords.collectAsState()
-    val user by repo.user.collectAsState()
+    // T-Profile：3 处 collectAsState 聚合为单一 ProfileUiState，交互与视觉零变化
+    val vm: ProfileViewModel = viewModel(factory = ProfileViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val records = state.flowRecords
+    val user = state.user
     val t = LocalTokens.current
 
     Column(

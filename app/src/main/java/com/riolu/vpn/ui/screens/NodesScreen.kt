@@ -51,9 +51,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
@@ -74,9 +74,8 @@ import com.riolu.vpn.ui.switchVpnNode
 import com.riolu.vpn.ui.theme.ColorTokens
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.progressColor
-import com.riolu.vpn.core.tunnel.TunnelStateHolder
+import com.riolu.vpn.ui.vm.NodesViewModel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /** 列表范围：全部、只看在线、只看收藏 */
 private enum class NodeScope(val label: String) {
@@ -121,16 +120,18 @@ fun NodesScreen(
     onOpenNode: (String) -> Unit,
 ) {
     val t = LocalTokens.current
-    val nodes by repo.nodes.collectAsState()
-    val delays by repo.delays.collectAsState()
-    val timeouts by repo.timeouts.collectAsState()
-    val measuring by repo.measuringNames.collectAsState()
-    val favorites by repo.favorites.collectAsState()
-    val selected by repo.selected.collectAsState()
-    val testing by repo.testing.collectAsState()
-    val lastError by repo.lastError.collectAsState()
-    val status by TunnelStateHolder.status.collectAsState()
-    val scope = rememberCoroutineScope()
+    // T05 推广：9 处 collectAsState 聚合为单一 NodesUiState，交互与视觉零变化
+    val vm: NodesViewModel = viewModel(factory = NodesViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val nodes = state.nodes
+    val delays = state.delays
+    val timeouts = state.timeouts
+    val measuring = state.measuringNames
+    val favorites = state.favorites
+    val selected = state.selected
+    val testing = state.testing
+    val lastError = state.lastError
+    val status = state.status
     val context = LocalContext.current
 
     // 切换请求发出去后先亮一下，状态流回来时自动收起
@@ -221,7 +222,7 @@ fun NodesScreen(
                         icon = RioluIcons.speed,
                         description = "测速全部",
                         tint = if (testing) t.progressColor else t.textSecondary,
-                        onClick = { scope.launch { repo.measureAll() } },
+                        onClick = { vm.measureAll() },
                     )
                     HeaderIconButton(
                         icon = RioluIcons.filter,
@@ -281,17 +282,17 @@ fun NodesScreen(
                             onOpen = {
                                 val live = (status as? VpnStatus.Connected)?.node
                                 if (live != null && live != node.name) {
-                                    repo.markSelected(node.name)
+                                    vm.markSelected(node.name)
                                     switchingNode = node.name
                                     context.switchVpnNode(node.name)
-                                    repo.postNotice("正在切换到 ${node.displayName}")
+                                    vm.postNotice("正在切换到 ${node.displayName}")
                                 } else {
                                     onOpenNode(node.name)
                                 }
                             },
                             onLongPress = { onOpenNode(node.name) },
-                            onFavorite = { repo.toggleFavorite(node.name) },
-                            onMeasure = { scope.launch { repo.measure(node.name) } },
+                            onFavorite = { vm.toggleFavorite(node.name) },
+                            onMeasure = { vm.measure(node.name) },
                             modifier = Modifier.padding(bottom = 8.dp),
                         )
                     }

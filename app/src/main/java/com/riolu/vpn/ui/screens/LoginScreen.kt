@@ -15,13 +15,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.riolu.vpn.data.Repository
+import com.riolu.vpn.ui.vm.AuthViewModel
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluCheckbox
 import com.riolu.vpn.ui.components.RioluErrorBanner
@@ -29,15 +30,16 @@ import com.riolu.vpn.ui.components.RioluTextField
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
-import kotlinx.coroutines.launch
 
 /** 登录页：账号密码 + 记住登录，错误态用 primary 描边说明原因 */
 @Composable
 fun LoginScreen(repo: Repository) {
-    val busy by repo.busy.collectAsState()
-    val scope = rememberCoroutineScope()
+    // 末批：busy 聚合为单一 AuthUiState，交互与视觉零变化
+    val vm: AuthViewModel = viewModel(factory = AuthViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val busy = state.busy
 
-    var email by rememberSaveable { mutableStateOf(repo.savedEmail().orEmpty()) }
+    var email by rememberSaveable { mutableStateOf(vm.savedEmail().orEmpty()) }
     var password by rememberSaveable { mutableStateOf("") }
     var rememberMe by rememberSaveable { mutableStateOf(true) }
     var error by rememberSaveable { mutableStateOf<String?>(null) }
@@ -92,7 +94,7 @@ fun LoginScreen(repo: Repository) {
         RioluButton(
             text = if (busy) "正在连接站点" else "登录",
             onClick = {
-                scope.launch { error = repo.login(email.trim(), password, rememberMe) }
+                vm.login(email.trim(), password, rememberMe) { message -> error = message }
             },
             modifier = Modifier.fillMaxWidth(),
             enabled = !busy && email.isNotBlank() && password.isNotEmpty(),

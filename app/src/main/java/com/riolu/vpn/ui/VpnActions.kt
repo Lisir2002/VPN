@@ -1,6 +1,7 @@
 package com.riolu.vpn.ui
 
 import com.riolu.vpn.core.model.formatBytes
+import com.riolu.vpn.data.Repository
 
 import android.content.Context
 import android.content.Intent
@@ -11,8 +12,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import com.riolu.vpn.vpn.RioluVpnService
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 /** 以前台服务方式拉起隧道服务，服务进来第一件事就是挂常驻通知 */
@@ -58,8 +61,9 @@ fun Context.stopVpn() {
  * 返回一个发起连接的函数：首次连接需要系统授权，授权通过后自动接上。
  */
 @Composable
-fun rememberVpnConnector(): (String?) -> Unit {
+fun rememberVpnConnector(repo: Repository): (String?) -> Unit {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val pendingNode = remember { mutableStateOf<String?>(null) }
     val launcher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -69,12 +73,19 @@ fun rememberVpnConnector(): (String?) -> Unit {
         }
     }
     return { node: String? ->
-        pendingNode.value = node
-        val authorization = VpnService.prepare(context)
-        if (authorization == null) {
-            context.startVpn(node)
-        } else {
-            launcher.launch(authorization)
+        scope.launch {
+            // 订阅拉取只能在 data 层发起：UI 先保证配置就位，再拉起不依赖 data 的隧道服务
+            if (!repo.ensureSubscriptionConfig()) {
+                repo.postNotice("订阅获取失败，请检查网络")
+                return@launch
+            }
+            pendingNode.value = node
+            val authorization = VpnService.prepare(context)
+            if (authorization == null) {
+                context.startVpn(node)
+            } else {
+                launcher.launch(authorization)
+            }
         }
     }
 }

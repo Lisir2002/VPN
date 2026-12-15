@@ -149,7 +149,7 @@ fun HomeScreen(
     val busy = state.busy
     val lastError = state.lastError
     val context = LocalContext.current
-    val connect = rememberVpnConnector()
+    val connect = rememberVpnConnector(repo)
     var subscriptionOpen by rememberSaveable { mutableStateOf(false) }
     HideBottomBar(subscriptionOpen)
 

@@ -114,6 +114,7 @@ class Repository(
     val subscribedAt = node.subscribedAt
 
     suspend fun refreshNodes(): Boolean = node.refreshNodes()
+    suspend fun ensureSubscriptionConfig(): Boolean = node.ensureSubscriptionConfig()
     suspend fun updateSubscription(): Boolean = node.updateSubscription()
     fun refreshSubscribedAt() = node.refreshSubscribedAt()
     suspend fun measure(name: String) = node.measure(name)
