@@ -41,17 +41,19 @@ class LogFileStore(private val context: Context) {
         queue.offer(record)
     }
 
-    /** 崩溃快照：独立文件，带机型与系统信息头 */
+    /**
+     * 崩溃快照：独立文件，带机型与系统信息头。
+     * 同步写盘——崩溃后进程可能立刻被杀，不能排进日志队列（那条线程正被消费循环占着），
+     * 也不能再丢给别的异步线程赌调度时机。
+     */
     fun writeCrash(record: LogRecord, deviceInfo: String) {
-        executor.submit {
-            val dir = ensureDir() ?: return@submit
-            val file = File(dir, "crash-${CRASH_STAMP.format(Date())}.log")
-            runCatching {
-                FileOutputStream(file, false).bufferedWriter().use {
-                    it.appendLine(deviceInfo)
-                    it.appendLine()
-                    it.appendLine(record.line())
-                }
+        val dir = ensureDir() ?: return
+        val file = File(dir, "crash-${CRASH_STAMP.format(Date())}.log")
+        runCatching {
+            FileOutputStream(file, false).bufferedWriter().use {
+                it.appendLine(deviceInfo)
+                it.appendLine()
+                it.appendLine(record.line())
             }
         }
     }
@@ -108,13 +110,16 @@ class LogFileStore(private val context: Context) {
         val files = dir.walkTopDown().filter { it.isFile }.toList()
         // 超期删除
         files.filter { now - it.lastModified() > RETAIN_MILLIS }.forEach { runCatching { it.delete() } }
-        // 总量超限，从最旧开始删
+        // 总量超限，从最旧开始删，删到 remaining 降回限额为止
         val total = files.filter { it.exists() }.sumOf { it.length() }
         if (total > MAX_TOTAL_BYTES) {
+            var remaining = total
             files.sortedBy { it.lastModified() }.forEach {
-                if (total <= MAX_TOTAL_BYTES) return@forEach
+                if (remaining <= MAX_TOTAL_BYTES) return@forEach
                 val size = it.length()
-                runCatching { it.delete() }
+                if (runCatching { it.delete() }.getOrDefault(false)) {
+                    remaining -= size
+                }
             }
         }
     }

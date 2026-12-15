@@ -32,13 +32,6 @@ class CoreApi(private val secret: String) {
         .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
-    /**
-     * 内核若没有采纳传入的凭据，控制接口会拒绝带凭据的请求。
-     * 遇到 401/403 时退回不带凭据的请求，之后不再重复尝试。
-     */
-    @Volatile
-    private var authorized = true
-
     /** 读取单个节点的延迟，单位毫秒；失败返回 null */
     suspend fun delay(name: String, timeoutMillis: Int = 3000): Int? = withContext(Dispatchers.IO) {
         val url = BASE.toHttpUrl().newBuilder()
@@ -84,23 +77,9 @@ class CoreApi(private val secret: String) {
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    // 凭据未被内核采纳时握手会被拒绝，退回不带凭据重连一次
+                    // 鉴权失败（401/403）保持凭据直接结束，不做无鉴权重连，避免降级裸奔
                     if (response?.code == 401 || response?.code == 403) {
-                        authorized = false
-                        val retry = Request.Builder()
-                            .url("ws://$CONTROLLER/traffic")
-                            .build()
-                        client.newWebSocket(
-                            retry,
-                            object : WebSocketListener() {
-                                override fun onMessage(socket: WebSocket, text: String) {
-                                    runCatching {
-                                        val json = JSONObject(text)
-                                        onSpeed(json.optLong("up"), json.optLong("down"))
-                                    }
-                                }
-                            },
-                        )
+                        return
                     }
                 }
             },
@@ -191,45 +170,26 @@ class CoreApi(private val secret: String) {
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    // 鉴权失败（401/403）保持凭据直接结束，不做无鉴权重连，避免降级裸奔
                     if (response?.code == 401 || response?.code == 403) {
-                        authorized = false
-                        val retry = Request.Builder()
-                            .url("ws://$CONTROLLER/logs?level=$level")
-                            .build()
-                        client.newWebSocket(
-                            retry,
-                            object : WebSocketListener() {
-                                override fun onMessage(socket: WebSocket, text: String) {
-                                    runCatching {
-                                        val json = JSONObject(text)
-                                        val payload = json.optString("payload")
-                                        if (payload.isNotEmpty()) {
-                                            onLine("[${json.optString("type")}] $payload")
-                                        }
-                                    }
-                                }
-                            },
-                        )
+                        return
                     }
                 }
             },
         )
     }
 
-    /** 发起请求，必要时按当前鉴权状态重试 */
+    /**
+     * 发起带凭据的请求。
+     * 鉴权失败（401/403）按失败返回，不降级为无凭据请求，控制接口不裸奔。
+     */
     private fun <T> call(request: Request, parse: (Response) -> T?): T? {
-        val first = runCatching { client.newCall(sign(request)).execute() }.getOrNull()
-        if (first != null && first.code != 401 && first.code != 403) {
-            return runCatching { first.use(parse) }.getOrNull()
-        }
-        first?.close()
-        authorized = false
-        val second = runCatching { client.newCall(sign(request)).execute() }.getOrNull() ?: return null
-        return runCatching { second.use(parse) }.getOrNull()
+        val response = runCatching { client.newCall(sign(request)).execute() }.getOrNull() ?: return null
+        return runCatching { response.use(parse) }.getOrNull()
     }
 
     private fun sign(request: Request): Request =
-        if (authorized) request.newBuilder().header("Authorization", "Bearer $secret").build() else request
+        request.newBuilder().header("Authorization", "Bearer $secret").build()
 
     private companion object {
         const val CONTROLLER = "127.0.0.1:9099"

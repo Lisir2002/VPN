@@ -129,7 +129,11 @@ object AppDownloader {
         }
     }
 
-    /** 长度与摘要双重核对；摘要缺失时只核对长度 */
+    /**
+     * 长度与摘要双重核对，fail-closed：
+     * 摘要缺失或非法（非 64 位 hex）一律拒绝安装，不再静默放行；
+     * 有有效摘要时按摘要校验，长度有效时比长度。
+     */
     private fun verify(file: File, release: AppRelease) {
         if (release.apkSize > 0 && file.length() != release.apkSize) {
             throw IOException("下载不完整：${file.length()} / ${release.apkSize} 字节")
@@ -138,8 +142,11 @@ object AppDownloader {
             ?.removePrefix("sha256:")
             ?.trim()
             ?.lowercase()
-            ?.takeIf { it.length == 64 }
-            ?: return
+            ?: throw IOException("清单缺少安装包摘要，已拒绝安装")
+        if (expected.length != 64 || !expected.all { it in '0'..'9' || it in 'a'..'f' }) {
+            throw IOException("安装包摘要格式非法，已拒绝安装")
+        }
+        // apkSize <= 0 时没有长度可比，此时仍必须通过摘要校验才能安装
         val actual = sha256(file) ?: throw IOException("无法校验安装包")
         if (actual != expected) throw IOException("安装包与发布页记录不一致")
     }

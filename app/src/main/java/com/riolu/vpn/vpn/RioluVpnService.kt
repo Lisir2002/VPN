@@ -61,6 +61,8 @@ class RioluVpnService : VpnService() {
             stopSelf()
             return START_STICKY
         }
+        // 无论用 startForegroundService 还是 startService 拉起，入口先满足前台服务契约：
+        // 先驻留前台再处理动作，避免系统判定「未及时 startForeground」而杀进程
         when (action) {
             ACTION_CONNECT -> {
                 // 进服务先挂常驻通知升到前台，再去拉订阅、建网卡，
@@ -68,8 +70,12 @@ class RioluVpnService : VpnService() {
                 promoteToForeground("正在连接…")
                 connect(intent.getStringExtra(EXTRA_NODE))
             }
-            ACTION_SWITCH -> switchNode(intent.getStringExtra(EXTRA_NODE))
+            ACTION_SWITCH -> {
+                promoteToForeground("正在切换…")
+                switchNode(intent.getStringExtra(EXTRA_NODE))
+            }
             ACTION_DISCONNECT -> {
+                promoteToForeground("正在断开…")
                 RioluLogger.i("VpnService", "收到断开指令")
                 disconnect("收到断开指令")
             }
@@ -147,6 +153,9 @@ class RioluVpnService : VpnService() {
         val current = status.value
         if (current !is VpnStatus.Connected) {
             RioluLogger.w("VpnService", "未连接时收到切换指令，忽略：$node")
+            // 未连接无隧道可切：撤前台并回收服务本体，不留空壳
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
             return
         }
         if (current.node == node) return
@@ -325,16 +334,21 @@ class RioluVpnService : VpnService() {
         stopSelf()
     }
 
-    /** 断开动作本身：停内核、撤通知、状态回落，供断开与重连共用 */
-    private suspend fun shutdown(reason: String) {
+    /**
+     * 断开动作本身：停内核、撤通知、状态回落，供断开与重连共用。
+     * 普通断开完成后回收服务本体，避免空壳 started Service 常驻；
+     * 重连路径传 stopWhenDone = false，继续复用本服务完成重建。
+     */
+    private suspend fun shutdown(reason: String, stopWhenDone: Boolean = true) {
         RioluLogger.i("VpnService", "断开隧道（$reason）")
         stopTelemetry()
         logSocket?.cancel()
         logSocket = null
         CoreManager.stop()
         status.value = VpnStatus.Disconnected
-        // 只撤掉前台通知，服务本身保留，避免销毁与立刻重连相互踩踏
+        // 撤掉前台通知；普通断开再连服务本体一起回收
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        if (stopWhenDone) stopSelf()
     }
 
     /**
@@ -344,8 +358,11 @@ class RioluVpnService : VpnService() {
     private fun reconnect(node: String?) {
         RioluLogger.i("VpnService", "重建隧道以应用新的分流名单")
         scope.launch {
-            shutdown("应用名单变更")
+            // 重连仍要复用本服务，中途不能 stopSelf 把后续 connect 踩掉
+            shutdown("应用名单变更", stopWhenDone = false)
             delay(500)
+            // shutdown 已撤掉前台通知，建隧道前再挂回来
+            promoteToForeground("正在重建…")
             connect(node)
         }
     }

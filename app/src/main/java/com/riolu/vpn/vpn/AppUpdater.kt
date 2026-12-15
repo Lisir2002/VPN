@@ -63,22 +63,10 @@ object AppUpdater {
             return@withContext Result.success(it)
         }
 
-        // 清单缺失时只给版本号：能提示有新版本，说明为空
-        RioluLogger.w(TAG, "清单不可用，按发布页版本号兜底")
-        Result.success(
-            entries.map { (tag, updatedAt) ->
-                AppRelease(
-                    tag = tag,
-                    name = tag,
-                    body = "",
-                    publishedAt = updatedAt,
-                    prerelease = tag.contains("-rc"),
-                    apkUrl = "https://github.com/Lisir2002/VPN/releases/download/$tag/app-release.apk",
-                    apkSize = 0L,
-                    apkDigest = null,
-                )
-            }.sortedWith { a, b -> AppRelease.compareVersions(b.version, a.version) },
-        )
+        // 清单缺失时不伪造可安装版本：缺摘要的安装包会被下载校验直接拒绝，
+        // 这里直接报「清单不完整，已拒绝更新」，不让用户走到必然失败的下载流程
+        RioluLogger.w(TAG, "清单不可用，拒绝更新")
+        Result.failure(IOException("清单不完整，已拒绝更新"))
     }
 
     /** 比当前版本新的第一个版本；没有则返回 null */

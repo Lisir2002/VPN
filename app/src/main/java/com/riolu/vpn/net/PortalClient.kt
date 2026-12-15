@@ -14,6 +14,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 sealed interface LoginOutcome {
@@ -176,55 +177,66 @@ class PortalClient(
     /**
      * 过 WAF 等待页并取得 CSRF。
      * 挑战未放行时每半秒重试一次，放行即返回，不会多等。
+     * 网络异常按失败返回，不向上抛，弱网时调用方不崩溃。
      */
     suspend fun prepare(): Boolean = prepareMutex.withLock {
         withContext(Dispatchers.IO) {
-            var page = execute(getRequest("/login"))
-            var waited = 0L
-            while (page.code == 503 && waited < CHALLENGE_MAX_MILLIS) {
-                delay(CHALLENGE_STEP_MILLIS)
-                waited += CHALLENGE_STEP_MILLIS
-                page = execute(getRequest("/login"))
+            try {
+                var page = execute(getRequest("/login"))
+                var waited = 0L
+                while (page.code == 503 && waited < CHALLENGE_MAX_MILLIS) {
+                    delay(CHALLENGE_STEP_MILLIS)
+                    waited += CHALLENGE_STEP_MILLIS
+                    page = execute(getRequest("/login"))
+                }
+                gateReady = page.code == 200
+                if (page.code != 200) {
+                    RioluLogger.w("Portal", "站点校验未通过：HTTP ${page.code}")
+                    return@withContext false
+                }
+                csrfToken = PortalParser.csrf(page.body).orEmpty()
+                csrfToken.isNotEmpty()
+            } catch (error: IOException) {
+                RioluLogger.w("Portal", "站点校验失败：${error.message}")
+                false
             }
-            gateReady = page.code == 200
-            if (page.code != 200) {
-                RioluLogger.w("Portal", "站点校验未通过：HTTP ${page.code}")
-                return@withContext false
-            }
-            csrfToken = PortalParser.csrf(page.body).orEmpty()
-            csrfToken.isNotEmpty()
         }
     }
 
     suspend fun login(email: String, password: String, remember: Boolean): LoginOutcome =
         withContext(Dispatchers.IO) {
-            if (csrfToken.isEmpty() && !prepare()) {
-                return@withContext LoginOutcome.Failure("无法连接站点")
-            }
-            val payload = JSONObject()
-                .put("email", email)
-                .put("password", password)
-                .put("remember", remember)
-                .toString()
-            var result = execute(postJson("/login", payload))
-            if (result.code == 419) {
-                if (!prepare()) return@withContext LoginOutcome.Failure("会话已过期，请重试")
-                result = execute(postJson("/login", payload))
-            }
-            val json = runCatching { JSONObject(result.body) }.getOrNull()
-            if (json?.optInt("code") == 1) {
-                if (remember) {
-                    store.put(KEY_EMAIL, email)
-                    store.put(KEY_PASSWORD, password)
-                } else {
-                    store.remove(KEY_EMAIL)
-                    store.remove(KEY_PASSWORD)
+            try {
+                if (csrfToken.isEmpty() && !prepare()) {
+                    return@withContext LoginOutcome.Failure("无法连接站点")
                 }
-                LoginOutcome.Success
-            } else {
-                RioluLogger.w("Portal", "登录失败：HTTP ${result.code}")
-                val message = json?.optString("message")?.takeIf { it.isNotBlank() }
-                LoginOutcome.Failure(message ?: "登录失败（HTTP ${result.code}）")
+                val payload = JSONObject()
+                    .put("email", email)
+                    .put("password", password)
+                    .put("remember", remember)
+                    .toString()
+                var result = execute(postJson("/login", payload))
+                if (result.code == 419) {
+                    if (!prepare()) return@withContext LoginOutcome.Failure("会话已过期，请重试")
+                    result = execute(postJson("/login", payload))
+                }
+                val json = runCatching { JSONObject(result.body) }.getOrNull()
+                if (json?.optInt("code") == 1) {
+                    if (remember) {
+                        store.put(KEY_EMAIL, email)
+                        store.put(KEY_PASSWORD, password)
+                    } else {
+                        store.remove(KEY_EMAIL)
+                        store.remove(KEY_PASSWORD)
+                    }
+                    LoginOutcome.Success
+                } else {
+                    RioluLogger.w("Portal", "登录失败：HTTP ${result.code}")
+                    val message = json?.optString("message")?.takeIf { it.isNotBlank() }
+                    LoginOutcome.Failure(message ?: "登录失败（HTTP ${result.code}）")
+                }
+            } catch (error: IOException) {
+                RioluLogger.w("Portal", "登录请求异常：${error.message}")
+                LoginOutcome.Failure("网络异常，请检查网络后重试")
             }
         }
 
@@ -238,23 +250,42 @@ class PortalClient(
     fun savedEmail(): String? = store.get(KEY_EMAIL)
 
     suspend fun sessionAlive(): Boolean = withContext(Dispatchers.IO) {
-        val result = execute(getRequest("/dashboard"))
-        result.code == 200 && result.body.contains("var user")
+        try {
+            val result = execute(getRequest("/dashboard"))
+            result.code == 200 && result.body.contains("var user")
+        } catch (error: IOException) {
+            RioluLogger.w("Portal", "会话校验异常：${error.message}")
+            false
+        }
     }
 
     /** 首页内容；未登录时会被重定向到登录页，这里只认真正的首页 */
     suspend fun dashboardHtml(): String? = withContext(Dispatchers.IO) {
-        val result = execute(getRequest("/dashboard"))
-        result.body.takeIf { result.code == 200 && it.contains("var user") }
+        try {
+            val result = execute(getRequest("/dashboard"))
+            result.body.takeIf { result.code == 200 && it.contains("var user") }
+        } catch (error: IOException) {
+            RioluLogger.w("Portal", "读取首页失败：${error.message}")
+            null
+        }
     }
 
     suspend fun flowHtml(): String? = withContext(Dispatchers.IO) {
-        val result = execute(getRequest("/flow"))
-        result.body.takeIf { result.code == 200 && it.contains("<table") }
+        try {
+            val result = execute(getRequest("/flow"))
+            result.body.takeIf { result.code == 200 && it.contains("<table") }
+        } catch (error: IOException) {
+            RioluLogger.w("Portal", "读取流量明细失败：${error.message}")
+            null
+        }
     }
 
     suspend fun nodes(): List<NodeInfo> = withContext(Dispatchers.IO) {
-        val result = execute(ajaxRequest("/ajax/header/servers"))
+        val result = try {
+            execute(ajaxRequest("/ajax/header/servers"))
+        } catch (error: IOException) {
+            throw PortalException("节点接口网络异常：${error.message}")
+        }
         if (result.code != 200) {
             throw PortalException("节点接口返回 HTTP ${result.code}")
         }
@@ -280,7 +311,12 @@ class PortalClient(
 
     /** 每日签到 */
     suspend fun checkin(): CheckinResult = withContext(Dispatchers.IO) {
-        val result = execute(postJson("/ajax/checkin", "{}"))
+        val result = try {
+            execute(postJson("/ajax/checkin", "{}"))
+        } catch (error: IOException) {
+            RioluLogger.w("Portal", "签到请求异常：${error.message}")
+            return@withContext CheckinResult(false, null, null, "签到失败：网络异常")
+        }
         val json = runCatching { JSONObject(result.body) }.getOrNull()
             ?: return@withContext CheckinResult(false, null, null, "签到失败（HTTP ${result.code}）")
         if (json.optInt("code") != 1) {
@@ -311,8 +347,13 @@ class PortalClient(
             .header("User-Agent", CLASH_USER_AGENT)
             .get()
             .build()
-        val result = execute(request)
-        result.body.takeIf { result.code == 200 && it.isNotBlank() }
+        try {
+            val result = execute(request)
+            result.body.takeIf { result.code == 200 && it.isNotBlank() }
+        } catch (error: IOException) {
+            RioluLogger.w("Portal", "拉取订阅失败：${error.message}")
+            null
+        }
     }
 
     fun logout() {

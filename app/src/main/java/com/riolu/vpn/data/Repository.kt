@@ -431,44 +431,53 @@ class Repository(
     suspend fun bootstrap() {
         auth.value = AuthState.Checking
         startupHint.value = "正在选择可用线路"
-        val lineName = portal.selectLine()
-        this.lineName.value = lineName
-        startupHint.value = "线路已就绪 · $lineName"
-        if (portal.savedEmail() == null) {
-            auth.value = AuthState.LoggedOut
-            scope.launch { runCatching { portal.prepare() } }
-            return
-        }
-        if (cacheTrusted()) {
-            RioluLogger.i("Repository", "本地快照可用，先进入主界面")
+        try {
+            val lineName = portal.selectLine()
+            this.lineName.value = lineName
+            startupHint.value = "线路已就绪 · $lineName"
+            if (portal.savedEmail() == null) {
+                auth.value = AuthState.LoggedOut
+                scope.launch { runCatching { portal.prepare() } }
+                return
+            }
+            if (cacheTrusted()) {
+                RioluLogger.i("Repository", "本地快照可用，先进入主界面")
+                startupHint.value = "正在同步账号与节点"
+                auth.value = AuthState.LoggedIn
+                startPlanWatch()
+                scheduleSilentUpdateCheck()
+                scope.launch { verifySession() }
+                backgroundLineOptimize()
+                return
+            }
+            startupHint.value = "正在验证会话"
+            if (!portal.prepare()) {
+                RioluLogger.w("Repository", "站点校验未放行，回到登录页")
+                auth.value = AuthState.LoggedOut
+                return
+            }
+            val alive = portal.sessionAlive() || silentRelogin()
+            if (!alive) {
+                RioluLogger.w("Repository", "会话已失效，回到登录页")
+                auth.value = AuthState.LoggedOut
+                return
+            }
+            RioluLogger.i("Repository", "会话有效，进入主界面")
             startupHint.value = "正在同步账号与节点"
             auth.value = AuthState.LoggedIn
+            markVerified()
             startPlanWatch()
             scheduleSilentUpdateCheck()
-            scope.launch { verifySession() }
+            refreshAll()
             backgroundLineOptimize()
-            return
+        } catch (error: Exception) {
+            // 网络 IO 边界：弱网时不能让启动协程裸崩；仍在校验中就退回登录页
+            RioluLogger.e("Repository", "启动流程异常", error)
+            if (auth.value is AuthState.Checking) {
+                startupHint.value = "网络异常，未能完成启动校验"
+                auth.value = AuthState.LoggedOut
+            }
         }
-        startupHint.value = "正在验证会话"
-        if (!portal.prepare()) {
-            RioluLogger.w("Repository", "站点校验未放行，回到登录页")
-            auth.value = AuthState.LoggedOut
-            return
-        }
-        val alive = portal.sessionAlive() || silentRelogin()
-        if (!alive) {
-            RioluLogger.w("Repository", "会话已失效，回到登录页")
-            auth.value = AuthState.LoggedOut
-            return
-        }
-        RioluLogger.i("Repository", "会话有效，进入主界面")
-        startupHint.value = "正在同步账号与节点"
-        auth.value = AuthState.LoggedIn
-        markVerified()
-        startPlanWatch()
-        scheduleSilentUpdateCheck()
-        refreshAll()
-        backgroundLineOptimize()
     }
 
     /**
@@ -476,18 +485,23 @@ class Repository(
      * 站点暂时不可达时保留本地快照，不把用户踢回登录页。
      */
     private suspend fun verifySession() {
-        if (!portal.prepare()) {
-            RioluLogger.w("Repository", "站点暂不可达，沿用本地快照")
-            return
+        try {
+            if (!portal.prepare()) {
+                RioluLogger.w("Repository", "站点暂不可达，沿用本地快照")
+                return
+            }
+            if (!refreshUser(quiet = true)) {
+                RioluLogger.w("Repository", "后台校验发现会话失效，回到登录页")
+                auth.value = AuthState.LoggedOut
+                return
+            }
+            markVerified()
+            refreshNodes()
+            refreshFlow()
+        } catch (error: Exception) {
+            // 保持本地登录态与快照，只记日志
+            RioluLogger.w("Repository", "后台校验异常，沿用本地快照", error)
         }
-        if (!refreshUser(quiet = true)) {
-            RioluLogger.w("Repository", "后台校验发现会话失效，回到登录页")
-            auth.value = AuthState.LoggedOut
-            return
-        }
-        markVerified()
-        refreshNodes()
-        refreshFlow()
     }
 
     private suspend fun silentRelogin(): Boolean =
@@ -512,6 +526,10 @@ class Repository(
                     outcome.message
                 }
             }
+        } catch (error: Exception) {
+            // 网络 IO 边界：把异常转成登录页可展示的失败文案
+            RioluLogger.e("Repository", "登录异常", error)
+            "网络异常，请稍后重试"
         } finally {
             busy.value = false
         }
@@ -524,6 +542,9 @@ class Repository(
             refreshNodes()
             refreshFlow()
             refreshSubscribedAt()
+        } catch (error: Exception) {
+            report("数据刷新失败：${error.message}")
+            RioluLogger.w("Repository", "刷新异常", error)
         } finally {
             busy.value = false
         }
@@ -542,6 +563,10 @@ class Repository(
             planUpdatedAt.value = System.currentTimeMillis()
             saveUserCache(user.value)
             return true
+        } catch (error: Exception) {
+            if (!quiet) report("账号信息读取失败：${error.message}")
+            RioluLogger.w("Repository", "账号信息读取异常", error)
+            return false
         } finally {
             planRefreshing.value = false
         }
@@ -698,6 +723,10 @@ class Repository(
             }
             notice.value = "已切换到$name，会话需要重新登录"
             auth.value = AuthState.LoggedOut
+        } catch (error: Exception) {
+            // 网络 IO 边界：切线失败不崩，保留提示与当前登录态
+            RioluLogger.w("Repository", "切换线路异常", error)
+            notice.value = "已切换到$name，网络异常请稍后重试"
         } finally {
             busy.value = false
         }
@@ -818,11 +847,18 @@ class Repository(
     }
 
     suspend fun checkin(): String {
-        val result = portal.checkin()
-        RioluLogger.i("Repository", "签到：${result.message}")
-        if (result.ok) refreshUser()
-        notice.value = result.message
-        return result.message
+        return try {
+            val result = portal.checkin()
+            RioluLogger.i("Repository", "签到：${result.message}")
+            if (result.ok) refreshUser()
+            notice.value = result.message
+            result.message
+        } catch (error: Exception) {
+            val message = "签到失败：${error.message}"
+            RioluLogger.w("Repository", "签到异常", error)
+            notice.value = message
+            message
+        }
     }
 
     fun logout() {
