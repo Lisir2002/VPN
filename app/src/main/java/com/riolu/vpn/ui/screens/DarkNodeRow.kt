@@ -407,18 +407,17 @@ internal fun DelayTierBar(delay: Int?) {
     )
 }
 
-/** 纯图标按钮：颜色由调用处给，默认触控区域 44dp */
+/** 纯图标按钮：颜色由调用处给，触控区域 48dp、图标 24dp，与顶栏图标规格一致 */
 @Composable
 internal fun DarkIconButton(
     icon: ImageVector,
     description: String,
     tint: Color,
     onClick: () -> Unit,
-    size: Dp = 44.dp,
 ) {
     Box(
         modifier = Modifier
-            .size(size)
+            .size(48.dp)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -430,7 +429,7 @@ internal fun DarkIconButton(
             imageVector = icon,
             contentDescription = description,
             tint = tint,
-            modifier = Modifier.size(size * 0.5f),
+            modifier = Modifier.size(24.dp),
         )
     }
 }

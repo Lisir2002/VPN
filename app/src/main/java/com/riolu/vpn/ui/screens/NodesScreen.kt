@@ -212,14 +212,6 @@ fun NodesScreen(
                 },
                 search = search,
                 searchHint = "搜索国家、城市或节点关键词…",
-                leading = {
-                    Icon(
-                        imageVector = RioluIcons.globe,
-                        contentDescription = null,
-                        tint = t.textSecondary,
-                        modifier = Modifier.size(22.dp),
-                    )
-                },
                 actions = {
                     if (testing) {
                         Text(text = "测速中", style = hintStyle(t))
@@ -369,7 +361,7 @@ private fun HeaderIconButton(
 ) {
     Box(
         modifier = Modifier
-            .size(44.dp)
+            .size(48.dp)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -381,7 +373,7 @@ private fun HeaderIconButton(
             imageVector = icon,
             contentDescription = description,
             tint = tint,
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(24.dp),
         )
     }
 }

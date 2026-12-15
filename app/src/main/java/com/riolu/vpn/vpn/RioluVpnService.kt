@@ -216,7 +216,7 @@ class RioluVpnService : VpnService() {
                 val session = TunnelStateHolder.session.value
                 val elapsed = if (session.startedAt > 0L) System.currentTimeMillis() - session.startedAt else 0L
                 val sub = "${formatDuration(elapsed)} · 已用 ${formatBytes(session.totalBytes)}"
-                val text = "↑ ${formatSpeed(session.speedUp)}  ↓ ${formatSpeed(session.speedDown)}"
+                val text = "上行 ${formatSpeed(session.speedUp)} · 下行 ${formatSpeed(session.speedDown)}"
                 publish(buildNotification(title, text, sub))
                 delay(TELEMETRY_INTERVAL_MILLIS)
             }
