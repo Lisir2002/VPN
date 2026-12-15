@@ -5,7 +5,6 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -22,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -59,6 +60,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.riolu.vpn.core.model.AgentConversation
@@ -87,6 +89,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /** 左滑露出的操作区宽度：重命名 / 置顶 / 删除各占 60dp */
 private val SwipeActionsWidth = 180.dp
@@ -98,8 +101,8 @@ private const val FlingVelocity = 900f
  * 对话：agent 对话列表页。
  *
  * 置顶对话排在最前，分组内按手动顺序排列：长按卡片可拖动换位，松手后顺序落盘；
- * 在卡片上向左滑动露出重命名、置顶与删除；点卡片进入聊天页（目前是占位版本）。
- * 数据只保存在本机。
+ * 在卡片上向左滑动，操作画布从右侧展开盖住卡片，露出置顶、重命名与删除；点卡片进入聊天页
+ * （目前是占位版本）。数据只保存在本机。
  */
 @Composable
 fun ConversationsScreen(repo: Repository) {
@@ -356,11 +359,12 @@ fun ConversationsScreen(repo: Repository) {
 }
 
 /**
- * 单条对话：外层负责拖动时的位移与抬升，内层左边是卡片、右边是左滑露出的操作。
+ * 单条对话：外层负责拖动时的位移与抬升；下面一层是保持不动的卡片，
+ * 上面一层是左滑时从右侧展开、盖在卡片上的操作画布。
  *
  * 三套手势分开：combinedClickable 负责点击与长按；长按后由 detectDragGesturesAfterLongPress
  * 接管上下拖动；横向滑动由 detectHorizontalDragGestures 处理，拖动排序期间停用横向手势，
- * 避免两种滑动抢同一个手指。
+ * 避免两种滑动抢同一个手指。横向滑动只推动画布的展开进度，卡片本身不做位移。
  */
 @Composable
 private fun ConversationItem(
@@ -429,6 +433,34 @@ private fun ConversationItem(
         label = "conversationDragScale",
     )
 
+    // 横向手势同时挂在卡片与操作画布上：画布展开后盖住卡片右半边，
+    // 从画布上向右滑也能把它收回去，不会因为画布挡住了手势而收不起来
+    val horizontalSwipe = Modifier.pointerInput(item.id, dragging) {
+        if (!dragging) {
+            detectHorizontalDragGestures(
+                onDragStart = {
+                    swipeVelocity.reset()
+                    currentOnSwipeStart()
+                },
+                onHorizontalDrag = { change, dragAmount ->
+                    change.consume()
+                    swipeVelocity.add(change.uptimeMillis, dragAmount)
+                    reveal = (reveal - dragAmount).coerceIn(0f, actionsWidthPx)
+                },
+                onDragEnd = {
+                    val velocity = swipeVelocity.velocity()
+                    val open = when {
+                        velocity < -FlingVelocity -> true
+                        velocity > FlingVelocity -> false
+                        else -> reveal > actionsWidthPx / 2f
+                    }
+                    settle(open)
+                },
+                onDragCancel = { settle(reveal > actionsWidthPx / 2f) },
+            )
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -442,78 +474,9 @@ private fun ConversationItem(
                 clip = true
             },
     ) {
-        // 左滑露出的操作区是一块独立的渐变画布：左边缘贴着卡片渐隐、右边缘不透明，
-        // 画布边界绑定卡片位移，整体再跟着滑开进度渐显
-        Canvas(modifier = Modifier.matchParentSize()) {
-            val revealed = reveal.coerceIn(0f, actionsWidthPx)
-            if (revealed <= 0f) return@Canvas
-            val fade = (revealed / actionsWidthPx).coerceIn(0f, 1f)
-            val start = size.width - revealed
-            drawRect(
-                brush = Brush.horizontalGradient(
-                    colorStops = arrayOf(
-                        0f to t.bgFill.copy(alpha = 0f),
-                        0.5f to t.bgFill.copy(alpha = 0.5f * fade),
-                        1f to t.bgFill.copy(alpha = fade),
-                    ),
-                    startX = start,
-                    endX = size.width,
-                ),
-                topLeft = Offset(start, 0f),
-                size = Size(revealed, size.height),
-            )
-        }
-        Row(
-            modifier = Modifier
-                .matchParentSize()
-                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                .drawWithContent {
-                    drawContent()
-                    val revealed = reveal.coerceIn(0f, actionsWidthPx)
-                    if (revealed <= 0f) return@drawWithContent
-                    val fade = (revealed / actionsWidthPx).coerceIn(0f, 1f)
-                    val start = size.width - revealed
-                    // 操作本身也按同一方向淡出：靠卡片一端更透，靠外一端不透明
-                    drawRect(
-                        brush = Brush.horizontalGradient(
-                            colorStops = arrayOf(
-                                0f to Color.Black.copy(alpha = 0.55f * fade),
-                                1f to Color.Black.copy(alpha = fade),
-                            ),
-                            startX = start,
-                            endX = size.width,
-                        ),
-                        topLeft = Offset(start, 0f),
-                        size = Size(revealed, size.height),
-                        blendMode = BlendMode.DstIn,
-                    )
-                },
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SwipeAction(
-                icon = RioluIcons.pin,
-                label = if (item.pinned) "取消置顶" else "置顶",
-                tint = t.textPrimary,
-                onClick = onPin,
-            )
-            SwipeAction(
-                icon = RioluIcons.edit,
-                label = "重命名",
-                tint = t.textPrimary,
-                onClick = onRename,
-            )
-            SwipeAction(
-                icon = RioluIcons.trash,
-                label = "删除",
-                tint = t.dangerColor,
-                onClick = onDelete,
-            )
-        }
         RioluCard(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer { translationX = -reveal }
                 .combinedClickable(
                     interactionSource = interaction,
                     indication = null,
@@ -531,33 +494,73 @@ private fun ConversationItem(
                         onDragCancel = { currentOnDragEnd() },
                     )
                 }
-                .pointerInput(item.id, dragging) {
-                    if (!dragging) {
-                        detectHorizontalDragGestures(
-                            onDragStart = {
-                                swipeVelocity.reset()
-                                currentOnSwipeStart()
-                            },
-                            onHorizontalDrag = { change, dragAmount ->
-                                change.consume()
-                                swipeVelocity.add(change.uptimeMillis, dragAmount)
-                                reveal = (reveal - dragAmount).coerceIn(0f, actionsWidthPx)
-                            },
-                            onDragEnd = {
-                                val velocity = swipeVelocity.velocity()
-                                val open = when {
-                                    velocity < -FlingVelocity -> true
-                                    velocity > FlingVelocity -> false
-                                    else -> reveal > actionsWidthPx / 2f
-                                }
-                                settle(open)
-                            },
-                            onDragCancel = { settle(reveal > actionsWidthPx / 2f) },
-                        )
-                    }
-                },
+                .then(horizontalSwipe),
         ) {
             ConversationCardContent(item)
+        }
+
+        // 左滑展开的操作画布：盖在卡片之上的一整块独立面板，边界不在卡片上做位移，
+        // 而是从卡片右缘向左滑出来。左边缘渐透、右边缘不透明，卡片内容能透出来一截。
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .clipToBounds(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(SwipeActionsWidth)
+                    .fillMaxHeight()
+                    .offset { IntOffset((actionsWidthPx - reveal).roundToInt(), 0) }
+                    .then(horizontalSwipe)
+                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                    .drawWithContent {
+                        drawContent()
+                        val visibleWidth = reveal.coerceIn(0f, size.width)
+                        if (visibleWidth <= 0f) return@drawWithContent
+                        // 只对已经滑进卡片的那一段做透明度遮罩：靠卡片中间更透，靠右缘实心
+                        drawRect(
+                            brush = Brush.horizontalGradient(
+                                colorStops = arrayOf(
+                                    0f to Color.Black.copy(alpha = 0f),
+                                    0.5f to Color.Black.copy(alpha = 0.55f),
+                                    1f to Color.Black.copy(alpha = 1f),
+                                ),
+                                startX = 0f,
+                                endX = visibleWidth,
+                            ),
+                            topLeft = Offset.Zero,
+                            size = Size(visibleWidth, size.height),
+                            blendMode = BlendMode.DstIn,
+                        )
+                    }
+                    .background(t.bgFill),
+            ) {
+                Row(
+                    modifier = Modifier.matchParentSize(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SwipeAction(
+                        icon = RioluIcons.pin,
+                        label = if (item.pinned) "取消置顶" else "置顶",
+                        tint = t.textPrimary,
+                        onClick = { if (expanded) onPin() },
+                    )
+                    SwipeAction(
+                        icon = RioluIcons.edit,
+                        label = "重命名",
+                        tint = t.textPrimary,
+                        onClick = { if (expanded) onRename() },
+                    )
+                    SwipeAction(
+                        icon = RioluIcons.trash,
+                        label = "删除",
+                        tint = t.dangerColor,
+                        onClick = { if (expanded) onDelete() },
+                    )
+                }
+            }
         }
     }
 }
@@ -759,7 +762,7 @@ private val ConversationsHelp = HelpContent(
         ),
         HelpSection(
             heading = "左滑操作",
-            body = "在卡片上向左滑动会露出重命名、置顶与删除按钮；滑开后点一下卡片会先收起，再点一下才进入对话。打开一条时其余卡片会自动收起。",
+            body = "在卡片上向左滑动，操作画布会从右侧滑出来盖住卡片，卡片本身不会左右移动；画布靠左渐透、靠右不透明，露出置顶、重命名与删除。滑开后点一下卡片会先收起，再点一下才进入对话。打开一条时其余卡片会自动收起。",
         ),
         HelpSection(
             heading = "数据保存",
