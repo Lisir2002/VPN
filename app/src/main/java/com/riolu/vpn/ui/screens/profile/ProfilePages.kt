@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.riolu.vpn.ui.components.HelpContent
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluTopBar
@@ -44,11 +45,12 @@ internal enum class ProfilePage(val title: String) {
 internal fun ProfileSubPage(
     title: String,
     onBack: () -> Unit,
+    help: HelpContent? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         // 标题行留在滚动容器之外：二级页翻到底时返回键也在原位
-        RioluTopBar(title = title, onBack = onBack)
+        RioluTopBar(title = title, onBack = onBack, help = help)
         Column(
             modifier = Modifier
                 .weight(1f)

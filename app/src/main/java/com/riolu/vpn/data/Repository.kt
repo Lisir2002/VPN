@@ -96,6 +96,7 @@ class Repository(
     suspend fun refreshLineProbes() = account.refreshLineProbes()
     suspend fun switchLine(target: String) = account.switchLine(target)
     fun savedEmail(): String? = account.savedEmail()
+    fun enterGuest() = account.enterGuest()
 
     fun logout() {
         stopTrafficWatch()

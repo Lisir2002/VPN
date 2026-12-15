@@ -57,6 +57,9 @@ import com.riolu.vpn.data.Repository
 import com.riolu.vpn.core.model.Speed
 import com.riolu.vpn.core.model.VpnStatus
 import com.riolu.vpn.ui.components.ScreenHeaderHeight
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpIconButton
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.rememberVpnConnector
 import com.riolu.vpn.ui.stopVpn
@@ -146,18 +149,8 @@ fun NodeDetailScreen(
                     NodeTag(text = if (info?.online == true) "在线" else "离线")
                 }
             }
-            item(key = "usage") {
-                Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 24.dp)) {
-                    DetailSectionTitle(text = "使用说明")
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "连接后按节点倍率计费，4.5 倍的节点每传输 1 GB 会扣除 4.5 GB 套餐流量。测速结果是本机到节点的握手延迟，不代表实际带宽。",
-                        style = TextStyle(fontSize = 15.sp, color = t.textPrimary, lineHeight = 24.sp),
-                    )
-                }
-            }
             item(key = "info") {
-                Column(modifier = Modifier.padding(horizontal = 20.dp)) {
+                Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
                     DetailSectionTitle(text = "节点信息")
                     Spacer(modifier = Modifier.height(8.dp))
                     DetailInfoRow(label = "地区", value = info?.region ?: "其他")
@@ -191,6 +184,7 @@ fun NodeDetailScreen(
                 onClick = onBack,
             )
             Spacer(modifier = Modifier.weight(1f))
+            HelpIconButton(content = NodeDetailHelp)
             DarkIconButton(
                 icon = RioluIcons.share,
                 description = "复制节点名称",
@@ -656,3 +650,21 @@ private fun RateRow(icon: androidx.compose.ui.graphics.vector.ImageVector, label
         Text(text = value, style = TextStyle(fontSize = 12.sp, color = t.textPrimary))
     }
 }
+
+private val NodeDetailHelp = HelpContent(
+    title = "节点详情",
+    sections = listOf(
+        HelpSection(
+            heading = "计费倍率",
+            body = "连接后按节点倍率计费，4.5 倍的节点每传输 1 GB 会扣除 4.5 GB 套餐流量。",
+        ),
+        HelpSection(
+            heading = "测速结果",
+            body = "测速结果是本机到节点的握手延迟，不代表实际带宽；页面上的小柱状图记录本次停留期间测得的延迟变化。",
+        ),
+        HelpSection(
+            heading = "连接与切换",
+            body = "未连接时点连接到此节点即可发起连接；已连接时点切换到此节点会热切换，不中断当前隧道；连接当前节点时按钮变为断开。",
+        ),
+    ),
+)

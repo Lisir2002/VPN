@@ -33,6 +33,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.net.LineProbe
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpIconButton
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.RioluCard
 import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluTag
@@ -104,15 +107,10 @@ internal fun LineSheet(repo: Repository, onDismiss: () -> Unit) {
                     style = RioluType.captionLarge,
                     color = t.textSecondary,
                 )
+                HelpIconButton(content = LineHelp)
             }
-            Spacer(modifier = Modifier.height(RioluSpace.xs))
-            Text(
-                text = "门户有多条独立通道，全部故障时才需要手动干预。",
-                style = RioluType.caption,
-                color = t.textTertiary,
-            )
 
-            Spacer(modifier = Modifier.height(RioluSpace.sm))
+            Spacer(modifier = Modifier.height(RioluSpace.xs))
             RioluCard(modifier = Modifier.fillMaxWidth()) {
                 Column {
                     probes.forEachIndexed { index, probe ->
@@ -141,15 +139,23 @@ internal fun LineSheet(repo: Repository, onDismiss: () -> Unit) {
                 }
             }
 
-            Spacer(modifier = Modifier.height(RioluSpace.sm))
-            Text(
-                text = "切换线路等于换一个站点入口，本机需要重新过访问校验并重建登录，切换时请保持网络通畅。",
-                style = RioluType.footnote,
-                color = t.textTertiary,
-            )
         }
     }
 }
+
+private val LineHelp = HelpContent(
+    title = "线路",
+    sections = listOf(
+        HelpSection(
+            heading = "自动切换",
+            body = "门户有多条独立通道，应用会自动挑能连通的线路；全部故障时才需要手动干预。",
+        ),
+        HelpSection(
+            heading = "手动切换",
+            body = "切换线路等于换一个站点入口，本机需要重新过访问校验并重建登录，切换时请保持网络通畅。",
+        ),
+    ),
+)
 
 @Composable
 private fun LineRow(probe: LineProbe, switching: Boolean, onClick: () -> Unit) {

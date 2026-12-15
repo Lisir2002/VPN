@@ -30,6 +30,8 @@ import androidx.compose.ui.unit.sp
 import com.riolu.vpn.core.model.FlowRecord
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.core.model.trafficText
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.RioluCard
 import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluEmptyState
@@ -65,6 +67,8 @@ fun SubscriptionScreen(repo: Repository, onBack: (() -> Unit)? = null) {
         RioluTopBar(
             title = "使用",
             subtitle = if (records.isEmpty()) null else "${records.size} 条记录",
+            onBack = onBack,
+            help = UsageHelp,
         )
 
         LazyColumn(
@@ -152,3 +156,17 @@ private fun FlowRecordCard(record: FlowRecord, modifier: Modifier = Modifier) {
         }
     }
 }
+
+private val UsageHelp = HelpContent(
+    title = "使用与流量明细",
+    sections = listOf(
+        HelpSection(
+            heading = "流量明细",
+            body = "每条记录显示日期、上下行流量、倍率与合计，按节点倍率扣减套餐流量。",
+        ),
+        HelpSection(
+            heading = "数据来源",
+            body = "用量合计与明细来自门户，登录后自动同步；未登录或没有记录时显示为空。",
+        ),
+    ),
+)

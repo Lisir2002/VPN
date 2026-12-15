@@ -22,12 +22,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.riolu.vpn.BuildConfig
 import com.riolu.vpn.data.Repository
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluCard
 import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluInfoRow
-import com.riolu.vpn.ui.components.SectionTitle
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
@@ -66,7 +67,7 @@ internal fun KernelScreen(
         vm.refreshKernelStatus()
     }
 
-    ProfileSubPage(title = ProfilePage.Kernel.title, onBack = onBack) {
+    ProfileSubPage(title = ProfilePage.Kernel.title, onBack = onBack, help = KernelHelp) {
         RioluCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(horizontal = RioluSpace.md, vertical = RioluSpace.xs)) {
                 RioluInfoRow(label = "部署状态", value = kernelStatusText(kernelStatus))
@@ -124,15 +125,6 @@ internal fun KernelScreen(
             modifier = Modifier.fillMaxWidth(),
             style = RioluButtonStyle.Outline,
             enabled = !kernelChecking && !kernelDownloading,
-        )
-
-        Spacer(modifier = Modifier.height(RioluSpace.lg))
-        SectionTitle(text = "说明")
-        Spacer(modifier = Modifier.height(RioluSpace.xs))
-        Text(
-            text = "内核首次使用时从发布页下载，约 32 MB；下载会自动挑选能连通的线路，完成后校验完整性再解压。",
-            style = RioluType.footnote,
-            color = t.textTertiary,
         )
     }
 
@@ -266,3 +258,21 @@ private fun DownloadDialog(
         }
     }
 }
+
+private val KernelHelp = HelpContent(
+    title = "内核组件",
+    sections = listOf(
+        HelpSection(
+            heading = "安装与更新",
+            body = "内核首次使用时从发布页下载，约 32 MB；下载会自动挑选能连通的线路，完成后校验完整性再解压。",
+        ),
+        HelpSection(
+            heading = "校验失败",
+            body = "内核文件损坏或校验不通过时状态会显示校验失败，点重新下载即可覆盖修复。",
+        ),
+        HelpSection(
+            heading = "更新后重启",
+            body = "内核更新需要重启应用后生效，页面出现重启按钮时点一下即可。",
+        ),
+    ),
+)

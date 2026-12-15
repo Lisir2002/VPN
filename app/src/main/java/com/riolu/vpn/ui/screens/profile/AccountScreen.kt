@@ -32,6 +32,8 @@ import com.riolu.vpn.data.Repository
 import com.riolu.vpn.core.model.formatGb
 import com.riolu.vpn.core.model.toTrafficGb
 import com.riolu.vpn.core.model.trafficText
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluCard
@@ -51,6 +53,8 @@ import com.riolu.vpn.ui.theme.RioluType
 internal fun AccountScreen(
     repo: Repository,
     onBack: () -> Unit,
+    isGuest: Boolean = false,
+    onLogin: () -> Unit = {},
 ) {
     // T-Profile：3 处 collectAsState 聚合为单一 ProfileUiState，交互与视觉零变化
     val vm: ProfileViewModel = viewModel(factory = ProfileViewModel.factory(repo))
@@ -63,7 +67,28 @@ internal fun AccountScreen(
     val used = user?.usedGb.toTrafficGb()
     val total = user?.totalGb.toTrafficGb()
 
-    ProfileSubPage(title = ProfilePage.Account.title, onBack = onBack) {
+    ProfileSubPage(title = ProfilePage.Account.title, onBack = onBack, help = AccountHelp) {
+        if (isGuest) {
+            RioluCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(RioluSpace.md)) {
+                    Text(text = "未登录", style = RioluType.headline, color = t.textPrimary)
+                    Spacer(modifier = Modifier.height(RioluSpace.xs))
+                    Text(
+                        text = "登录后查看套餐余量与流量明细",
+                        style = RioluType.captionLarge,
+                        color = t.textSecondary,
+                    )
+                    Spacer(modifier = Modifier.height(RioluSpace.md))
+                    RioluButton(
+                        text = "登录账号",
+                        onClick = onLogin,
+                        modifier = Modifier.fillMaxWidth(),
+                        style = RioluButtonStyle.Primary,
+                    )
+                }
+            }
+            return@ProfileSubPage
+        }
         RioluCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(RioluSpace.md)) {
                 Text(
@@ -124,12 +149,6 @@ internal fun AccountScreen(
             modifier = Modifier.fillMaxWidth(),
             style = RioluButtonStyle.Primary,
         )
-        Spacer(modifier = Modifier.height(RioluSpace.sm))
-        Text(
-            text = "套餐与流量由门户下发，下拉刷新即重新拉取。",
-            style = RioluType.footnote,
-            color = t.textTertiary,
-        )
     }
 
     checkinResult?.let { message ->
@@ -172,3 +191,21 @@ private fun AccountResultDialog(message: String, onDismiss: () -> Unit) {
         }
     }
 }
+
+private val AccountHelp = HelpContent(
+    title = "账号与套餐",
+    sections = listOf(
+        HelpSection(
+            heading = "套餐与流量",
+            body = "套餐名称、到期时间、余额与已用流量由门户下发，刷新即重新拉取。",
+        ),
+        HelpSection(
+            heading = "每日签到",
+            body = "每日可签到一次，流量按门户规则发放。",
+        ),
+        HelpSection(
+            heading = "游客模式",
+            body = "未登录时只显示本地信息，登录后才能查看套餐、签到与流量明细。",
+        ),
+    ),
+)
