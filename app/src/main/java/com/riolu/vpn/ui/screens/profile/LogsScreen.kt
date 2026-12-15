@@ -15,12 +15,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -33,6 +35,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -46,7 +50,6 @@ import com.riolu.vpn.ui.components.HelpContent
 import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluEmptyState
-import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluTopBar
 import com.riolu.vpn.ui.components.rememberSearchState
 import com.riolu.vpn.ui.icons.RioluIcons
@@ -67,7 +70,8 @@ private enum class LogFilter(val label: String) {
 }
 
 /**
- * 运行日志：按级别筛选、关键词搜索、条目可展开堆栈，右上角刷新、复制、分享与清空。
+ * 运行日志：标题下方一行放刷新、复制、分享与清空，再下一行按级别筛选，条目可展开堆栈。
+ * 操作都从顶栏挪出来，标题与副标题才不会被挤成两三个字。
  */
 @Composable
 internal fun LogsScreen(onBack: () -> Unit) {
@@ -121,67 +125,72 @@ internal fun LogsScreen(onBack: () -> Unit) {
             help = LogsHelp,
             search = search,
             searchHint = "搜索日志内容或模块",
-            actions = {
-                RioluIconButton(
-                    icon = RioluIcons.refresh,
-                    contentDescription = "刷新",
-                    onClick = { reload() },
-                )
-                RioluIconButton(
-                    icon = RioluIcons.copy,
-                    contentDescription = "复制当前列表",
-                    onClick = {
-                        val text = visible.joinToString("\n") { entryText(it) }
-                        clipboard.setText(AnnotatedString(text))
-                        Toast.makeText(context, "已复制 ${visible.size} 条日志", Toast.LENGTH_SHORT).show()
-                    },
-                )
-                RioluIconButton(
-                    icon = RioluIcons.share,
-                    contentDescription = "分享导出",
-                    onClick = {
-                        val send = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, "RioluVPN 运行日志")
-                            putExtra(Intent.EXTRA_TEXT, visible.joinToString("\n") { entryText(it) })
-                        }
-                        runCatching { context.startActivity(Intent.createChooser(send, "分享日志")) }
-                    },
-                )
-            },
         )
 
+        // 操作行：四枚等宽胶囊，刷新、复制、分享作用于当前筛选结果，清空另作弱化处理
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = RioluSpace.sm),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LogFilter.entries.forEach { item ->
-                    FilterChip(
-                        label = "${item.label} ${counts[item] ?: 0}",
-                        selected = filter == item,
-                        onClick = { filter = item },
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = "清空",
-                style = RioluType.caption,
-                color = if (entries.isEmpty()) t.textDisabled else t.textSecondary,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(enabled = entries.isNotEmpty()) { confirmClear = true }
-                    .padding(horizontal = 10.dp, vertical = 10.dp),
+            LogAction(
+                icon = RioluIcons.refresh,
+                label = "刷新",
+                onClick = { reload() },
+                modifier = Modifier.weight(1f),
             )
+            LogAction(
+                icon = RioluIcons.copy,
+                label = "复制",
+                enabled = visible.isNotEmpty(),
+                onClick = {
+                    val text = visible.joinToString("\n") { entryText(it) }
+                    clipboard.setText(AnnotatedString(text))
+                    Toast.makeText(context, "已复制 ${visible.size} 条日志", Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.weight(1f),
+            )
+            LogAction(
+                icon = RioluIcons.share,
+                label = "分享",
+                enabled = visible.isNotEmpty(),
+                onClick = {
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "RioluVPN 运行日志")
+                        putExtra(Intent.EXTRA_TEXT, visible.joinToString("\n") { entryText(it) })
+                    }
+                    runCatching { context.startActivity(Intent.createChooser(send, "分享日志")) }
+                },
+                modifier = Modifier.weight(1f),
+            )
+            LogAction(
+                icon = RioluIcons.trash,
+                label = "清空",
+                enabled = entries.isNotEmpty(),
+                danger = true,
+                onClick = { confirmClear = true },
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = RioluSpace.sm)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LogFilter.entries.forEach { item ->
+                FilterChip(
+                    label = "${item.label} ${counts[item] ?: 0}",
+                    selected = filter == item,
+                    onClick = { filter = item },
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(RioluSpace.xs))
@@ -256,6 +265,60 @@ internal fun LogsScreen(onBack: () -> Unit) {
                 }
             },
         )
+    }
+}
+
+/**
+ * 操作行里的胶囊按钮：图标加文字，等宽排列，尺寸比筛选胶囊小一档。
+ * 「清空」传 danger 时去掉底色，只用危险色描出文字，与常规操作拉开距离。
+ */
+@Composable
+private fun LogAction(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    danger: Boolean = false,
+) {
+    val t = LocalTokens.current
+    val contentColor = when {
+        !enabled -> t.textDisabled
+        danger -> t.dangerColor
+        else -> t.textSecondary
+    }
+    Box(
+        modifier = modifier
+            .height(48.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp)
+                .clip(RoundedCornerShape(17.dp))
+                .background(if (danger) Color.Transparent else t.bgFill)
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+                text = label,
+                style = RioluType.captionLarge,
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
     }
 }
 
@@ -366,7 +429,7 @@ private val LogsHelp = HelpContent(
         ),
         HelpSection(
             heading = "筛选与展开",
-            body = "顶部胶囊按级别筛选，右上角放大镜可按关键词或模块搜索；带堆栈或附加信息的条目点击即可展开。",
+            body = "标题下方一行是刷新、复制、分享与清空，复制和分享只作用于当前筛选出来的条目；再下一行胶囊按级别筛选，右上角放大镜可按关键词或模块搜索，带堆栈或附加信息的条目点击即可展开。",
         ),
         HelpSection(
             heading = "保存与导出",
