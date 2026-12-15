@@ -1,6 +1,7 @@
 package com.riolu.vpn.net
 
-import com.riolu.vpn.data.NodeInfo
+import com.riolu.vpn.core.model.NodeInfo
+import com.riolu.vpn.core.model.PortalResult
 import com.riolu.vpn.log.RioluLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -21,6 +22,8 @@ import java.util.concurrent.TimeUnit
 sealed interface LoginOutcome {
     data object Success : LoginOutcome
     data class Failure(val message: String) : LoginOutcome
+    /** 网络层失败：IOException 时返回，不再伪装成业务失败 */
+    data object NetworkError : LoginOutcome
 }
 
 /** 门户接口失败：消息可以直接展示给用户 */
@@ -237,7 +240,7 @@ class PortalClient(
                 }
             } catch (error: IOException) {
                 RioluLogger.w("Portal", "登录请求异常：${error.message}")
-                LoginOutcome.Failure("网络异常，请检查网络后重试")
+                LoginOutcome.NetworkError
             }
         }
 
@@ -250,34 +253,47 @@ class PortalClient(
 
     fun savedEmail(): String? = store.get(KEY_EMAIL)
 
-    suspend fun sessionAlive(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun sessionAlive(): PortalResult<Boolean> = withContext(Dispatchers.IO) {
         try {
             val result = execute(getRequest("/dashboard"))
-            result.code == 200 && result.body.contains("var user")
+            if (result.code == 200 && result.body.contains("var user")) {
+                PortalResult.Ok(true)
+            } else {
+                // 200 无 "var user" 或 419 均为业务上会话已死，不是网络问题
+                PortalResult.Ok(false)
+            }
         } catch (error: IOException) {
             RioluLogger.w("Portal", "会话校验异常：${error.message}")
-            false
+            PortalResult.NetworkError("网络异常：${error.message}")
         }
     }
 
     /** 首页内容；未登录时会被重定向到登录页，这里只认真正的首页 */
-    suspend fun dashboardHtml(): String? = withContext(Dispatchers.IO) {
+    suspend fun dashboardHtml(): PortalResult<String> = withContext(Dispatchers.IO) {
         try {
             val result = execute(getRequest("/dashboard"))
-            result.body.takeIf { result.code == 200 && it.contains("var user") }
+            if (result.code == 200 && result.body.contains("var user")) {
+                PortalResult.Ok(result.body)
+            } else {
+                PortalResult.Denied("未登录或会话已失效（HTTP ${result.code}）")
+            }
         } catch (error: IOException) {
             RioluLogger.w("Portal", "读取首页失败：${error.message}")
-            null
+            PortalResult.NetworkError("网络异常：${error.message}")
         }
     }
 
-    suspend fun flowHtml(): String? = withContext(Dispatchers.IO) {
+    suspend fun flowHtml(): PortalResult<String> = withContext(Dispatchers.IO) {
         try {
             val result = execute(getRequest("/flow"))
-            result.body.takeIf { result.code == 200 && it.contains("<table") }
+            if (result.code == 200 && result.body.contains("<table")) {
+                PortalResult.Ok(result.body)
+            } else {
+                PortalResult.Denied("流量明细页异常（HTTP ${result.code}）")
+            }
         } catch (error: IOException) {
             RioluLogger.w("Portal", "读取流量明细失败：${error.message}")
-            null
+            PortalResult.NetworkError("网络异常：${error.message}")
         }
     }
 

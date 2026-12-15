@@ -1,0 +1,352 @@
+package com.riolu.vpn.data
+
+import android.content.Context
+import com.riolu.vpn.core.model.NodeInfo
+import com.riolu.vpn.core.model.TestProgress
+import com.riolu.vpn.log.Diagnostics
+import com.riolu.vpn.log.RioluLogger
+import com.riolu.vpn.net.PortalClient
+import com.riolu.vpn.net.SubscriptionParser
+import com.riolu.vpn.vpn.CoreApi
+import com.riolu.vpn.vpn.CoreManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+
+/**
+ * 节点域仓储：节点列表 / 收藏 / 测速 / 端点 / 选优 / 自动测速。
+ *
+ * 与账号域仅在「订阅同步 → 刷新节点」一处衔接；
+ * UI 反馈（notice/lastError/busy）经 facade 注入的同一引用上报。
+ */
+class NodeRepository(
+    private val context: Context,
+    private val portal: PortalClient,
+    private val coreApi: CoreApi,
+    private val notice: MutableStateFlow<String?>,
+    private val lastError: MutableStateFlow<String?>,
+    private val busy: MutableStateFlow<Boolean>,
+) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val favoritePrefs = context.getSharedPreferences("riolu_favorites", Context.MODE_PRIVATE)
+
+    /** 冷启动快照：节点先拿上次的顶上，站点校验在后台慢慢跑 */
+    private val cachePrefs = context.getSharedPreferences("riolu_cache", Context.MODE_PRIVATE)
+
+    val nodes = MutableStateFlow<List<NodeInfo>>(emptyList())
+    val delays = MutableStateFlow<Map<String, Int>>(emptyMap())
+
+    /** 测速超时的节点：列表上标红，与「还没测过」的灰状态区分开 */
+    val timeouts = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+
+    /** 正在测速的节点，卡片上转圈而不是把延迟清空 */
+    val measuringNames = MutableStateFlow<Set<String>>(emptySet())
+
+    /** 全量测速的进度，非空表示正在测：done 为已测完的节点数，total 为总数 */
+    val testProgress = MutableStateFlow<TestProgress?>(null)
+    val selected = MutableStateFlow<String?>(null)
+    val favorites = MutableStateFlow(loadFavorites())
+    val testing = MutableStateFlow(false)
+
+    /** 本机订阅配置的最后写入时间，0 表示还没拉过订阅 */
+    val subscribedAt = MutableStateFlow(0L)
+
+    private var endpoints: Map<String, SubscriptionParser.Endpoint> = emptyMap()
+    private var autoTestJob: Job? = null
+
+    init {
+        refreshSubscribedAt()
+        restoreNodesCache()
+    }
+
+    /** 把上次看到的节点读回内存，界面可以先显示内容再等刷新 */
+    fun restoreNodesCache() {
+        cachePrefs.getString(KEY_NODES, null)?.let { raw ->
+            runCatching {
+                val array = JSONArray(raw)
+                val list = buildList {
+                    for (index in 0 until array.length()) {
+                        val item = array.getJSONObject(index)
+                        add(
+                            NodeInfo(
+                                id = item.optLong("id"),
+                                type = item.optString("type"),
+                                name = item.optString("name"),
+                                rate = item.optString("rate"),
+                                online = item.optBoolean("online"),
+                            )
+                        )
+                    }
+                }
+                if (list.isNotEmpty()) nodes.value = list
+            }.onFailure { RioluLogger.w("Repository", "节点快照读取失败：${it.message}") }
+        }
+    }
+
+    private fun saveNodesCache(list: List<NodeInfo>) {
+        val array = JSONArray()
+        list.forEach { node ->
+            array.put(
+                JSONObject()
+                    .put("id", node.id)
+                    .put("type", node.type)
+                    .put("name", node.name)
+                    .put("rate", node.rate)
+                    .put("online", node.online)
+            )
+        }
+        cachePrefs.edit().putString(KEY_NODES, array.toString()).apply()
+    }
+
+    suspend fun refreshNodes(): Boolean = try {
+        val list = portal.nodes().filterNot { isNoticeNode(it.name) }
+        nodes.value = list
+        lastError.value = null
+        saveNodesCache(list)
+        RioluLogger.i("Repository", "节点读取成功：${list.size} 个")
+        // 名称里可能只有旗帜或不可见字符，列表会显示成空白；这类节点单独记下来便于排查
+        val nameless = list.filter { it.displayName.length <= 2 }
+        if (nameless.isNotEmpty()) {
+            RioluLogger.w(
+                "Repository",
+                "名称异常节点：" + nameless.joinToString { "${it.id}=${it.name}" },
+            )
+        }
+        true
+    } catch (error: Exception) {
+        report("节点读取失败：${error.message}")
+        RioluLogger.e("Repository", "节点读取失败", error)
+        false
+    }
+
+    /**
+     * 重新拉取订阅并同步节点列表。
+     *
+     * 已建立的隧道不会被打断：新配置只对下一次连接生效，
+     * 正在用的时候更新订阅不应该让用户掉线。
+     */
+    suspend fun updateSubscription(): Boolean {
+        if (busy.value) return false
+        busy.value = true
+        return try {
+            val pulled = CoreManager.pullSubscription(context, portal)
+            if (pulled) {
+                endpoints = emptyMap()
+                delays.value = emptyMap()
+                refreshSubscribedAt()
+                refreshNodes()
+                if (CoreManager.running()) {
+                    notice.value = "订阅已更新，重新连接后生效"
+                }
+            } else {
+                report("订阅拉取失败")
+            }
+            pulled
+        } finally {
+            busy.value = false
+        }
+    }
+
+    /** 订阅文件写入时间，作为「上次更新」的显示依据 */
+    fun refreshSubscribedAt() {
+        val file = CoreManager.configFile(context)
+        subscribedAt.value = if (file.exists()) file.lastModified() else 0L
+    }
+
+    /** 单个节点延迟：TCP 握手耗时，单位毫秒；失败记为超时，不保留旧值 */
+    suspend fun measure(name: String) {
+        if (name in measuringNames.value) return
+        measuringNames.value = measuringNames.value + name
+        try {
+            val endpoint = loadEndpoints()[name] ?: return
+            val value = withContext(Dispatchers.IO) { handshakeDelay(endpoint) }
+            if (value != null) {
+                delays.value = delays.value + (name to value)
+                timeouts.value = timeouts.value + (name to false)
+            } else {
+                timeouts.value = timeouts.value + (name to true)
+            }
+        } finally {
+            measuringNames.value = measuringNames.value - name
+        }
+    }
+
+    suspend fun measureAll() {
+        if (testing.value) return
+        testing.value = true
+        try {
+            val map = loadEndpoints()
+            val targets = nodes.value.mapNotNull { map[it.name] }
+            if (targets.isEmpty()) {
+                report("本地没有订阅配置，无法测速")
+                return
+            }
+            measuringNames.value = targets.map { it.name }.toSet()
+            testProgress.value = TestProgress(done = 0, total = targets.size)
+            targets.chunked(6).forEach { chunk ->
+                val results = chunk.map { endpoint ->
+                    scope.async(Dispatchers.IO) { endpoint.name to handshakeDelay(endpoint) }
+                }.awaitAll()
+                val ok = results.filter { it.second != null }
+                    .associate { it.first to it.second!! }
+                val failed = results.filter { it.second == null }
+                    .map { it.first }
+                if (ok.isNotEmpty()) delays.value = delays.value + ok
+                if (failed.isNotEmpty()) {
+                    timeouts.value = timeouts.value + failed.associateWith { true }
+                }
+                if (ok.isNotEmpty()) {
+                    timeouts.value = timeouts.value + ok.keys.associateWith { false }
+                }
+                measuringNames.value = measuringNames.value - chunk.map { it.name }.toSet()
+                testProgress.value = testProgress.value?.let { it.copy(done = it.done + chunk.size) }
+            }
+        } finally {
+            measuringNames.value = emptySet()
+            testProgress.value = null
+            testing.value = false
+        }
+    }
+
+    suspend fun selectNode(name: String) {
+        selected.value = name
+        if (CoreManager.running()) {
+            coreApi.select(CoreManager.GROUP, name)
+        }
+    }
+
+    /**
+     * 还没有指定节点时的选线：先全量测速，再取延迟最低且没有超时的那一个。
+     *
+     * 每次都重新测，网络状况随时会变，复用旧结果容易挑到已经不快的节点；
+     * 全部测速都失败时退回列表首个节点，由连接流程去暴露实际不可用。
+     */
+    suspend fun pickBestNode(): String? {
+        val candidates = nodes.value
+        if (candidates.isEmpty()) return null
+        measureAll()
+        val best = candidates
+            .filter { timeouts.value[it.name] != true }
+            .mapNotNull { node -> delays.value[node.name]?.let { node to it } }
+            .minByOrNull { it.second }
+            ?.first
+        val picked = best ?: candidates.first()
+        RioluLogger.i("Repository", "未指定节点，测速后选中 ${picked.displayName}")
+        return picked.name
+    }
+
+    fun markSelected(name: String) {
+        selected.value = name
+    }
+
+    fun toggleFavorite(name: String) {
+        val next = favorites.value.toMutableSet().apply {
+            if (!add(name)) remove(name)
+        }
+        favorites.value = next
+        favoritePrefs.edit().putStringSet(KEY_FAVORITES, next).apply()
+    }
+
+    /**
+     * 连接期间持续测当前节点：连上先测一次，之后每十秒一次。
+     * 隧道已建立时走内核的延迟接口，测到的是经过节点的真实延迟；
+     * 内核接口不可用时退回直接对节点服务器做握手测量。
+     */
+    fun startAutoTest(node: String) {
+        autoTestJob?.cancel()
+        autoTestJob = scope.launch {
+            while (isActive) {
+                val target = selected.value?.takeIf { it.isNotBlank() } ?: node
+                if (target.isNotBlank()) measureCurrent(target)
+                delay(AUTO_TEST_INTERVAL_MILLIS)
+            }
+        }
+    }
+
+    fun stopAutoTest() {
+        autoTestJob?.cancel()
+        autoTestJob = null
+    }
+
+    suspend fun measureCurrent(name: String) {
+        val value = coreApi.delay(name)
+            ?: withContext(Dispatchers.IO) { loadEndpoints()[name]?.let { handshakeDelay(it) } }
+            ?: return
+        delays.value = delays.value + (name to value)
+        // 当前节点能测通，说明之前记下的超时已经失效
+        if (timeouts.value[name] == true) timeouts.value = timeouts.value + (name to false)
+    }
+
+    /** 退出登录时清节点侧会话态；收藏是用户本地偏好，保留 */
+    fun clearOnLogout() {
+        nodes.value = emptyList()
+        delays.value = emptyMap()
+        selected.value = null
+        subscribedAt.value = 0L
+        stopAutoTest()
+    }
+
+    private suspend fun loadEndpoints(): Map<String, SubscriptionParser.Endpoint> {
+        if (endpoints.isNotEmpty()) return endpoints
+        val file = CoreManager.configFile(context)
+        if (!file.exists() && !CoreManager.pullSubscription(context, portal)) {
+            report("订阅拉取失败，无法测速")
+            return emptyMap()
+        }
+        val parsed = runCatching { SubscriptionParser.endpoints(file.readText()) }
+            .onFailure { report("订阅解析失败：${it.message}") }
+            .getOrDefault(emptyList())
+        endpoints = parsed.associateBy { it.name }
+        return endpoints
+    }
+
+    private fun handshakeDelay(endpoint: SubscriptionParser.Endpoint): Int? = runCatching {
+        // 先解析域名，测到的就只剩握手本身
+        val address = InetAddress.getByName(endpoint.server)
+        val socket = Socket()
+        try {
+            val start = System.nanoTime()
+            socket.connect(InetSocketAddress(address, endpoint.port), HANDSHAKE_TIMEOUT_MILLIS)
+            ((System.nanoTime() - start) / 1_000_000L).toInt()
+        } finally {
+            runCatching { socket.close() }
+        }
+    }.getOrNull()
+
+    private fun report(message: String) {
+        lastError.value = message
+        Diagnostics.note("portal", message)
+    }
+
+    private fun loadFavorites(): Set<String> =
+        favoritePrefs.getStringSet(KEY_FAVORITES, emptySet()).orEmpty()
+
+    /**
+     * 订阅里有三条 vmess 记录是站点公告（客服邮箱、官网地址、支持范围），
+     * 它们指向同一个占位服务器，不能当节点用。
+     * 真实节点的名字里也会带「官网https」，所以只按开头与邮箱特征识别。
+     */
+    private fun isNoticeNode(name: String): Boolean =
+        name.contains("@") || name.startsWith("官网") || name.startsWith("支持AI")
+
+    private companion object {
+        const val KEY_NODES = "nodes"
+        const val KEY_FAVORITES = "favorites"
+        const val HANDSHAKE_TIMEOUT_MILLIS = 3000
+        const val AUTO_TEST_INTERVAL_MILLIS = 10_000L
+    }
+}

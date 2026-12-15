@@ -28,9 +28,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.riolu.vpn.R
 import com.riolu.vpn.data.Repository
-import com.riolu.vpn.data.formatGb
-import com.riolu.vpn.data.toTrafficGb
-import com.riolu.vpn.data.trafficText
+import com.riolu.vpn.core.model.formatGb
+import com.riolu.vpn.core.model.toTrafficGb
+import com.riolu.vpn.core.model.trafficText
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluCard

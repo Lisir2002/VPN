@@ -1,7 +1,6 @@
-package com.riolu.vpn.data
+package com.riolu.vpn.log
 
 import android.content.Context
-import com.riolu.vpn.log.RioluLogger
 
 /**
  * 旧诊断入口：保留调用点不变，实际转发到全局日志门面。

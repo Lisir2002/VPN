@@ -66,15 +66,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.riolu.vpn.data.NodeInfo
+import com.riolu.vpn.core.model.NodeInfo
 import com.riolu.vpn.data.Repository
-import com.riolu.vpn.data.VpnStatus
+import com.riolu.vpn.core.model.VpnStatus
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.switchVpnNode
 import com.riolu.vpn.ui.theme.ColorTokens
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.progressColor
-import com.riolu.vpn.vpn.RioluVpnService
+import com.riolu.vpn.core.tunnel.TunnelStateHolder
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -129,7 +129,7 @@ fun NodesScreen(
     val selected by repo.selected.collectAsState()
     val testing by repo.testing.collectAsState()
     val lastError by repo.lastError.collectAsState()
-    val status by RioluVpnService.statusFlow.collectAsState()
+    val status by TunnelStateHolder.status.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 

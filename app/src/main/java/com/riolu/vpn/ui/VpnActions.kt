@@ -1,6 +1,6 @@
 package com.riolu.vpn.ui
 
-import com.riolu.vpn.data.formatBytes
+import com.riolu.vpn.core.model.formatBytes
 
 import android.content.Context
 import android.content.Intent
