@@ -62,6 +62,9 @@ jobs:
             echo "keyPassword=$KEY_PASSWORD"
           } > keystore.properties
 
+      - name: 运行单元测试
+        run: ./gradlew :app:testDebugUnitTest
+
       - name: 构建正式包
         run: ./gradlew :app:assembleRelease
 

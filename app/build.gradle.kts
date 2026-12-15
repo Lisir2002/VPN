@@ -94,7 +94,17 @@ dependencies {
     implementation("dev.chrisbanes.haze:haze:2.2.0")
     implementation("dev.chrisbanes.haze:haze-glass:2.2.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // 清单验签：Ed25519。java.security 原生 Ed25519 要 API 33+（minSdk 26 不够），
+    // 用 BouncyCastle 纯 Java 实现，见 ManifestVerifier
+    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     // mihomo 内核：gomobile 编译出的 arm64-v8a 库
     implementation(files("libs/mihomo.aar"))
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // —— 单元测试（JVM）——
+    testImplementation("junit:junit:4.13.2")
+    // AppRelease 的清单解析用 org.json，JVM 单测没有 Android 平台实现，补一个真实现
+    testImplementation("org.json:json:20240303")
+    // 协程测试调度器，供涉及 suspend 的用例使用
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
 }

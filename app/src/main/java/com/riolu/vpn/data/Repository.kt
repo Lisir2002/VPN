@@ -721,12 +721,12 @@ class Repository(
                     return
                 }
             }
-            notice.value = "已切换到$name，会话需要重新登录"
+            notice.value = "已切换到${name}，会话需要重新登录"
             auth.value = AuthState.LoggedOut
         } catch (error: Exception) {
             // 网络 IO 边界：切线失败不崩，保留提示与当前登录态
             RioluLogger.w("Repository", "切换线路异常", error)
-            notice.value = "已切换到$name，网络异常请稍后重试"
+            notice.value = "已切换到${name}，网络异常请稍后重试"
         } finally {
             busy.value = false
         }

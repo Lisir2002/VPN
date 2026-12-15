@@ -17,3 +17,9 @@
 # 协程：保留调度器工厂与异常处理器的类名，供运行时按名查找
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
 -keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
+
+# 调试日志剥离：release 混淆时移除 android.util.Log.d / Log.v 调用，只留 WARN 及以上
+-assumenosideeffects class android.util.Log {
+    public static int d(...);
+    public static int v(...);
+}

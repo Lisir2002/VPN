@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -340,10 +341,23 @@ class PortalClient(
     /**
      * 拉取订阅。订阅服务只认 Clash 风格的 User-Agent，
      * 默认 UA 会返回 403 与 PLEASE CHANGE CLIENT。
+     *
+     * 订阅地址取自门户页面，属于外部输入：只放行 https 且 host 在
+     * 门户线路域名白名单内的地址，其余一律按失败返回，防止被篡改的
+     * 页面把客户端引去任意站点。
      */
     suspend fun subscriptionYaml(url: String): String? = withContext(Dispatchers.IO) {
+        val parsed = url.toHttpUrlOrNull()
+        if (parsed == null || !parsed.isHttps || parsed.host !in ALLOWED_SUBSCRIPTION_HOSTS) {
+            // 订阅地址带凭据参数，只记 scheme/host，不落完整 URL
+            RioluLogger.w(
+                "Portal",
+                "订阅地址校验未通过，已拒绝：scheme=${parsed?.scheme ?: "?"} host=${parsed?.host ?: "?"}",
+            )
+            return@withContext null
+        }
         val request = Request.Builder()
-            .url(url)
+            .url(parsed)
             .header("User-Agent", CLASH_USER_AGENT)
             .get()
             .build()
@@ -403,6 +417,9 @@ class PortalClient(
             PortalLine("https://app.rioluiii.link", "Cloudflare 备用通道"),
             PortalLine("https://portal.riolu00.link", "直连通道"),
         )
+        /** 订阅地址白名单：取自门户线路 base 的域名，其余一律拒绝 */
+        val ALLOWED_SUBSCRIPTION_HOSTS: Set<String> =
+            LINES.mapNotNull { it.base.toHttpUrlOrNull()?.host }.toSet()
         const val KEY_LINE = "portal_line"
         const val CLASH_USER_AGENT = "clash-verge/v2.5.1"
         const val KEY_EMAIL = "portal_email"

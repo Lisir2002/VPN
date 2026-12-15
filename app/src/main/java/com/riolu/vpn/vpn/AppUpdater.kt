@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit
  *
  * 两个地址都在 github.com 域名下，直连不通时可以整段交给镜像代理，
  * 不依赖接口调用配额。
+ * 清单原文与旁路签名（<清单 URL>.sig）同线路下载，内置公钥验签通过才解析。
  */
 object AppUpdater {
 
@@ -52,7 +53,9 @@ object AppUpdater {
         // 刚发的版本清单可能还在上传，旧清单里也就没有这个版本，不能只看第一份
         var best: List<AppRelease>? = null
         for ((tag, _) in entries.take(6)) {
-            val parsed = runCatching { fetchManifest(tag) }.getOrNull() ?: continue
+            val parsed = runCatching { fetchManifest(tag) }
+                .onFailure { error -> RioluLogger.w(TAG, "版本清单不可用：${tag}，${error.message}") }
+                .getOrNull() ?: continue
             val head = parsed.first().version
             val known = best?.first()?.version
             if (known == null || AppRelease.compareVersions(head, known) > 0) best = parsed
@@ -91,10 +94,46 @@ object AppUpdater {
     }
 
     private suspend fun fetchManifest(tag: String): List<AppRelease> {
-        val body = get(manifestUrl(tag))
+        val body = getVerified(manifestUrl(tag))
         val list = AppRelease.parseManifest(body)
         if (list.isEmpty()) throw IOException("清单里没有版本")
         return list
+    }
+
+    /**
+     * 同线路下载清单原文与旁路签名（<URL>.sig），验签通过才返回原文。
+     * 验签不过视为该线路内容不可信，换下一条；全部线路失败则抛出最后的原因。
+     */
+    private suspend fun getVerified(url: String): String {
+        var failure: Throwable = IOException("无法连接发布页")
+        for (source in GithubMirror.ordered(KernelManifest.candidates(url))) {
+            val result = runCatching {
+                val raw = download(source, "版本清单")
+                val sigText = download("$source.sig", "版本清单签名").toString(Charsets.UTF_8)
+                if (!ManifestVerifier.verify(raw, sigText)) {
+                    RioluLogger.w(TAG, "版本清单验签失败，拒绝使用：${GithubMirror.label(source)}")
+                    throw IOException("版本清单验签失败，已拒绝使用")
+                }
+                String(raw, Charsets.UTF_8)
+            }
+            result.onSuccess { return it }
+            failure = result.exceptionOrNull() ?: failure
+            RioluLogger.w(TAG, "线路失败：${GithubMirror.label(source)}，${failure.message}")
+        }
+        throw IOException(failure.message ?: "连不上发布页，请稍后重试")
+    }
+
+    /** 下载原始字节；HTTP 非 2xx 或空响应都算失败 */
+    private fun download(url: String, label: String): ByteArray {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "RioluVPN-Updater")
+            .get()
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw IOException("${label}返回 HTTP ${response.code}")
+            return response.body?.bytes() ?: throw IOException("${label}为空")
+        }
     }
 
     /** 逐条线路取文本，全部失败时抛出最后一条的原因 */

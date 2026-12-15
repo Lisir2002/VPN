@@ -75,7 +75,7 @@ object AppRouting {
                     list.forEach { pkg ->
                         runCatching { builder.addAllowedApplication(pkg) }
                             .onFailure {
-                                RioluLogger.w(TAG, "跳过无法代理的应用 $pkg：${it.message}")
+                                RioluLogger.w(TAG, "跳过无法代理的应用 ${pkg}：${it.message}")
                             }
                     }
                 }
@@ -85,7 +85,7 @@ object AppRouting {
                 (denied(context) + self).forEach { pkg ->
                     runCatching { builder.addDisallowedApplication(pkg) }
                         .onFailure {
-                            RioluLogger.w(TAG, "跳过无法排除的应用 $pkg：${it.message}")
+                            RioluLogger.w(TAG, "跳过无法排除的应用 ${pkg}：${it.message}")
                         }
                 }
             }

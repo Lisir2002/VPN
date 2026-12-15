@@ -1,5 +1,6 @@
 package com.riolu.vpn.ui.screens.profile
 
+import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,7 +24,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.riolu.vpn.log.RioluLogger
-import com.riolu.vpn.system.AppPermissions
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluTopBar
@@ -35,7 +35,7 @@ import com.riolu.vpn.ui.theme.dangerColor
 import com.riolu.vpn.ui.theme.warningColor
 
 /**
- * 运行日志：整页里一屏可滚的行列表，级别着色，右上角可刷新与复制。
+ * 运行日志：整页里一屏可滚的行列表，级别着色，右上角可刷新、复制与分享导出。
  */
 @Composable
 internal fun LogsScreen(onBack: () -> Unit) {
@@ -44,7 +44,6 @@ internal fun LogsScreen(onBack: () -> Unit) {
     val clipboard = LocalClipboardManager.current
     var snapshot by remember { mutableStateOf(RioluLogger.tailLines(LOG_PAGE_LIMIT)) }
     val path = RioluLogger.currentStore()?.currentDir()?.absolutePath ?: "应用专属目录"
-    val publicDir = !AppPermissions.needsAllFilesAccess()
 
     Column(modifier = Modifier.fillMaxSize()) {
         RioluTopBar(
@@ -61,12 +60,24 @@ internal fun LogsScreen(onBack: () -> Unit) {
                     contentDescription = "复制全部",
                     onClick = { clipboard.setText(AnnotatedString(snapshot.joinToString("\n"))) },
                 )
+                RioluIconButton(
+                    icon = RioluIcons.share,
+                    contentDescription = "分享导出",
+                    onClick = {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "RioluVPN 运行日志")
+                            putExtra(Intent.EXTRA_TEXT, snapshot.joinToString("\n"))
+                        }
+                        runCatching { context.startActivity(Intent.createChooser(send, "分享日志")) }
+                    },
+                )
             },
         )
 
         Column(modifier = Modifier.padding(horizontal = RioluSpace.sm)) {
             Text(
-                text = if (publicDir) "存储已授权，日志可在文件管理器的 RioluVPN/logs 下找到" else "存储未授权，日志保存在应用专属目录",
+                text = "日志保存在应用专属目录，可通过分享导出",
                 style = RioluType.caption,
                 color = t.textSecondary,
             )

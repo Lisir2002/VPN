@@ -19,6 +19,9 @@ keystore.properties
 *.jks
 *.keystore
 
+# 清单签名私钥（scripts/sign-manifest.py 生成）：公钥编译进 App，私钥只留发布机
+keys/
+
 # 原始素材：字体与内核本体体积大，仓库里只保留已裁剪的子集与发布页上的压缩包
 fonts-original/
 kernel-original/
