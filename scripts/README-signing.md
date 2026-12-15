@@ -36,7 +36,8 @@ python3 scripts/sign-manifest.py sign kernel.json fonts/fonts.json
 
 - 默认使用 `keys/manifest_ed25519.pem`，可用 `--key <私钥.pem>` 指定其他私钥。
 - 每个清单旁生成 `<清单名>.sig`：base64 单行的 64 字节 Ed25519 签名。
-- `version.json` 挂在发布资产目录里，发版时同样处理：
+- `version.json` 由发布流程（CI）在发版时生成到发布资产目录，不入库，
+  发版时对它签名即可：
   `python3 scripts/sign-manifest.py sign /path/to/release-assets/version.json`。
 
 ## 发布时必须同时上传 .sig
@@ -55,15 +56,17 @@ python3 scripts/sign-manifest.py sign kernel.json fonts/fonts.json
 python3 scripts/sign-manifest.py verify keys/manifest_ed25519.pub kernel.json kernel.json.sig
 ```
 
-## 公钥替换（发布前必做）
+## 公钥状态与密钥轮换
 
-`app/src/main/java/com/riolu/vpn/vpn/ManifestVerifier.kt` 里的
-`MANIFEST_PUBLIC_KEY_BASE64` 当前是**演示密钥**（对应 `keys/` 里的演示私钥，
-仅用于联调）。正式发布前：
+**2026-12-15 已生成正式密钥并替换 App 公钥**：`ManifestVerifier.kt` 的
+`MANIFEST_PUBLIC_KEY_BASE64` 现为正式发布公钥（私钥只留发布机，`keys/` 不入库），
+仓库内清单的 `.sig` 已用正式私钥重签。日常发布无需再动公钥。
 
-1. `generate-key` 生成正式密钥对，私钥离线妥善保管；
+只有**轮换密钥**（私钥泄露、合规换钥等）时才替换公钥：
+
+1. `generate-key` 生成新密钥对（先移走旧私钥），私钥离线妥善保管；
 2. 把脚本打印的常量替换进 `MANIFEST_PUBLIC_KEY_BASE64`；
-3. 用正式私钥重签全部清单并随包上传 `.sig`；
+3. 用新私钥重签全部清单（含发版时的 `version.json`）并随包上传 `.sig`；
 4. `git status` 确认没有 `keys/` 或任何私钥文件出现在变更里。
 
 ## 客户端行为
