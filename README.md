@@ -108,6 +108,8 @@ Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CH
 ## 设计约定
 
 - 顶栏统一使用 `ui/components/RioluTopBar.kt`，状态栏留白由组件负责，页面不再叠加 `statusBarsPadding`
+- 顶栏标题只放文字，不放图标前缀；左右图标按钮统一 48dp 触控区 + 24dp 图标，图标边缘与 20dp 内容边距对齐
+- 图标一律使用 `RioluIcons` 自绘线性图标，不使用 emoji 或字符符号（如 `↑`/`↓`、`›`）充当图标；节点名里的国旗 emoji 只作解析匹配键，不在界面显示
 - 页面说明统一走顶栏的 `help` 参数（`HelpContent` / `HelpIconButton`），页面正文不再堆长段解释
 - 搜索挂在顶栏：页面持有 `rememberSearchState()`，交给自己与顶栏共用
 - 登录态共四种：检查中、未登录、游客与已登录；游客模式只开放本地功能，账号与订阅相关入口会引导登录

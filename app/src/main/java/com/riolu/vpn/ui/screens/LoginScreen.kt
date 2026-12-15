@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -23,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.ui.components.HelpContent
@@ -34,6 +34,7 @@ import com.riolu.vpn.ui.components.RioluCheckbox
 import com.riolu.vpn.ui.components.RioluErrorBanner
 import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluTextField
+import com.riolu.vpn.ui.components.TopBarIconOverhang
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluSpace
@@ -62,75 +63,89 @@ fun LoginScreen(
             .fillMaxSize()
             .background(t.bgBase)
             .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = RioluSpace.md, vertical = RioluSpace.xl),
+            .verticalScroll(rememberScrollState()),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        // 与全局顶栏同一边距：48dp 图标按钮压在收窄后的行留白上，图标边缘对齐正文
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = RioluSpace.md - TopBarIconOverhang,
+                    end = RioluSpace.md - TopBarIconOverhang,
+                    top = RioluSpace.xl,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             if (onBack != null) {
                 RioluIconButton(
                     icon = RioluIcons.back,
                     contentDescription = "返回",
                     onClick = onBack,
                 )
-                Spacer(modifier = Modifier.width(RioluSpace.xs))
             }
             Text(
                 text = "精灵VPN",
                 style = RioluType.display,
                 color = t.textPrimary,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = if (onBack == null) TopBarIconOverhang else 0.dp),
             )
             HelpIconButton(content = LoginHelp)
         }
 
-        Spacer(modifier = Modifier.height(RioluSpace.xl))
-
-        RioluTextField(
-            value = email,
-            onValueChange = { email = it },
-            placeholder = "邮箱",
-            keyboardType = KeyboardType.Email,
-        )
-        Spacer(modifier = Modifier.height(RioluSpace.sm))
-        RioluTextField(
-            value = password,
-            onValueChange = { password = it },
-            placeholder = "密码",
-            keyboardType = KeyboardType.Password,
-            visualTransformation = PasswordVisualTransformation(),
-        )
-        Spacer(modifier = Modifier.height(RioluSpace.xs))
-        RioluCheckbox(
-            checked = rememberMe,
-            onCheckedChange = { rememberMe = it },
-            label = "记住账号，下次自动登录",
-        )
-
-        error?.let { message ->
-            Spacer(modifier = Modifier.height(RioluSpace.sm))
-            RioluErrorBanner(text = message)
-        }
-
-        Spacer(modifier = Modifier.height(RioluSpace.lg))
-
-        RioluButton(
-            text = if (busy) "正在连接站点" else "登录",
-            onClick = {
-                vm.login(email.trim(), password, rememberMe) { message -> error = message }
-            },
-            modifier = Modifier.fillMaxWidth(),
-            enabled = !busy && email.isNotBlank() && password.isNotEmpty(),
-        )
-
-        if (onGuest != null) {
-            Spacer(modifier = Modifier.height(RioluSpace.sm))
-            RioluButton(
-                text = "暂不登录，先进入应用",
-                onClick = onGuest,
-                modifier = Modifier.fillMaxWidth(),
-                style = RioluButtonStyle.Outline,
-                enabled = !busy,
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = RioluSpace.md, vertical = RioluSpace.xl),
+        ) {
+            RioluTextField(
+                value = email,
+                onValueChange = { email = it },
+                placeholder = "邮箱",
+                keyboardType = KeyboardType.Email,
             )
+            Spacer(modifier = Modifier.height(RioluSpace.sm))
+            RioluTextField(
+                value = password,
+                onValueChange = { password = it },
+                placeholder = "密码",
+                keyboardType = KeyboardType.Password,
+                visualTransformation = PasswordVisualTransformation(),
+            )
+            Spacer(modifier = Modifier.height(RioluSpace.xs))
+            RioluCheckbox(
+                checked = rememberMe,
+                onCheckedChange = { rememberMe = it },
+                label = "记住账号，下次自动登录",
+            )
+
+            error?.let { message ->
+                Spacer(modifier = Modifier.height(RioluSpace.sm))
+                RioluErrorBanner(text = message)
+            }
+
+            Spacer(modifier = Modifier.height(RioluSpace.lg))
+
+            RioluButton(
+                text = if (busy) "正在连接站点" else "登录",
+                onClick = {
+                    vm.login(email.trim(), password, rememberMe) { message -> error = message }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !busy && email.isNotBlank() && password.isNotEmpty(),
+            )
+
+            if (onGuest != null) {
+                Spacer(modifier = Modifier.height(RioluSpace.sm))
+                RioluButton(
+                    text = "暂不登录，先进入应用",
+                    onClick = onGuest,
+                    modifier = Modifier.fillMaxWidth(),
+                    style = RioluButtonStyle.Outline,
+                    enabled = !busy,
+                )
+            }
         }
     }
 }

@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -184,11 +186,19 @@ fun ProfileScreen(
                             color = t.textPrimary,
                             modifier = Modifier.weight(1f),
                         )
-                        Text(
-                            text = if (isGuest) "登录 ›" else "查看 ›",
-                            style = RioluType.captionLarge,
-                            color = t.textTertiary,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = if (isGuest) "登录" else "查看",
+                                style = RioluType.captionLarge,
+                                color = t.textTertiary,
+                            )
+                            Icon(
+                                imageVector = RioluIcons.chevronRight,
+                                contentDescription = null,
+                                tint = t.textTertiary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.height(RioluSpace.xs))
                     Row {

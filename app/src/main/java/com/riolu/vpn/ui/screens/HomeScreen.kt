@@ -374,7 +374,7 @@ private fun ConnectionCard(
         measuring -> "已测 ${progress!!.done} / ${progress.total} 个节点，选延迟最低的连接"
         status is VpnStatus.Failed -> status.message
         status is VpnStatus.Connected -> if (speed.up + speed.down > 0) {
-            "↑ ${formatSpeed(speed.up)} · ↓ ${formatSpeed(speed.down)}"
+            "上行 ${formatSpeed(speed.up)} · 下行 ${formatSpeed(speed.down)}"
         } else {
             node?.displayName ?: "已建立隧道"
         }

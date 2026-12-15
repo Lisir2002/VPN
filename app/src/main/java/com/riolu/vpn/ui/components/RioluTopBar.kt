@@ -53,17 +53,26 @@ val ScreenHeaderHeight = 56.dp
 val ScreenPadding = 20.dp
 
 /**
+ * 顶栏图标按钮的外扩量：48dp 触控区里 24dp 图标居中，两侧各有 12dp 空白。
+ * 顶栏把整行左右留白收窄 12dp，让图标边缘正好落在 20dp 的内容边距上。
+ */
+internal val TopBarIconOverhang = 12.dp
+
+/** 顶栏整行留白：内容边距减去图标外扩量 */
+internal val TopBarSidePadding = ScreenPadding - TopBarIconOverhang
+
+/**
  * 全站唯一的页面顶栏。
  *
  * 位置、高度、内边距、状态栏留白都固定在这里，页面只交代标题、返回动作和右侧按钮，
  * 不再各自写一遍顶栏，也就不会再出现这页高一点、那页压到状态栏的问题。
  *
  * 顶栏自己让出状态栏：调用方的根布局不要再加状态栏内边距，否则会叠成两倍。
+ * 标题槽只放文字，不接受图标前缀；左右图标按钮的图标边缘与 20dp 内容边距对齐。
  *
  * @param title 标题，单行，过长省略
  * @param subtitle 标题下的一句话，放数量、状态这类信息
  * @param onBack 传了就在左侧画返回键，二级页与覆盖页都用这个
- * @param leading 需要别的左侧内容时用，与 onBack 二选一
  * @param help 传了就在右侧画问号按钮，点击弹出页面说明
  * @param search 传了就在右侧放搜索按钮，点开时标题行整行换成输入框，收起时清空关键词
  * @param actions 右侧动作，按钮顺序即书写顺序
@@ -74,7 +83,6 @@ fun RioluTopBar(
     modifier: Modifier = Modifier,
     subtitle: String? = null,
     onBack: (() -> Unit)? = null,
-    leading: (@Composable () -> Unit)? = null,
     help: HelpContent? = null,
     search: SearchState? = null,
     searchHint: String = "搜索",
@@ -97,7 +105,7 @@ fun RioluTopBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = ScreenHeaderHeight)
-                .padding(horizontal = ScreenPadding),
+                .padding(horizontal = TopBarSidePadding),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Start,
         ) {
@@ -123,13 +131,13 @@ fun RioluTopBar(
                                 contentDescription = "返回",
                                 onClick = onBack,
                             )
-                            Spacer(modifier = Modifier.width(10.dp))
                         }
-                        if (leading != null) {
-                            leading()
-                            Spacer(modifier = Modifier.width(10.dp))
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                // 没有返回键时把标题推回 20dp 内容边距，与下方正文对齐
+                                .padding(start = if (onBack == null) TopBarIconOverhang else 0.dp),
+                        ) {
                             Text(
                                 text = title,
                                 style = RioluType.title,
@@ -182,7 +190,9 @@ private fun SearchRow(state: SearchState, hint: String) {
         keyboard?.show()
     }
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = TopBarIconOverhang),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
