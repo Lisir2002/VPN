@@ -70,6 +70,7 @@ internal fun UpdateScreen(repo: Repository, onBack: () -> Unit) {
     val checking = state.appChecking
     val checkNote = state.appCheckNote
     val downloading = state.appDownloading
+    val paused = state.appDownloadPaused
     val progress = state.appDownloadProgress
     val downloadError = state.appDownloadError
     val apkPath = state.appApkPath
@@ -99,8 +100,13 @@ internal fun UpdateScreen(repo: Repository, onBack: () -> Unit) {
             NewVersionCard(
                 release = update!!,
                 downloading = downloading,
+                paused = paused,
                 progressText = progress?.let {
-                    "${formatBytes(it.bytes)} / ${formatBytes(it.total)} · ${formatSpeed(it.speedBps)}"
+                    if (paused) {
+                        "已暂停 · ${formatBytes(it.bytes)} / ${formatBytes(it.total)}"
+                    } else {
+                        "${formatBytes(it.bytes)} / ${formatBytes(it.total)} · ${formatSpeed(it.speedBps)}"
+                    }
                 },
                 progressFraction = progress?.let { p ->
                     if (p.total > 0) (p.bytes.toFloat() / p.total).coerceIn(0f, 1f) else 0f
@@ -109,6 +115,8 @@ internal fun UpdateScreen(repo: Repository, onBack: () -> Unit) {
                 downloaded = apkPath != null,
                 error = downloadError,
                 onDownload = { vm.downloadAppUpdate() },
+                onPause = { vm.pauseAppDownload() },
+                onResume = { vm.resumeAppDownload() },
                 onCancel = { vm.cancelAppDownload() },
                 onInstall = {
                     val allowed = context.packageManager.canRequestPackageInstalls()
@@ -169,12 +177,15 @@ internal fun UpdateScreen(repo: Repository, onBack: () -> Unit) {
 private fun NewVersionCard(
     release: AppRelease,
     downloading: Boolean,
+    paused: Boolean,
     progressText: String?,
     progressFraction: Float?,
     source: String?,
     downloaded: Boolean,
     error: String?,
     onDownload: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onCancel: () -> Unit,
     onInstall: () -> Unit,
 ) {
@@ -231,7 +242,7 @@ private fun NewVersionCard(
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = progressText ?: "正在连接下载线路",
+                            text = progressText ?: if (paused) "已暂停" else "正在连接下载线路",
                             style = RioluType.caption,
                             color = t.textSecondary,
                             modifier = Modifier.weight(1f),
@@ -243,6 +254,13 @@ private fun NewVersionCard(
                         )
                     }
                     Spacer(modifier = Modifier.height(RioluSpace.xs))
+                    RioluButton(
+                        text = if (paused) "继续下载" else "暂停下载",
+                        onClick = if (paused) onResume else onPause,
+                        modifier = Modifier.fillMaxWidth(),
+                        style = RioluButtonStyle.Primary,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
                     RioluButton(
                         text = "取消下载",
                         onClick = onCancel,
@@ -399,7 +417,7 @@ private val UpdateHelp = HelpContent(
     sections = listOf(
         HelpSection(
             heading = "下载",
-            body = "更新包从仓库发布页下载，会自动挑选能连通的线路，断线后换线路接着下。",
+            body = "更新包从仓库发布页下载，会自动挑选能连通的线路，断线后换线路接着下；下载中可以先暂停，准备好了再接着下。",
         ),
         HelpSection(
             heading = "覆盖安装",

@@ -55,6 +55,7 @@ internal fun KernelScreen(
     val kernelProgress = state.kernelProgress
     val kernelStage = state.kernelStage
     val kernelDownloading = state.kernelDownloading
+    val kernelPaused = state.kernelPaused
     val kernelError = state.kernelError
     val kernelInstalledTag = state.kernelInstalledTag
     val kernelChecking = state.kernelChecking
@@ -132,6 +133,9 @@ internal fun KernelScreen(
         DownloadDialog(
             stage = kernelStage,
             progress = kernelProgress,
+            paused = kernelPaused,
+            onPause = { vm.pauseKernelDownload() },
+            onResume = { vm.resumeKernelDownload() },
             onCancel = { vm.cancelKernelDownload() },
         )
     }
@@ -169,12 +173,16 @@ internal fun kernelStatusText(status: KernelStatus): String = when (status) {
 
 /**
  * 内核下载弹窗：按连接、传输、安装三个阶段展示。
- * 解压校验阶段不可取消，避免留下半个内核文件。
+ * 传输中可以暂停与继续，进度存在本地文件里；解压校验阶段不可暂停或取消，
+ * 避免留下半个内核文件。
  */
 @Composable
 private fun DownloadDialog(
     stage: KernelStage,
     progress: KernelProgress?,
+    paused: Boolean,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onCancel: () -> Unit,
 ) {
     val downloading = stage == KernelStage.Downloading
@@ -194,7 +202,11 @@ private fun DownloadDialog(
             ) {
                 Text(text = "下载内核组件", style = RioluType.headline, color = t.textPrimary)
                 Spacer(modifier = Modifier.height(RioluSpace.xs))
-                Text(text = stage.label, style = RioluType.body, color = t.textSecondary)
+                Text(
+                    text = if (paused && !installing) "已暂停" else stage.label,
+                    style = RioluType.body,
+                    color = t.textSecondary,
+                )
                 Spacer(modifier = Modifier.height(RioluSpace.sm))
                 if (downloading) {
                     LinearProgressIndicator(
@@ -222,7 +234,7 @@ private fun DownloadDialog(
                             color = t.textPrimary,
                         )
                         Text(
-                            text = formatSpeed(progress.speedBps),
+                            text = if (paused) "已暂停" else formatSpeed(progress.speedBps),
                             style = RioluType.captionLarge,
                             color = t.textSecondary,
                         )
@@ -239,6 +251,7 @@ private fun DownloadDialog(
                 Text(
                     text = when {
                         installing -> "正在校验完整性，请稍候"
+                        paused -> "已保存当前进度，点「继续下载」接着下"
                         downloading -> "下载完成后会自动解压并校验"
                         else -> "内核约 32 MB，首次使用需要下载一次"
                     },
@@ -247,13 +260,29 @@ private fun DownloadDialog(
                     textAlign = TextAlign.Center,
                 )
                 Spacer(modifier = Modifier.height(RioluSpace.md))
-                RioluButton(
-                    text = if (installing) "正在安装" else "取消下载",
-                    onClick = onCancel,
-                    modifier = Modifier.fillMaxWidth(),
-                    style = RioluButtonStyle.Outline,
-                    enabled = !installing,
-                )
+                if (installing) {
+                    RioluButton(
+                        text = "正在安装",
+                        onClick = onCancel,
+                        modifier = Modifier.fillMaxWidth(),
+                        style = RioluButtonStyle.Outline,
+                        enabled = false,
+                    )
+                } else {
+                    RioluButton(
+                        text = if (paused) "继续下载" else "暂停下载",
+                        onClick = if (paused) onResume else onPause,
+                        modifier = Modifier.fillMaxWidth(),
+                        style = RioluButtonStyle.Primary,
+                    )
+                    Spacer(modifier = Modifier.height(RioluSpace.xs))
+                    RioluButton(
+                        text = "取消下载",
+                        onClick = onCancel,
+                        modifier = Modifier.fillMaxWidth(),
+                        style = RioluButtonStyle.Outline,
+                    )
+                }
             }
         }
     }
@@ -264,7 +293,7 @@ private val KernelHelp = HelpContent(
     sections = listOf(
         HelpSection(
             heading = "安装与更新",
-            body = "内核首次使用时从发布页下载，约 32 MB；下载会自动挑选能连通的线路，完成后校验完整性再解压。",
+            body = "内核首次使用时从发布页下载，约 32 MB；下载会自动挑选能连通的线路，完成后校验完整性再解压；下载中可以先暂停，准备好了再接着下。",
         ),
         HelpSection(
             heading = "校验失败",

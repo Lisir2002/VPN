@@ -57,8 +57,8 @@ object KernelManager {
     @Volatile
     private var downloadCall: Call? = null
 
-    @Volatile
-    private var downloadCancelled = false
+    /** 暂停 / 继续 / 取消共用的闸门；暂停保留半截文件，取消才清理 */
+    private val gate = DownloadGate()
 
     fun kernelDir(context: Context): File = File(context.filesDir, "kernel")
 
@@ -145,6 +145,7 @@ object KernelManager {
         val tmp = tempFile(context)
         val staging = stagingFile(context)
         val kernel = kernelFile(context)
+        gate.reset()
         // 上一次留下的半截文件无法确认是不是同一份内容，每次安装都从头开始
         tmp.delete()
 
@@ -162,8 +163,8 @@ object KernelManager {
                 }
                 val error = attempt.exceptionOrNull() ?: IOException("下载中断")
                 lastError = error
+                if (gate.isCancelled) throw error
                 RioluLogger.w(TAG, "线路失败：${GithubMirror.label(url)}，${error.message}")
-                if (downloadCancelled) throw error
             }
             if (!fetched) throw friendlyError(lastError, sources.size)
 
@@ -207,12 +208,11 @@ object KernelManager {
         result.onFailure {
             runCatching { tmp.delete() }
             runCatching { staging.delete() }
-            if (downloadCancelled) {
+            if (gate.isCancelled) {
                 RioluLogger.w(TAG, "内核下载已取消")
             } else {
                 RioluLogger.e(TAG, "内核下载或部署失败", it)
             }
-            downloadCancelled = false
         }
         result
     }
@@ -225,6 +225,7 @@ object KernelManager {
         onStage: (KernelStage) -> Unit,
         onProgress: (KernelProgress) -> Unit,
     ) {
+        gate.awaitResume()
         val resumeFrom = if (tmp.exists()) tmp.length() else 0L
         val builder = Request.Builder().url(url)
         if (resumeFrom > 0) builder.header("Range", "bytes=$resumeFrom-")
@@ -253,6 +254,8 @@ object KernelManager {
                         if (n < 0) break
                         out.write(buf, 0, n)
                         bytes += n
+                        // 暂停时在这里等，继续后从下一块接着读
+                        gate.awaitResume()
                         val now = System.currentTimeMillis()
                         if (now - lastTick >= 200L) {
                             val speed = (bytes - lastBytes) * 1000 / (now - lastTick).coerceAtLeast(1)
@@ -280,9 +283,15 @@ object KernelManager {
         return IOException("已试过 $routes 条线路都没成功（${reason}），请换网络或稍后重试")
     }
 
-    /** 取消正在进行的下载 */
+    /** 暂停：保留连接与已下载的部分，等用户点继续 */
+    fun pauseDownload() = gate.pause()
+
+    /** 继续：从断点接着读 */
+    fun resumeDownload() = gate.resume()
+
+    /** 取消正在进行的下载：断开连接并清掉半截文件 */
     fun cancelDownload() {
-        downloadCancelled = true
+        gate.cancel()
         downloadCall?.runCatching { cancel() }
         downloadCall = null
     }

@@ -5,14 +5,14 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import com.riolu.vpn.log.RioluLogger
+import com.riolu.vpn.vpn.DownloadGate
 import com.riolu.vpn.vpn.GithubMirror
 import com.riolu.vpn.vpn.KernelManifest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,6 +22,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
@@ -35,6 +36,13 @@ sealed interface FontPackState {
         val bytes: Long,
         val total: Long,
         val speedBps: Long,
+        val source: String,
+    ) : FontPackState
+
+    /** 已暂停：保留已下载的部分，点继续从断点接着下 */
+    data class Paused(
+        val bytes: Long,
+        val total: Long,
         val source: String,
     ) : FontPackState
 
@@ -58,7 +66,8 @@ object FontStore {
     private val _states = MutableStateFlow<Map<String, FontPackState>>(emptyMap())
     val states: StateFlow<Map<String, FontPackState>> = _states.asStateFlow()
 
-    private val mutex = Mutex()
+    /** 每个字体包各自的暂停闸门；暂停一个包不影响另一个包下载 */
+    private val gates = ConcurrentHashMap<String, DownloadGate>()
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -77,7 +86,7 @@ object FontStore {
             ?: if (isInstalled(context, pack)) FontPackState.Installed else FontPackState.Missing
 
     private fun publish(pack: FontPack, state: FontPackState) {
-        _states.value = _states.value + (pack.id to state)
+        _states.update { it + (pack.id to state) }
     }
 
     /** 已安装时给出可用的字体族，没装或文件缺失时返回空 */
@@ -90,35 +99,81 @@ object FontStore {
         return if (fonts.isEmpty()) null else FontFamily(fonts)
     }
 
-    suspend fun install(context: Context, pack: FontPack): Result<Unit> = mutex.withLock {
+    suspend fun install(context: Context, pack: FontPack): Result<Unit> = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         if (isInstalled(appContext, pack)) {
             publish(pack, FontPackState.Installed)
-            return@withLock Result.success(Unit)
+            return@withContext Result.success(Unit)
         }
+        // 同一个包已在下载或暂停中：再点一次当作继续，不重新开一条
+        val running = gates[pack.id]
+        if (running != null && !running.isCancelled) {
+            resume(running, pack)
+            return@withContext Result.success(Unit)
+        }
+        val gate = DownloadGate()
+        gates[pack.id] = gate
         publish(
             pack,
             FontPackState.Downloading(bytes = 0L, total = pack.sizeBytes, speedBps = 0L, source = ""),
         )
 
+        val zip = File(File(appContext.cacheDir, "fonts"), "${pack.id}.zip")
         val result = runCatching {
-            val zip = File(File(appContext.cacheDir, "fonts"), "${pack.id}.zip")
             zip.parentFile?.mkdirs()
-            download(appContext, pack, zip)
+            download(appContext, pack, zip, gate)
             verify(zip, pack)
             extract(zip, dir(appContext, pack), pack)
             zip.delete()
             if (!isInstalled(appContext, pack)) throw IOException("解压后没找到字体文件")
         }
 
+        gates.remove(pack.id, gate)
         result.onSuccess {
             RioluLogger.i(TAG, "字体包就绪：${pack.label}")
             publish(pack, FontPackState.Installed)
         }.onFailure { error ->
-            RioluLogger.w(TAG, "字体包失败：${pack.label}，${error.message}")
-            publish(pack, FontPackState.Failed(error.message ?: "下载失败，请换网络重试"))
+            if (gate.isCancelled) {
+                // 取消：丢弃半截压缩包，回到未下载
+                runCatching { zip.delete() }
+                RioluLogger.w(TAG, "字体包下载已取消：${pack.label}")
+                publish(pack, FontPackState.Missing)
+            } else {
+                RioluLogger.w(TAG, "字体包失败：${pack.label}，${error.message}")
+                publish(pack, FontPackState.Failed(error.message ?: "下载失败，请换网络重试"))
+            }
         }
         result
+    }
+
+    /** 暂停：保留已下载的部分，界面显示已暂停 */
+    fun pause(pack: FontPack) {
+        val gate = gates[pack.id] ?: return
+        val current = _states.value[pack.id]
+        if (current is FontPackState.Downloading) {
+            gate.pause()
+            publish(pack, FontPackState.Paused(current.bytes, current.total, current.source))
+        }
+    }
+
+    /** 继续：从断点接着下 */
+    fun resume(pack: FontPack) {
+        val gate = gates[pack.id] ?: return
+        resume(gate, pack)
+    }
+
+    private fun resume(gate: DownloadGate, pack: FontPack) {
+        val paused = _states.value[pack.id] as? FontPackState.Paused
+        publish(
+            pack,
+            FontPackState.Downloading(
+                bytes = paused?.bytes ?: 0L,
+                total = pack.sizeBytes,
+                speedBps = 0L,
+                source = paused?.source ?: "",
+            ),
+        )
+        gate.resume()
     }
 
     /** 删除已下载的字体包，省出占用 */
@@ -127,20 +182,32 @@ object FontStore {
         publish(pack, FontPackState.Missing)
     }
 
-    private suspend fun download(context: Context, pack: FontPack, target: File) {
+    private suspend fun download(
+        context: Context,
+        pack: FontPack,
+        target: File,
+        gate: DownloadGate,
+    ) {
         val sources = GithubMirror.ordered(KernelManifest.candidates(pack.url))
         var lastError: Throwable = IOException("没有可用的下载线路")
         for (url in sources) {
-            val attempt = runCatching { fetch(pack, url, target) }
+            val attempt = runCatching { fetch(pack, url, target, gate) }
             if (attempt.isSuccess) return
             lastError = attempt.exceptionOrNull() ?: IOException("下载中断")
+            if (gate.isCancelled) throw lastError
             RioluLogger.w(TAG, "线路失败：${GithubMirror.label(url)}，${lastError.message}")
         }
         throw IOException("已试过 ${sources.size} 条线路都没成功，请换网络或稍后重试")
     }
 
     /** 下到一半的续传：本地已有多少就从哪接着要，服务端不支持分段时从头来 */
-    private suspend fun fetch(pack: FontPack, url: String, target: File): Unit = withContext(Dispatchers.IO) {
+    private suspend fun fetch(
+        pack: FontPack,
+        url: String,
+        target: File,
+        gate: DownloadGate,
+    ): Unit = withContext(Dispatchers.IO) {
+        gate.awaitResume()
         if (target.exists() && target.length() > pack.sizeBytes) target.delete()
         val have = if (target.exists()) target.length() else 0L
         if (have == pack.sizeBytes) return@withContext
@@ -170,22 +237,26 @@ object FontStore {
                         if (read < 0) break
                         out.write(buffer, 0, read)
                         written += read
+                        // 暂停时在这里等，继续后从下一块接着读
+                        gate.awaitResume()
                         val now = System.currentTimeMillis()
                         if (now - lastReport >= 300L) {
                             lastReport = now
-                            val elapsed = (now - windowStart).coerceAtLeast(1L)
-                            val speed = (written - windowBytes) * 1000L / elapsed
-                            publish(
-                                pack,
-                                FontPackState.Downloading(
-                                    bytes = written,
-                                    total = pack.sizeBytes,
-                                    speedBps = speed,
-                                    source = GithubMirror.label(url),
-                                ),
-                            )
-                            windowBytes = written
-                            windowStart = now
+                            if (!gate.isPaused) {
+                                val elapsed = (now - windowStart).coerceAtLeast(1L)
+                                val speed = (written - windowBytes) * 1000L / elapsed
+                                publish(
+                                    pack,
+                                    FontPackState.Downloading(
+                                        bytes = written,
+                                        total = pack.sizeBytes,
+                                        speedBps = speed,
+                                        source = GithubMirror.label(url),
+                                    ),
+                                )
+                                windowBytes = written
+                                windowStart = now
+                            }
                         }
                     }
                 }

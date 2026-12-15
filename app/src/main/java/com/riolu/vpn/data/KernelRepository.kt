@@ -27,6 +27,7 @@ class KernelRepository(
     val kernelProgress = MutableStateFlow<KernelProgress?>(null)
     val kernelStage = MutableStateFlow(KernelStage.Connecting)
     val kernelDownloading = MutableStateFlow(false)
+    val kernelPaused = MutableStateFlow(false)
     val kernelError = MutableStateFlow<String?>(null)
     val kernelInstalledTag = MutableStateFlow<String?>(null)
     val kernelChecking = MutableStateFlow(false)
@@ -62,6 +63,7 @@ class KernelRepository(
     private suspend fun installKernel(pkg: KernelPackage, action: String) {
         if (kernelDownloading.value) return
         kernelDownloading.value = true
+        kernelPaused.value = false
         kernelError.value = null
         kernelStage.value = KernelStage.Connecting
         kernelProgress.value = KernelProgress(0, pkg.gzipSize, 0)
@@ -75,6 +77,7 @@ class KernelRepository(
         )
 
         kernelDownloading.value = false
+        kernelPaused.value = false
         kernelProgress.value = null
         refreshKernelStatus()
         result.onSuccess {
@@ -116,7 +119,24 @@ class KernelRepository(
         kernelUpdateNote.value = null
     }
 
+    /** 暂停：保留已下载的部分，界面换成「继续下载」 */
+    fun pauseKernelDownload() {
+        if (kernelDownloading.value && !kernelPaused.value) {
+            KernelManager.pauseDownload()
+            kernelPaused.value = true
+        }
+    }
+
+    /** 继续：从断点接着下 */
+    fun resumeKernelDownload() {
+        if (kernelDownloading.value) {
+            kernelPaused.value = false
+            KernelManager.resumeDownload()
+        }
+    }
+
     fun cancelKernelDownload() {
+        kernelPaused.value = false
         KernelManager.cancelDownload()
     }
 
