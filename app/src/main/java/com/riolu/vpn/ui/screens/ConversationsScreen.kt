@@ -1,13 +1,23 @@
 package com.riolu.vpn.ui.screens
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,29 +26,39 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.ui.components.HelpContent
 import com.riolu.vpn.ui.components.HelpSection
+import com.riolu.vpn.ui.components.HideBottomBar
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluCard
 import com.riolu.vpn.ui.components.RioluEmptyState
@@ -54,26 +74,42 @@ import com.riolu.vpn.ui.theme.RioluShape
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
 import com.riolu.vpn.ui.theme.dangerColor
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
+/** 左滑露出的操作区宽度：重命名 / 置顶 / 删除各占 60dp */
+private val SwipeActionsWidth = 180.dp
+
+/** 滑开或收回的甩动速度阈值（像素/秒） */
+private const val FlingVelocity = 900f
+
 /**
  * 对话：agent 对话列表页。
  *
- * 置顶对话排在最前，其余按最近更新倒序；支持新建、重命名、置顶、删除与搜索。
- * 对话正文与消息收发还没做，点开条目只给一句提示；数据只保存在本机。
+ * 置顶对话排在最前，分组内按手动顺序排列：长按卡片可拖动换位，松手后顺序落盘；
+ * 在卡片上向左滑动露出重命名、置顶与删除；点卡片进入聊天页（目前是占位版本）。
+ * 数据只保存在本机。
  */
 @Composable
 fun ConversationsScreen(repo: Repository) {
     val t = LocalTokens.current
     val conversations by repo.conversations.collectAsState()
     val search = rememberSearchState()
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     var creating by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<AgentConversation?>(null) }
     var deleting by remember { mutableStateOf<AgentConversation?>(null) }
-    var menuId by remember { mutableStateOf<String?>(null) }
+    var openId by rememberSaveable { mutableStateOf<String?>(null) }
+    var chatId by rememberSaveable { mutableStateOf<String?>(null) }
+    var dragList by remember { mutableStateOf<List<AgentConversation>?>(null) }
+    var draggingId by remember { mutableStateOf<String?>(null) }
+    var dragOffset by remember { mutableFloatStateOf(0f) }
+    var settleJob by remember { mutableStateOf<Job?>(null) }
 
     val keyword = search.query.trim()
     val visible = remember(conversations, keyword) {
@@ -84,6 +120,77 @@ fun ConversationsScreen(repo: Repository) {
                 it.title.contains(keyword, ignoreCase = true) ||
                     it.preview.contains(keyword, ignoreCase = true)
             }
+        }
+    }
+    val display = dragList ?: visible
+    val chatTarget = chatId?.let { id -> conversations.firstOrNull { it.id == id } }
+
+    LaunchedEffect(chatId, conversations) {
+        if (chatId != null && chatTarget == null) chatId = null
+    }
+    LaunchedEffect(search.engaged) { openId = null }
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) openId = null
+    }
+    BackHandler(enabled = chatTarget != null) { chatId = null }
+    HideBottomBar(chatTarget != null)
+
+    if (chatTarget != null) {
+        ChatScreen(conversation = chatTarget, onBack = { chatId = null })
+        return
+    }
+
+    fun startDrag(item: AgentConversation) {
+        if (keyword.isNotEmpty() || draggingId == item.id) return
+        settleJob?.cancel()
+        settleJob = null
+        openId = null
+        dragOffset = 0f
+        dragList = visible
+        draggingId = item.id
+    }
+
+    fun dragBy(deltaY: Float) {
+        val list = dragList ?: return
+        val id = draggingId ?: return
+        val dragged = list.firstOrNull { it.id == id } ?: return
+        dragOffset += deltaY
+        val infos = listState.layoutInfo.visibleItemsInfo
+        fun infoOf(itemId: String) = infos.firstOrNull { it.key == itemId }
+        val self = infoOf(id) ?: return
+        val center = self.offset + self.size / 2f + dragOffset
+        val target = list.firstOrNull { other ->
+            other.id != id &&
+                other.pinned == dragged.pinned &&
+                infoOf(other.id)?.let { center >= it.offset && center <= it.offset + it.size } == true
+        } ?: return
+        val fromIndex = list.indexOfFirst { it.id == id }
+        val toIndex = list.indexOfFirst { it.id == target.id }
+        if (fromIndex < 0 || toIndex < 0 || fromIndex == toIndex) return
+        val selfTop = self.offset.toFloat()
+        val targetTop = infoOf(target.id)!!.offset.toFloat()
+        dragList = list.toMutableList().apply { add(toIndex, removeAt(fromIndex)) }
+        // 槽位换到目标位置后，把位移补回来，卡片继续贴着手指走
+        dragOffset += selfTop - targetTop
+    }
+
+    fun finishDrag() {
+        val list = dragList
+        val id = draggingId
+        if (list == null || id == null) return
+        repo.reorderConversations(list.map { it.id })
+        // 顺序已落盘，卡片从手指位置滑回自己的槽位
+        settleJob?.cancel()
+        settleJob = scope.launch {
+            animate(
+                initialValue = dragOffset,
+                targetValue = 0f,
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+            ) { value, _ -> dragOffset = value }
+            dragOffset = 0f
+            dragList = null
+            if (draggingId == id) draggingId = null
+            settleJob = null
         }
     }
 
@@ -98,11 +205,15 @@ fun ConversationsScreen(repo: Repository) {
                 RioluIconButton(
                     icon = RioluIcons.plus,
                     contentDescription = "新建对话",
-                    onClick = { creating = true },
+                    onClick = {
+                        openId = null
+                        creating = true
+                    },
                 )
             },
         )
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
@@ -131,23 +242,42 @@ fun ConversationsScreen(repo: Repository) {
                     }
                 }
             } else {
-                items(visible, key = { it.id }) { item ->
-                    ConversationCard(
+                items(display, key = { it.id }) { item ->
+                    val isDragging = draggingId == item.id
+                    ConversationItem(
                         item = item,
-                        menuOpen = menuId == item.id,
-                        onOpenMenu = { menuId = if (menuId == item.id) null else item.id },
-                        onDismissMenu = { if (menuId == item.id) menuId = null },
-                        onClick = { repo.postNotice("「${item.title}」的对话内容页还在开发中") },
-                        onTogglePin = {
-                            menuId = null
+                        expanded = openId == item.id,
+                        dragging = isDragging,
+                        dragOffsetY = if (isDragging) dragOffset else 0f,
+                        modifier = if (isDragging) Modifier else Modifier.animateItem(),
+                        onSwipeStart = { if (openId != null && openId != item.id) openId = null },
+                        onOpenChange = { open ->
+                            openId = when {
+                                open -> item.id
+                                openId == item.id -> null
+                                else -> openId
+                            }
+                        },
+                        onDragStart = { startDrag(item) },
+                        onDrag = { delta -> dragBy(delta) },
+                        onDragEnd = { finishDrag() },
+                        onClick = {
+                            if (openId != null) {
+                                openId = null
+                            } else {
+                                chatId = item.id
+                            }
+                        },
+                        onPin = {
+                            openId = null
                             repo.toggleConversationPin(item.id)
                         },
                         onRename = {
-                            menuId = null
+                            openId = null
                             renaming = item
                         },
                         onDelete = {
-                            menuId = null
+                            openId = null
                             deleting = item
                         },
                     )
@@ -218,117 +348,297 @@ fun ConversationsScreen(repo: Repository) {
     }
 }
 
-/** 列表卡片：左侧气泡图标，中间标题与预览，右侧时间与更多操作 */
+/**
+ * 单条对话：外层负责拖动时的位移与抬升，内层左边是卡片、右边是左滑露出的操作。
+ *
+ * 三套手势分开：combinedClickable 负责点击与长按；长按后由 detectDragGesturesAfterLongPress
+ * 接管上下拖动；横向滑动由 detectHorizontalDragGestures 处理，拖动排序期间停用横向手势，
+ * 避免两种滑动抢同一个手指。
+ */
 @Composable
-private fun ConversationCard(
+private fun ConversationItem(
     item: AgentConversation,
-    menuOpen: Boolean,
-    onOpenMenu: () -> Unit,
-    onDismissMenu: () -> Unit,
+    expanded: Boolean,
+    dragging: Boolean,
+    dragOffsetY: Float,
+    onSwipeStart: () -> Unit,
+    onOpenChange: (Boolean) -> Unit,
+    onDragStart: () -> Unit,
+    onDrag: (Float) -> Unit,
+    onDragEnd: () -> Unit,
     onClick: () -> Unit,
-    onTogglePin: () -> Unit,
+    onPin: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val t = LocalTokens.current
-    RioluCard(
-        modifier = Modifier
+    val scope = rememberCoroutineScope()
+    val actionsWidthPx = with(LocalDensity.current) { SwipeActionsWidth.toPx() }
+    var reveal by remember { mutableFloatStateOf(0f) }
+    var swipeJob by remember { mutableStateOf<Job?>(null) }
+    val swipeVelocity = remember { SwipeVelocityTracker() }
+    val interaction = remember { MutableInteractionSource() }
+
+    val currentExpanded by rememberUpdatedState(expanded)
+    val currentOnOpenChange by rememberUpdatedState(onOpenChange)
+    val currentOnSwipeStart by rememberUpdatedState(onSwipeStart)
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDrag by rememberUpdatedState(onDrag)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    val currentOnClick by rememberUpdatedState(onClick)
+
+    val swipeSpec = spring<Float>(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
+
+    fun animateRevealTo(target: Float) {
+        swipeJob?.cancel()
+        if (reveal == target) return
+        swipeJob = scope.launch {
+            animate(
+                initialValue = reveal,
+                targetValue = target,
+                animationSpec = swipeSpec,
+            ) { value, _ -> reveal = value }
+        }
+    }
+
+    fun settle(open: Boolean) {
+        val target = if (open) actionsWidthPx else 0f
+        if (open != currentExpanded) {
+            currentOnOpenChange(open)
+        } else {
+            animateRevealTo(target)
+        }
+    }
+
+    // 外部状态变化（打开了另一条、点了卡片收起来等）时跟着滑回或滑出
+    LaunchedEffect(expanded) {
+        animateRevealTo(if (expanded) actionsWidthPx else 0f)
+    }
+
+    val scale by animateFloatAsState(
+        targetValue = if (dragging) 1.02f else 1f,
+        animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow),
+        label = "conversationDragScale",
+    )
+
+    Box(
+        modifier = modifier
             .fillMaxWidth()
-            .clip(RioluShape.card)
-            .clickable(onClick = onClick),
+            .zIndex(if (dragging) 2f else 0f)
+            .graphicsLayer {
+                translationY = dragOffsetY
+                scaleX = scale
+                scaleY = scale
+                shadowElevation = if (dragging) 10.dp.toPx() else 0f
+                shape = RioluShape.card
+                clip = true
+            }
+            .background(t.bgFill),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, top = 14.dp, bottom = 14.dp, end = 2.dp),
+            modifier = Modifier.matchParentSize(),
+            horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(t.bgFill),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = RioluIcons.chat,
-                    contentDescription = null,
-                    tint = if (item.pinned) t.textPrimary else t.textSecondary,
-                    modifier = Modifier.size(20.dp),
+            SwipeAction(
+                icon = RioluIcons.pin,
+                label = if (item.pinned) "取消置顶" else "置顶",
+                tint = t.textPrimary,
+                onClick = onPin,
+            )
+            SwipeAction(
+                icon = RioluIcons.edit,
+                label = "重命名",
+                tint = t.textPrimary,
+                onClick = onRename,
+            )
+            SwipeAction(
+                icon = RioluIcons.trash,
+                label = "删除",
+                tint = t.dangerColor,
+                onClick = onDelete,
+            )
+        }
+        RioluCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer { translationX = -reveal }
+                .combinedClickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    onClick = { currentOnClick() },
+                    onLongClick = { currentOnDragStart() },
                 )
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = item.title,
-                        style = RioluType.bodyStrong,
-                        color = t.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                .pointerInput(item.id) {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = { currentOnDragStart() },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            currentOnDrag(dragAmount.y)
+                        },
+                        onDragEnd = { currentOnDragEnd() },
+                        onDragCancel = { currentOnDragEnd() },
                     )
-                    if (item.pinned) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        RioluTag(text = "置顶")
-                    }
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = item.preview.ifBlank { "还没有消息" },
-                        style = RioluType.captionLarge,
-                        color = t.textTertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    val time = conversationTime(item.updatedAt)
-                    if (time.isNotEmpty()) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = time,
-                            style = RioluType.caption,
-                            color = t.textTertiary,
-                            maxLines = 1,
+                .pointerInput(item.id, dragging) {
+                    if (!dragging) {
+                        detectHorizontalDragGestures(
+                            onDragStart = {
+                                swipeVelocity.reset()
+                                currentOnSwipeStart()
+                            },
+                            onHorizontalDrag = { change, dragAmount ->
+                                change.consume()
+                                swipeVelocity.add(change.uptimeMillis, dragAmount)
+                                reveal = (reveal - dragAmount).coerceIn(0f, actionsWidthPx)
+                            },
+                            onDragEnd = {
+                                val velocity = swipeVelocity.velocity()
+                                val open = when {
+                                    velocity < -FlingVelocity -> true
+                                    velocity > FlingVelocity -> false
+                                    else -> reveal > actionsWidthPx / 2f
+                                }
+                                settle(open)
+                            },
+                            onDragCancel = { settle(reveal > actionsWidthPx / 2f) },
                         )
                     }
+                },
+        ) {
+            ConversationCardContent(item)
+        }
+    }
+}
+
+/** 卡片正面：气泡图标、标题与置顶标签、预览与时间 */
+@Composable
+private fun ConversationCardContent(item: AgentConversation) {
+    val t = LocalTokens.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(t.bgFill),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = RioluIcons.chat,
+                contentDescription = null,
+                tint = if (item.pinned) t.textPrimary else t.textSecondary,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = item.title,
+                    style = RioluType.bodyStrong,
+                    color = t.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (item.pinned) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    RioluTag(text = "置顶")
                 }
             }
-            Box {
-                RioluIconButton(
-                    icon = RioluIcons.more,
-                    contentDescription = "更多操作",
-                    tint = t.textTertiary,
-                    onClick = onOpenMenu,
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = item.preview.ifBlank { "还没有消息" },
+                    style = RioluType.captionLarge,
+                    color = t.textTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
-                DropdownMenu(
-                    expanded = menuOpen,
-                    onDismissRequest = onDismissMenu,
-                    containerColor = t.bgSurface,
-                ) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = if (item.pinned) "取消置顶" else "置顶",
-                                style = RioluType.body,
-                                color = t.textPrimary,
-                            )
-                        },
-                        onClick = onTogglePin,
-                    )
-                    DropdownMenuItem(
-                        text = { Text(text = "重命名", style = RioluType.body, color = t.textPrimary) },
-                        onClick = onRename,
-                    )
-                    DropdownMenuItem(
-                        text = { Text(text = "删除", style = RioluType.body, color = t.dangerColor) },
-                        onClick = onDelete,
+                val time = conversationTime(item.updatedAt)
+                if (time.isNotEmpty()) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = time,
+                        style = RioluType.caption,
+                        color = t.textTertiary,
+                        maxLines = 1,
                     )
                 }
             }
         }
     }
+}
+
+/** 左滑露出的单个操作：图标在上、文字在下，占满整张卡片的高度 */
+@Composable
+private fun SwipeAction(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .width(60.dp)
+            .fillMaxHeight()
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = label,
+                style = RioluType.caption,
+                color = tint,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+/**
+ * 横向滑动的速度估算：按相邻两次事件的时间差算瞬时速度，再做一点平滑。
+ * 松手时用它判断是甩开还是收回，没有甩动时由滑开的距离决定。
+ */
+private class SwipeVelocityTracker {
+    private var lastTime = 0L
+    private var lastVelocity = 0f
+
+    fun reset() {
+        lastTime = 0L
+        lastVelocity = 0f
+    }
+
+    fun add(timeMillis: Long, deltaX: Float) {
+        if (lastTime != 0L) {
+            val dt = (timeMillis - lastTime).coerceAtLeast(1L).toFloat() / 1000f
+            val instant = deltaX / dt
+            lastVelocity = lastVelocity * 0.6f + instant * 0.4f
+        } else {
+            lastVelocity = 0f
+        }
+        lastTime = timeMillis
+    }
+
+    fun velocity(): Float = lastVelocity
 }
 
 /** 新建与重命名共用的命名弹窗，留空时由仓储回落到默认名「新对话」 */
@@ -394,16 +704,20 @@ private val ConversationsHelp = HelpContent(
     title = "对话",
     sections = listOf(
         HelpSection(
-            heading = "列表顺序",
-            body = "置顶的对话排在最前，其余按最近更新时间倒序。点右上角加号新建，卡片右侧的更多按钮可以置顶、重命名或删除，右上角放大镜按标题或预览搜索。",
+            heading = "排序与分组",
+            body = "置顶的对话排在最前，其余按你手动排的顺序排列。长按卡片可以上下拖动调整顺序，松手后顺序会保存；搜索过滤时不能拖动。点右上角加号新建，放大镜按标题或预览搜索。",
+        ),
+        HelpSection(
+            heading = "左滑操作",
+            body = "在卡片上向左滑动会露出重命名、置顶与删除按钮；滑开后点一下卡片会先收起，再点一下才进入对话。打开一条时其余卡片会自动收起。",
         ),
         HelpSection(
             heading = "数据保存",
-            body = "对话列表只保存在这台设备的应用内部存储，不随账号同步；退出登录不会被清掉，卸载应用会一并删除。",
+            body = "对话列表与顺序只保存在这台设备的应用内部存储，不随账号同步；退出登录不会被清掉，卸载应用会一并删除。",
         ),
         HelpSection(
             heading = "对话内容",
-            body = "点开某条对话进入聊天内容页的能力还在开发中，目前这一页先用来管理对话列表。",
+            body = "点开某条对话进入聊天页，目前是占位版本，消息收发与 agent 接入还在开发中。",
         ),
     ),
 )

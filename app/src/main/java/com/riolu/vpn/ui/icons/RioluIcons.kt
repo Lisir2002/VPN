@@ -407,11 +407,38 @@ object RioluIcons {
         circle(15.4f, 10.2f, 0.6f)
     }
 
-    /** 更多操作：横排三个点 */
-    val more = lineIcon("more") {
-        circle(5.5f, 12f, 0.8f)
-        circle(12f, 12f, 0.8f)
-        circle(18.5f, 12f, 0.8f)
+    /** 置顶：图钉 */
+    val pin = lineIcon("pin") {
+        moveTo(9f, 4.2f)
+        lineTo(15f, 4.2f)
+        lineTo(14f, 9.6f)
+        lineTo(17.2f, 12.4f)
+        lineTo(6.8f, 12.4f)
+        lineTo(10f, 9.6f)
+        close()
+        moveTo(12f, 12.4f)
+        lineTo(12f, 19.8f)
+    }
+
+    /** 重命名：斜放的铅笔 */
+    val edit = lineIcon("edit") {
+        moveTo(4.8f, 16.8f)
+        lineTo(4f, 20f)
+        lineTo(7.2f, 19.2f)
+        lineTo(18.6f, 7.8f)
+        lineTo(16.2f, 5.4f)
+        close()
+        moveTo(13.2f, 8.4f)
+        lineTo(15.6f, 10.8f)
+    }
+
+    /** 发送：向上的箭头 */
+    val send = lineIcon("send") {
+        moveTo(12f, 19f)
+        lineTo(12f, 5f)
+        moveTo(6.2f, 10.8f)
+        lineTo(12f, 5f)
+        lineTo(17.8f, 10.8f)
     }
 
     val chevronDown = lineIcon("chevronDown") {
