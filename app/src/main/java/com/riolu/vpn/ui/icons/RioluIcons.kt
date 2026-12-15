@@ -470,4 +470,20 @@ object RioluIcons {
         moveTo(4.5f, 4.5f)
         lineTo(19.5f, 19.5f)
     }
+
+    /** 模型：立方体轮廓 */
+    val cube = lineIcon("cube") {
+        moveTo(12f, 3.2f)
+        lineTo(20f, 7.6f)
+        lineTo(12f, 12.2f)
+        lineTo(4f, 7.6f)
+        close()
+        moveTo(4f, 7.6f)
+        lineTo(4f, 16.4f)
+        lineTo(12f, 20.8f)
+        lineTo(20f, 16.4f)
+        lineTo(20f, 7.6f)
+        moveTo(12f, 12.2f)
+        lineTo(12f, 20.8f)
+    }
 }

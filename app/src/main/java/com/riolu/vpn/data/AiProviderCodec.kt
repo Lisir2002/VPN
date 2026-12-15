@@ -1,5 +1,6 @@
 package com.riolu.vpn.data
 
+import com.riolu.vpn.core.model.AiModel
 import com.riolu.vpn.core.model.AiProtocol
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.HeaderEntry
@@ -40,6 +41,17 @@ internal object AiProviderCodec {
                     put("responseApi", provider.responseApi)
                     put("cacheBreakpoints", provider.cacheBreakpoints)
                     put("interactionsApi", provider.interactionsApi)
+                    put("models", JSONArray().apply {
+                        provider.models.forEach { model ->
+                            put(
+                                JSONObject().apply {
+                                    put("id", model.id)
+                                    put("displayName", model.displayName)
+                                },
+                            )
+                        }
+                    })
+                    put("defaultModel", provider.defaultModel)
                 },
             )
         }
@@ -64,6 +76,14 @@ internal object AiProviderCodec {
                         HeaderEntry(name = name, value = item.optString("value"))
                     }
                 }.orEmpty()
+                val models = obj.optJSONArray("models")?.let { items ->
+                    (0 until items.length()).mapNotNull { i ->
+                        val item = items.optJSONObject(i) ?: return@mapNotNull null
+                        val id = item.optString("id").trim()
+                        if (id.isEmpty()) return@mapNotNull null
+                        AiModel(id = id, displayName = item.optString("displayName").trim())
+                    }
+                }.orEmpty()
                 AiProvider(
                     id = id,
                     name = obj.optString("name").trim(),
@@ -77,6 +97,8 @@ internal object AiProviderCodec {
                     responseApi = obj.optBoolean("responseApi", false),
                     cacheBreakpoints = obj.optBoolean("cacheBreakpoints", true),
                     interactionsApi = obj.optBoolean("interactionsApi", false),
+                    models = models,
+                    defaultModel = obj.optString("defaultModel").trim(),
                 )
             }
         }.getOrDefault(emptyList())
@@ -92,5 +114,10 @@ internal object AiProviderCodec {
             if (name.isEmpty()) null else HeaderEntry(name = name, value = entry.value.trim())
         },
         maxConcurrency = provider.maxConcurrency.coerceAtLeast(0),
+        models = provider.models.mapNotNull { model ->
+            val id = model.id.trim()
+            if (id.isEmpty()) null else AiModel(id = id, displayName = model.displayName.trim())
+        }.distinctBy { it.id },
+        defaultModel = provider.defaultModel.trim(),
     )
 }

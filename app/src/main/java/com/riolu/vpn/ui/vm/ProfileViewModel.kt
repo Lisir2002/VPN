@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.riolu.vpn.core.model.AiModel
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.FlowRecord
 import com.riolu.vpn.core.model.NodeInfo
@@ -360,6 +361,9 @@ class ProfileViewModel(
     fun deleteAiProvider(id: String) = repo.deleteAiProvider(id)
 
     fun setAiProviderEnabled(id: String, enabled: Boolean) = repo.setAiProviderEnabled(id, enabled)
+
+    fun setAiProviderModels(id: String, models: List<AiModel>, defaultModel: String) =
+        repo.setAiProviderModels(id, models, defaultModel)
 
     companion object {
         /** 工厂注入 AppContainer.repository，不引入 DI 框架 */

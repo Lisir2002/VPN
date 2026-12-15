@@ -1,5 +1,6 @@
 package com.riolu.vpn.data
 
+import com.riolu.vpn.core.model.AiModel
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.SecretStore
@@ -52,6 +53,24 @@ class AiProviderRepository(
         val current = _providers.value
         if (current.none { it.id == id }) return
         persist(current.map { if (it.id == id) it.copy(enabled = enabled) else it })
+    }
+
+    /** 只更新某家供应商的模型列表与默认模型，不动其余接入配置 */
+    fun setModels(id: String, models: List<AiModel>, defaultModel: String) {
+        val current = _providers.value
+        val target = current.firstOrNull { it.id == id } ?: return
+        persist(
+            current.map {
+                if (it.id == id) {
+                    AiProviderCodec.normalize(
+                        it.copy(models = models, defaultModel = defaultModel),
+                    )
+                } else {
+                    it
+                }
+            },
+        )
+        RioluLogger.i(TAG, "更新模型列表：${target.name}，共 ${models.size} 个模型")
     }
 
     private fun persist(list: List<AiProvider>) {

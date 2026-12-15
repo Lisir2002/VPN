@@ -23,6 +23,12 @@ data class HeaderEntry(
     val value: String,
 )
 
+/** 从接口拉取到的一个模型：id 用于请求，displayName 只用于展示 */
+data class AiModel(
+    val id: String,
+    val displayName: String = "",
+)
+
 /**
  * 一个 AI 供应商的接入配置。
  *
@@ -47,6 +53,10 @@ data class AiProvider(
     val cacheBreakpoints: Boolean = true,
     /** Gemini：改用新版 Interactions API（/v1beta/interactions） */
     val interactionsApi: Boolean = false,
+    /** 最近一次拉取到的可用模型列表 */
+    val models: List<AiModel> = emptyList(),
+    /** 默认模型 id，空表示还没选 */
+    val defaultModel: String = "",
 ) {
     /** 实际生效的 Base URL：留空时回落到该协议的默认地址 */
     val effectiveBaseUrl: String
@@ -85,6 +95,51 @@ object AiEndpoints {
                     val name = model?.trim().orEmpty().ifBlank { MODEL_PLACEHOLDER }
                     "/v1beta/models/$name:generateContent"
                 }
+        }
+    }
+
+    /**
+     * 拉取模型列表的地址。
+     *
+     * 普通模式按协议拼默认列表路径：OpenAI 拼 /models、Anthropic 拼 /v1/models、
+     * Gemini 拼 /v1beta/models；开启「完整 URL」时从完整地址里去掉操作段再拼回来，
+     * 例如 /chat/completions 或 /responses 去掉后接 /models，/v1/messages 去掉后接 /models。
+     */
+    fun modelsEndpoint(provider: AiProvider): String {
+        val base = provider.effectiveBaseUrl
+        if (!provider.fullUrl) {
+            return base + when (provider.protocol) {
+                AiProtocol.OpenAi -> "/models"
+                AiProtocol.Anthropic -> "/v1/models"
+                AiProtocol.Gemini -> "/v1beta/models"
+            }
+        }
+        return when (provider.protocol) {
+            AiProtocol.OpenAi -> {
+                val root = base.removeSuffix("/chat/completions").removeSuffix("/responses").trimEnd('/')
+                "$root/models"
+            }
+
+            AiProtocol.Anthropic -> {
+                val root = base.removeSuffix("/messages").trimEnd('/')
+                val last = root.substringAfterLast('/')
+                if (last.matches(Regex("""v\d+(beta\d*)?"""))) "$root/models" else "$root/v1/models"
+            }
+
+            AiProtocol.Gemini -> {
+                val trimmed = base.trimEnd('/')
+                when {
+                    trimmed.endsWith("/v1beta/interactions") ->
+                        trimmed.removeSuffix("/interactions") + "/models"
+
+                    trimmed.contains(":generateContent") -> {
+                        val parent = trimmed.substringBefore(":generateContent").substringBeforeLast('/')
+                        if (parent.endsWith("/models")) parent else "$parent/models"
+                    }
+
+                    else -> "$trimmed/models"
+                }
+            }
         }
     }
 

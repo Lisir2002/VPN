@@ -1,6 +1,7 @@
 package com.riolu.vpn.data
 
 import com.riolu.vpn.core.model.AgentConversation
+import com.riolu.vpn.core.model.AiModel
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AuthState
 import com.riolu.vpn.core.model.FlowRecord
@@ -198,6 +199,9 @@ class Repository(
     fun saveAiProvider(provider: AiProvider): AiProvider = aiProvider.save(provider)
     fun deleteAiProvider(id: String) = aiProvider.delete(id)
     fun setAiProviderEnabled(id: String, enabled: Boolean) = aiProvider.setEnabled(id, enabled)
+
+    fun setAiProviderModels(id: String, models: List<AiModel>, defaultModel: String) =
+        aiProvider.setModels(id, models, defaultModel)
 
     // —— UI 反馈 ——
     fun postNotice(text: String) {

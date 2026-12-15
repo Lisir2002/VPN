@@ -1,5 +1,6 @@
 package com.riolu.vpn.data
 
+import com.riolu.vpn.core.model.AiModel
 import com.riolu.vpn.core.model.AiProtocol
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.HeaderEntry
@@ -25,6 +26,11 @@ class AiProviderCodecTest {
                 responseApi = true,
                 cacheBreakpoints = false,
                 interactionsApi = true,
+                models = listOf(
+                    AiModel("claude-sonnet-4-5", "Claude Sonnet 4.5"),
+                    AiModel("claude-haiku-4-5"),
+                ),
+                defaultModel = "claude-sonnet-4-5",
             ),
             AiProvider(id = "b", name = "本地", protocol = AiProtocol.Gemini),
         )
@@ -70,5 +76,30 @@ class AiProviderCodecTest {
         assertEquals("https://example.com", clean.baseUrl)
         assertEquals(listOf(HeaderEntry("X-A", "v")), clean.headers)
         assertEquals(0, clean.maxConcurrency)
+    }
+
+    @Test
+    fun 规整模型列表去掉空白与重复项() {
+        val messy = AiProvider(
+            id = "id",
+            name = "名称",
+            models = listOf(
+                AiModel("  gpt-4o  ", " GPT-4o "),
+                AiModel("   "),
+                AiModel("gpt-4o", "重复的会被丢弃"),
+            ),
+            defaultModel = "  gpt-4o  ",
+        )
+        val clean = AiProviderCodec.normalize(messy)
+        assertEquals(listOf(AiModel("gpt-4o", "GPT-4o")), clean.models)
+        assertEquals("gpt-4o", clean.defaultModel)
+    }
+
+    @Test
+    fun 旧数据缺少模型字段时回落为空列表() {
+        val raw = """[{"id":"x","name":"旧数据","defaultModel":""}]"""
+        val p = AiProviderCodec.decode(raw).single()
+        assertTrue(p.models.isEmpty())
+        assertEquals("", p.defaultModel)
     }
 }
