@@ -20,7 +20,7 @@ import java.util.zip.GZIPOutputStream
  */
 class LogFileStore(private val context: Context) {
 
-    private val queue = LinkedBlockingQueue<LogRecord>(600)
+    private val queue = LinkedBlockingQueue<LogRecord>(2000)
     private val executor = Executors.newSingleThreadExecutor()
 
     @Volatile
@@ -64,11 +64,31 @@ class LogFileStore(private val context: Context) {
      */
     fun tailLines(max: Int): List<String> {
         val dir = ensureDir() ?: return emptyList()
-        val file = dir.listFiles()
+        val files = dir.listFiles()
             ?.filter { it.isFile && it.name.startsWith("app-") }
-            ?.maxByOrNull { it.lastModified() }
+            ?.sortedByDescending { it.lastModified() }
             ?: return emptyList()
-        return runCatching { file.readLines().takeLast(max) }.getOrDefault(emptyList())
+        val out = ArrayDeque<String>()
+        files.forEach { file ->
+            val lines = runCatching { file.readLines() }.getOrDefault(emptyList())
+            for (index in lines.indices.reversed()) {
+                out.addFirst(lines[index])
+                if (out.size >= max) return out.toList()
+            }
+        }
+        return out.toList()
+    }
+
+    /** 日志目录里全部文件的总大小，用于日志页显示占用 */
+    fun totalBytes(): Long {
+        val dir = ensureDir() ?: return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    /** 删除全部日志文件（含归档与崩溃快照），目录保留 */
+    fun clearAll() {
+        val dir = ensureDir() ?: return
+        dir.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
     }
 
     /** 清掉目录缓存并重新解析；目录不再依赖存储权限，保留给页面刷新用 */

@@ -64,6 +64,7 @@ val ScreenPadding = 20.dp
  * @param subtitle 标题下的一句话，放数量、状态这类信息
  * @param onBack 传了就在左侧画返回键，二级页与覆盖页都用这个
  * @param leading 需要别的左侧内容时用，与 onBack 二选一
+ * @param help 传了就在右侧画问号按钮，点击弹出页面说明
  * @param search 传了就在右侧放搜索按钮，点开时标题行整行换成输入框，收起时清空关键词
  * @param actions 右侧动作，按钮顺序即书写顺序
  */
@@ -74,6 +75,7 @@ fun RioluTopBar(
     subtitle: String? = null,
     onBack: (() -> Unit)? = null,
     leading: (@Composable () -> Unit)? = null,
+    help: HelpContent? = null,
     search: SearchState? = null,
     searchHint: String = "搜索",
     actions: @Composable RowScope.() -> Unit = {},
@@ -144,6 +146,9 @@ fun RioluTopBar(
                             }
                         }
                         actions()
+                        if (help != null) {
+                            HelpIconButton(content = help)
+                        }
                         if (search != null) {
                             RioluIconButton(
                                 icon = RioluIcons.search,

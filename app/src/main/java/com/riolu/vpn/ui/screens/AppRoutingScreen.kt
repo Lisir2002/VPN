@@ -53,6 +53,8 @@ import com.riolu.vpn.ui.AppCatalog
 import com.riolu.vpn.ui.AppCategory
 import com.riolu.vpn.ui.AppEntry
 import com.riolu.vpn.ui.components.GlassActionBar
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.GlassBarCanvas
 import com.riolu.vpn.ui.components.GlassBarScrim
 import com.riolu.vpn.ui.components.LocalBarReserve
@@ -166,6 +168,7 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
         RioluTopBar(
             title = "分应用代理",
             onBack = onBack,
+            help = RoutingHelp,
             search = search,
             searchHint = "搜索应用名称或包名",
         )
@@ -188,40 +191,14 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "mode") {
-                Column {
-                    RioluSegmented(
-                        options = AppRoutingMode.entries.map { it.title },
-                        selectedIndex = AppRoutingMode.entries.indexOf(edit),
-                        onSelect = { edit = AppRoutingMode.entries[it] },
-                    )
-                    Spacer(modifier = Modifier.height(RioluSpace.xs))
-                    Text(
-                        text = edit.summary,
-                        style = RioluType.body,
-                        color = t.textSecondary,
-                    )
-                }
+                RioluSegmented(
+                    options = AppRoutingMode.entries.map { it.title },
+                    selectedIndex = AppRoutingMode.entries.indexOf(edit),
+                    onSelect = { edit = AppRoutingMode.entries[it] },
+                )
             }
 
-            if (edit == AppRoutingMode.Global) {
-                item(key = "globalHint") {
-                    RioluCard {
-                        Column(modifier = Modifier.padding(RioluSpace.md)) {
-                            Text(
-                                text = "现在所有应用的数据都会进入隧道",
-                                style = RioluType.headline,
-                                color = t.textPrimary,
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "想只让某几个应用走隧道，选「仅选定」；想给银行、支付这类应用放行，选「排除选定」。",
-                                style = RioluType.caption,
-                                color = t.textSecondary,
-                            )
-                        }
-                    }
-                }
-            } else {
+            if (edit != AppRoutingMode.Global) {
                 item(key = "categories") {
                     Row(
                         modifier = Modifier
@@ -323,35 +300,6 @@ internal fun AppRoutingScreen(repo: Repository, onBack: () -> Unit) {
                     }
                 }
 
-                item(key = "tailNote") {
-                    Column {
-                        RioluDivider()
-                        Spacer(modifier = Modifier.height(RioluSpace.sm))
-                        Text(
-                            text = "外部程序是你自己安装的，内部程序是厂商预装的，系统程序是没有桌面图标的系统组件。",
-                            style = RioluType.caption,
-                            color = t.textTertiary,
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "进入隧道的应用仍按订阅里的规则分流，国内站点照常直连。",
-                            style = RioluType.caption,
-                            color = t.textTertiary,
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "改动名单会重建隧道，正在连接时会短暂断流。",
-                            style = RioluType.caption,
-                            color = t.textTertiary,
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "勾选系统程序后它们的流量同样进隧道，可能影响推送与系统服务，谨慎勾选。",
-                            style = RioluType.caption,
-                            color = t.textTertiary,
-                        )
-                    }
-                }
             }
         }
         // 压暗必须落在采样层内部，胶囊里取到的画面才不会比两侧亮
@@ -548,3 +496,28 @@ private fun AppIcon(packageName: String, size: Dp) {
         }
     }
 }
+private val RoutingHelp = HelpContent(
+    title = "分应用代理",
+    sections = listOf(
+        HelpSection(
+            heading = "全局模式",
+            body = "所有应用的数据都会进入隧道。",
+        ),
+        HelpSection(
+            heading = "仅选定",
+            body = "只有勾选的应用走隧道，其余应用直接联网。",
+        ),
+        HelpSection(
+            heading = "排除选定",
+            body = "勾选的应用不经过隧道，适合给银行、支付这类应用放行，其余应用走隧道。",
+        ),
+        HelpSection(
+            heading = "分类与规则",
+            body = "外部程序是你自己安装的，内部程序是厂商预装的，系统程序是没有桌面图标的系统组件。进入隧道的应用仍按订阅里的规则分流，国内站点照常直连。",
+        ),
+        HelpSection(
+            heading = "生效方式",
+            body = "改动名单会重建隧道，正在连接时会短暂断流。勾选系统程序后它们的流量同样进隧道，可能影响推送与系统服务，谨慎勾选。",
+        ),
+    ),
+)

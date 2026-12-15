@@ -33,6 +33,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.riolu.vpn.BuildConfig
 import com.riolu.vpn.data.Repository
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluCard
@@ -78,7 +80,7 @@ internal fun UpdateScreen(repo: Repository, onBack: () -> Unit) {
         if (releases.isEmpty() && !checking) vm.checkAppUpdate(quiet = true)
     }
 
-    ProfileSubPage(title = ProfilePage.Update.title, onBack = onBack) {
+    ProfileSubPage(title = ProfilePage.Update.title, onBack = onBack, help = UpdateHelp) {
         RioluCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(horizontal = RioluSpace.md, vertical = RioluSpace.xs)) {
                 RioluInfoRow(label = "当前版本", value = BuildConfig.VERSION_NAME)
@@ -159,26 +161,6 @@ internal fun UpdateScreen(repo: Repository, onBack: () -> Unit) {
             }
         }
 
-        Spacer(modifier = Modifier.height(RioluSpace.lg))
-        SectionTitle(text = "说明")
-        Spacer(modifier = Modifier.height(RioluSpace.xs))
-        Text(
-            text = "更新包从仓库发布页下载，会自动挑选能连通的线路，断线后换线路接着下。",
-            style = RioluType.footnote,
-            color = t.textTertiary,
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = "安装包与当前版本使用同一签名，可以直接覆盖安装，账号、节点收藏与主题设置都会保留。",
-            style = RioluType.footnote,
-            color = t.textTertiary,
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = "系统提示「签名不一致」时，说明手机上装的是别的来源的包，需要先卸载再装。",
-            style = RioluType.footnote,
-            color = t.textTertiary,
-        )
     }
 }
 
@@ -411,3 +393,21 @@ private fun ReleaseLog(release: AppRelease, folded: Boolean) {
         }
     }
 }
+
+private val UpdateHelp = HelpContent(
+    title = "软件更新",
+    sections = listOf(
+        HelpSection(
+            heading = "下载",
+            body = "更新包从仓库发布页下载，会自动挑选能连通的线路，断线后换线路接着下。",
+        ),
+        HelpSection(
+            heading = "覆盖安装",
+            body = "安装包与当前版本使用同一签名，可以直接覆盖安装，账号、节点收藏与主题设置都会保留。",
+        ),
+        HelpSection(
+            heading = "签名不一致",
+            body = "系统提示「签名不一致」时，说明手机上装的是别的来源的包，需要先卸载再装。",
+        ),
+    ),
+)

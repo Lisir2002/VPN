@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -19,15 +18,15 @@ import androidx.compose.ui.platform.LocalContext
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.system.AppPermissions
 import com.riolu.vpn.system.PermissionKind
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluCard
-import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluInfoRow
 import com.riolu.vpn.ui.components.SectionTitle
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluSpace
-import com.riolu.vpn.ui.theme.RioluType
 import com.riolu.vpn.ui.theme.dangerColor
 
 /**
@@ -36,7 +35,6 @@ import com.riolu.vpn.ui.theme.dangerColor
 @Composable
 internal fun PermissionsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
-    val t = LocalTokens.current
     var needsNotification by remember { mutableStateOf(AppPermissions.needsNotification(context)) }
     var vpnGranted by remember { mutableStateOf(VpnService.prepare(context) == null) }
 
@@ -54,25 +52,18 @@ internal fun PermissionsScreen(onBack: () -> Unit) {
         }.onFailure { RioluLogger.e("Permission", "无法打开系统设置页", it) }
     }
 
-    ProfileSubPage(title = ProfilePage.Permissions.title, onBack = onBack) {
+    ProfileSubPage(title = ProfilePage.Permissions.title, onBack = onBack, help = PermissionsHelp) {
         SectionTitle(text = "日志存储")
         Spacer(modifier = Modifier.height(RioluSpace.xs))
         RioluCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(horizontal = RioluSpace.md, vertical = RioluSpace.xs)) {
                 RioluInfoRow(label = "保存位置", value = "应用专属目录")
-                RioluDivider()
-                Text(
-                    text = "运行日志保存在应用专属目录，无需存储权限，可在日志页通过分享导出。",
-                    style = RioluType.caption,
-                    color = t.textTertiary,
-                )
             }
         }
         Spacer(modifier = Modifier.height(RioluSpace.lg))
 
         PermissionBlock(
             title = "通知",
-            description = "连接状态与内核更新提示走系统通知。",
             granted = !needsNotification,
             actionText = "去开启",
             onAction = { openSettings(PermissionKind.Notification) },
@@ -87,24 +78,14 @@ internal fun PermissionsScreen(onBack: () -> Unit) {
                     label = "授权状态",
                     value = if (vpnGranted) "已授权" else "首次连接时申请",
                 )
-                RioluDivider()
-                RioluInfoRow(label = "说明", value = "由系统弹窗确认，无需手动设置")
             }
         }
-
-        Spacer(modifier = Modifier.height(RioluSpace.lg))
-        Text(
-            text = "授权后返回本页即刷新状态，无需重启应用。",
-            style = RioluType.footnote,
-            color = t.textTertiary,
-        )
     }
 }
 
 @Composable
 private fun PermissionBlock(
     title: String,
-    description: String,
     granted: Boolean,
     actionText: String,
     onAction: () -> Unit,
@@ -119,7 +100,6 @@ private fun PermissionBlock(
                 value = if (granted) "已开启" else "未开启",
                 valueColor = if (granted) t.textPrimary else t.dangerColor,
             )
-            Text(text = description, style = RioluType.caption, color = t.textTertiary)
             if (!granted) {
                 Spacer(modifier = Modifier.height(RioluSpace.sm))
                 RioluButton(
@@ -132,3 +112,21 @@ private fun PermissionBlock(
         }
     }
 }
+
+private val PermissionsHelp = HelpContent(
+    title = "权限管理",
+    sections = listOf(
+        HelpSection(
+            heading = "日志存储",
+            body = "运行日志保存在应用专属目录，无需存储权限，可在日志页通过分享导出。",
+        ),
+        HelpSection(
+            heading = "通知",
+            body = "连接状态与内核更新提示走系统通知；首次连接时系统会申请通知权限。",
+        ),
+        HelpSection(
+            heading = "VPN 隧道",
+            body = "由系统弹窗确认，无需手动设置。授权后返回本页即刷新状态，无需重启应用。",
+        ),
+    ),
+)

@@ -82,6 +82,8 @@ import com.riolu.vpn.core.model.VpnStatus
 import com.riolu.vpn.core.model.formatGb
 import com.riolu.vpn.core.model.toTrafficGb
 import com.riolu.vpn.ui.enterUp
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluMetric
@@ -123,6 +125,8 @@ fun HomeScreen(
     onOpenNode: (String) -> Unit,
     onOpenRouting: () -> Unit,
     onOpenUsage: () -> Unit,
+    isGuest: Boolean = false,
+    onLogin: (() -> Unit)? = null,
 ) {
     val t = LocalTokens.current
     // T05：21 处 collectAsState 聚合为单一 HomeUiState，交互与视觉零变化
@@ -169,6 +173,16 @@ fun HomeScreen(
         ).take(RECOMMEND_COUNT)
     }
 
+    // 游客模式没有登录，先提示登录；已登录时按原有路径连接或挑最优节点
+    val onToggleConnect: () -> Unit = {
+        when {
+            isGuest -> vm.postNotice("请先登录账号后再连接")
+            status is VpnStatus.Connected -> context.stopVpn()
+            selected != null -> connect(selected)
+            else -> vm.pickBestAndConnect(connect)
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -177,6 +191,7 @@ fun HomeScreen(
         Column(modifier = Modifier.fillMaxSize()) {
             RioluTopBar(
                 title = "精灵VPN",
+                help = HomeHelp,
                 actions = {
                     DarkIconButton(
                         icon = RioluIcons.refresh,
@@ -212,16 +227,7 @@ fun HomeScreen(
                         delay = selected?.let { delays[it] },
                         speed = speed,
                         progress = testProgress,
-                        onToggle = {
-                            if (status is VpnStatus.Connected) {
-                                context.stopVpn()
-                            } else if (selected != null) {
-                                connect(selected)
-                            } else {
-                                // 没选过节点：先全量测速挑最低延迟，进度显示在连接卡片上
-                                vm.pickBestAndConnect(connect)
-                            }
-                        },
+                        onToggle = onToggleConnect,
                         routingMode = routingMode,
                         routingSummary = routingSummary,
                         allowed = routingAllowed,
@@ -257,6 +263,8 @@ fun HomeScreen(
                         subscribedAt = subscribedAt,
                         onSync = { vm.syncAccountAndSubscription() },
                         onOpenSubscription = { subscriptionOpen = true },
+                        guest = isGuest,
+                        onLogin = onLogin,
                     )
                 }
 
@@ -266,10 +274,19 @@ fun HomeScreen(
 
                 if (recommended.isEmpty()) {
                     item(key = "empty") {
-                        HomeEmptyState(
-                            title = if (lastError != null) "节点读取失败" else "还没有节点",
-                            description = lastError ?: "点右上角刷新，重新读取订阅里的节点",
-                        )
+                        if (isGuest) {
+                            HomeEmptyState(
+                                title = "登录后同步订阅节点",
+                                description = "登录账号后自动读取订阅里的节点",
+                                actionText = "去登录",
+                                onAction = onLogin,
+                            )
+                        } else {
+                            HomeEmptyState(
+                                title = if (lastError != null) "节点读取失败" else "还没有节点",
+                                description = lastError ?: "点右上角刷新，重新读取订阅里的节点",
+                            )
+                        }
                     }
                 } else {
                     itemsIndexed(recommended, key = { _, node -> node.id }) { index, node ->
@@ -307,7 +324,11 @@ fun HomeScreen(
         }
 
         if (subscriptionOpen) {
-            NodeSubscriptionSheet(repo = repo, onDismiss = { subscriptionOpen = false })
+            NodeSubscriptionSheet(
+                repo = repo,
+                onDismiss = { subscriptionOpen = false },
+                onLogin = onLogin,
+            )
         }
     }
 }
@@ -652,6 +673,8 @@ private fun PlanCard(
     subscribedAt: Long,
     onSync: () -> Unit,
     onOpenSubscription: () -> Unit,
+    guest: Boolean = false,
+    onLogin: (() -> Unit)? = null,
 ) {
     val t = LocalTokens.current
     val used = user?.usedGb.toTrafficGb()
@@ -675,7 +698,11 @@ private fun PlanCard(
                 style = TextStyle(fontSize = 13.sp, color = t.textSecondary),
                 modifier = Modifier.weight(1f),
             )
-            SyncChip(working = working, onClick = onSync)
+            SyncChip(
+                working = working,
+                guest = guest,
+                onClick = if (guest) (onLogin ?: {}) else onSync,
+            )
         }
         Spacer(modifier = Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.Bottom) {
@@ -701,6 +728,7 @@ private fun PlanCard(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = when {
+                    guest -> "登录后查看套餐余量"
                     user == null -> "套餐信息读取中"
                     remaining == null -> "套餐流量未知"
                     remaining <= 0 -> "流量已用尽"
@@ -716,7 +744,7 @@ private fun PlanCard(
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = planCaption(user, updatedAt),
+            text = if (guest) "登录后自动同步套餐与订阅" else planCaption(user, updatedAt),
             style = TextStyle(fontSize = 12.sp, color = t.textTertiary),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -734,7 +762,7 @@ private fun PlanCard(
                 .clickable(
                     interactionSource = subscriptionInteraction,
                     indication = null,
-                    onClick = onOpenSubscription,
+                    onClick = if (guest) (onLogin ?: {}) else onOpenSubscription,
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -746,6 +774,7 @@ private fun PlanCard(
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = when {
+                        guest -> "登录后同步"
                         nodeCount == 0 -> "还没拉取"
                         subscribedAt > 0L -> "$nodeCount 个 · ${relativeTime(subscribedAt)}更新"
                         else -> "$nodeCount 个"
@@ -765,7 +794,7 @@ private fun PlanCard(
 
 /** 同步胶囊：文字随状态变，不做旋转图标，避免整卡注意力被吸走 */
 @Composable
-private fun SyncChip(working: Boolean, onClick: () -> Unit) {
+private fun SyncChip(working: Boolean, guest: Boolean = false, onClick: () -> Unit) {
     val t = LocalTokens.current
     Box(
         modifier = Modifier
@@ -782,7 +811,11 @@ private fun SyncChip(working: Boolean, onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = if (working) "同步中" else "同步",
+            text = when {
+                guest -> "登录"
+                working -> "同步中"
+                else -> "同步"
+            },
             style = TextStyle(fontSize = 12.sp, color = if (working) t.textTertiary else t.textPrimary),
         )
     }
@@ -810,7 +843,12 @@ private fun expiryText(user: UserSummary?): String {
 }
 
 @Composable
-private fun HomeEmptyState(title: String, description: String) {
+private fun HomeEmptyState(
+    title: String,
+    description: String,
+    actionText: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
     val t = LocalTokens.current
     Column(
         modifier = Modifier
@@ -827,6 +865,14 @@ private fun HomeEmptyState(title: String, description: String) {
             text = description,
             style = TextStyle(fontSize = 13.sp, color = t.textSecondary),
         )
+        if (actionText != null && onAction != null) {
+            Spacer(modifier = Modifier.height(16.dp))
+            RioluButton(
+                text = actionText,
+                onClick = onAction,
+                style = RioluButtonStyle.Secondary,
+            )
+        }
     }
 }
 
@@ -1192,3 +1238,25 @@ private fun UsageCard(
         )
     }
 }
+
+private val HomeHelp = HelpContent(
+    title = "首页",
+    sections = listOf(
+        HelpSection(
+            heading = "连接与分流",
+            body = "点连接按钮即可开始或断开隧道。左右滑动顶部卡片可切换连接、分应用代理与使用记录；连接中改动分流模式会重建隧道，节点保持不变。",
+        ),
+        HelpSection(
+            heading = "套餐余量",
+            body = "登录后显示剩余流量、到期时间与套餐名。「同步」会同时刷新套餐与节点订阅。",
+        ),
+        HelpSection(
+            heading = "推荐节点",
+            body = "只列出最值得用的几个节点，按在线状态与延迟排序，完整列表在节点页。",
+        ),
+        HelpSection(
+            heading = "游客模式",
+            body = "未登录时不会同步套餐与节点，登录账号后自动恢复。",
+        ),
+    ),
+)

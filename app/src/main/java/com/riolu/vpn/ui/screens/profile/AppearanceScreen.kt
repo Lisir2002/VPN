@@ -57,6 +57,8 @@ import com.riolu.vpn.ui.theme.FontScale
 import com.riolu.vpn.ui.theme.LocalAppFont
 import com.riolu.vpn.ui.theme.LocalFontScale
 import com.riolu.vpn.ui.theme.LocalTokens
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
 import com.riolu.vpn.ui.theme.ThemeMode
@@ -106,16 +108,7 @@ internal fun AppearanceScreen(
         }
     }
 
-    ProfileSubPage(title = ProfilePage.Appearance.title, onBack = onBack) {
-
-        Text(
-            text = "配色取自传统色谱，背景、卡片、文字都由同一色相推出，状态色保持不变。",
-            style = RioluType.captionLarge,
-            color = t.textSecondary,
-        )
-
-        Spacer(modifier = Modifier.height(RioluSpace.sm))
-
+    ProfileSubPage(title = ProfilePage.Appearance.title, onBack = onBack, help = AppearanceHelp) {
         SectionTitle(text = "深浅")
         Spacer(modifier = Modifier.height(RioluSpace.xs))
         ModeSegment(
@@ -272,13 +265,6 @@ internal fun AppearanceScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(RioluSpace.md))
-
-        Text(
-            text = "安装包里只有系统字体。其余字体放在发布页的字体目录里，应用只认清单，目录里加了新字体，这里就会多出一项，不用更新应用。",
-            style = RioluType.footnote,
-            color = t.textTertiary,
-        )
     }
 
     pending?.let { pack ->
@@ -352,12 +338,6 @@ private fun FontPackDialog(
                             text = "${pack.note}，约 ${FontCatalog.sizeText(pack.sizeBytes)}。",
                             style = RioluType.body,
                             color = t.textSecondary,
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "下载后存在应用私有目录，不占相册也不上传任何数据，随时可以在这里删掉。",
-                            style = RioluType.caption,
-                            color = t.textTertiary,
                         )
                     }
                 }
@@ -637,3 +617,25 @@ private fun ScaleChip(
         )
     }
 }
+
+private val AppearanceHelp = HelpContent(
+    title = "主题与字体",
+    sections = listOf(
+        HelpSection(
+            heading = "配色",
+            body = "配色取自传统色谱，背景、卡片、文字都由同一色相推出，状态色保持不变；深浅模式可选跟随系统、亮色或暗色。",
+        ),
+        HelpSection(
+            heading = "字体",
+            body = "安装包里只有系统字体，其余字体放在发布页的字体目录里，应用只认清单，目录里加了新字体这里会多出一项，不用更新应用。",
+        ),
+        HelpSection(
+            heading = "字体资源包",
+            body = "资源包下载后存在应用私有目录，不占相册也不上传任何数据，随时可以在这里删掉；删除正在使用的字体会先切回系统字体。",
+        ),
+        HelpSection(
+            heading = "字号比例",
+            body = "字号只由应用内的比例设置决定，系统字体大小不会再次放大界面。",
+        ),
+    ),
+)

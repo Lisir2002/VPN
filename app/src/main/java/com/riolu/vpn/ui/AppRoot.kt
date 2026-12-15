@@ -58,7 +58,6 @@ import com.riolu.vpn.ui.components.GlassBottomBar
 import com.riolu.vpn.ui.components.glassActionBarReserve
 import com.riolu.vpn.ui.components.LocalBarChrome
 import com.riolu.vpn.ui.components.LocalBarReserve
-import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.PermissionDialog
 import com.riolu.vpn.ui.components.RioluNotice
 import com.riolu.vpn.ui.components.rememberGlassBarTokens
@@ -118,6 +117,11 @@ fun AppRoot(repo: Repository) {
     // 屏蔽系统字体大小对 sp 的二次放大：界面尺寸按 dp 固定，
     // 字号只由应用内的字号设置决定，两处叠加会把固定高度的组件挤爆
     val baseDensity = LocalDensity.current
+    // 游客模式下点登录入口时临时盖一层登录页，返回即回到主界面
+    var loginOverlay by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(auth) {
+        if (auth is AuthState.LoggedIn) loginOverlay = false
+    }
     CompositionLocalProvider(
         LocalDensity provides Density(density = baseDensity.density, fontScale = 1f),
         LocalTokens provides tokens,
@@ -130,7 +134,23 @@ fun AppRoot(repo: Repository) {
                 val hint by repo.startupHint.collectAsState()
                 LoadingScreen(hint = hint)
             }
-            AuthState.LoggedOut -> LoginScreen(repo = repo)
+            AuthState.LoggedOut -> LoginScreen(
+                repo = repo,
+                onGuest = { repo.enterGuest() },
+            )
+            AuthState.Guest -> {
+                if (loginOverlay) {
+                    LoginScreen(repo = repo, onBack = { loginOverlay = false })
+                } else {
+                    MainScaffold(
+                        repo = repo,
+                        appearance = appearance,
+                        onAppearance = setAppearance,
+                        isGuest = true,
+                        onLogin = { loginOverlay = true },
+                    )
+                }
+            }
             AuthState.LoggedIn -> MainScaffold(
                 repo = repo,
                 appearance = appearance,
@@ -163,13 +183,6 @@ private fun LoadingScreen(hint: String) {
             color = tokens.textPrimary,
             textAlign = TextAlign.Center,
         )
-        Spacer(modifier = Modifier.height(RioluSpace.xs))
-        Text(
-            text = "线路不可用时自动切换，无需手动选择",
-            style = RioluType.captionLarge,
-            color = tokens.textSecondary,
-            textAlign = TextAlign.Center,
-        )
     }
 }
 
@@ -179,6 +192,8 @@ private fun MainScaffold(
     repo: Repository,
     appearance: Appearance,
     onAppearance: (Appearance) -> Unit,
+    isGuest: Boolean = false,
+    onLogin: (() -> Unit)? = null,
 ) {
     var tab by rememberSaveable { mutableStateOf(MainTab.Home) }
     var detailNode by rememberSaveable { mutableStateOf<String?>(null) }
@@ -259,8 +274,15 @@ private fun MainScaffold(
                                     onOpenNode = { detailNode = it },
                                     onOpenRouting = { routingOpen = true },
                                     onOpenUsage = { usageOpen = true },
+                                    isGuest = isGuest,
+                                    onLogin = onLogin,
                                 )
-                                MainTab.Nodes -> NodesScreen(repo = repo, onOpenNode = { detailNode = it })
+                                MainTab.Nodes -> NodesScreen(
+                                    repo = repo,
+                                    onOpenNode = { detailNode = it },
+                                    isGuest = isGuest,
+                                    onLogin = onLogin,
+                                )
                                 MainTab.ComingSoon -> ComingSoonScreen(
                                     title = "这一栏还在开发",
                                     description = "以后会放订阅与用量相关的设置，具体形态还在定。",
@@ -272,6 +294,8 @@ private fun MainScaffold(
                                     repo = repo,
                                     appearance = appearance,
                                     onAppearance = onAppearance,
+                                    isGuest = isGuest,
+                                    onLogin = onLogin,
                                 )
                             }
                         }

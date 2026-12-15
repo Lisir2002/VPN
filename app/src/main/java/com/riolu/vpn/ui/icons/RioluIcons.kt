@@ -377,6 +377,18 @@ object RioluIcons {
         close()
     }
 
+    /** 问号帮助：圆圈里一个问号，用于页面说明入口 */
+    val help = lineIcon("help") {
+        circle(12f, 12f, 8.5f)
+        moveTo(9.6f, 9.4f)
+        curveTo(9.6f, 7.9f, 10.7f, 7f, 12f, 7f)
+        curveTo(13.4f, 7f, 14.4f, 7.9f, 14.4f, 9.2f)
+        curveTo(14.4f, 10.5f, 13.5f, 11f, 12.4f, 11.7f)
+        curveTo(12f, 12f, 12f, 12.4f, 12f, 13f)
+        moveTo(12f, 16.4f)
+        lineTo(12f, 16.6f)
+    }
+
     val chevronDown = lineIcon("chevronDown") {
         moveTo(5.5f, 9.5f)
         lineTo(12f, 16f)

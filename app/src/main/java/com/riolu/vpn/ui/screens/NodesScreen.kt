@@ -1,7 +1,11 @@
 package com.riolu.vpn.ui.screens
 
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.HideBottomBar
 import com.riolu.vpn.ui.components.LocalBarReserve
+import com.riolu.vpn.ui.components.RioluButton
+import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.RioluTopBar
 import com.riolu.vpn.ui.components.SearchState
 import androidx.activity.compose.BackHandler
@@ -118,6 +122,8 @@ private fun hintStyle(t: ColorTokens) = TextStyle(
 fun NodesScreen(
     repo: Repository,
     onOpenNode: (String) -> Unit,
+    isGuest: Boolean = false,
+    onLogin: (() -> Unit)? = null,
 ) {
     val t = LocalTokens.current
     // T05 推广：9 处 collectAsState 聚合为单一 NodesUiState，交互与视觉零变化
@@ -198,6 +204,7 @@ fun NodesScreen(
         Column(modifier = Modifier.fillMaxSize()) {
             RioluTopBar(
                 title = "全球节点",
+                help = NodesHelp,
                 subtitle = when {
                     timeouts.values.any { it } -> "${nodes.size} 个 · ${timeouts.values.count { it }} 个超时"
                     nodes.isNotEmpty() -> "${nodes.size} 个节点"
@@ -255,12 +262,22 @@ fun NodesScreen(
             Spacer(modifier = Modifier.height(8.dp))
 
             if (visible.isEmpty()) {
-                NodesEmptyState(
-                    title = if (nodes.isEmpty()) "还没有节点" else "没有匹配的节点",
-                    description = lastError
-                        ?: if (nodes.isEmpty()) "先刷新首页读取订阅" else "换个筛选条件或关键词试试",
-                    modifier = Modifier.weight(1f),
-                )
+                if (isGuest && nodes.isEmpty()) {
+                    NodesEmptyState(
+                        title = "登录后同步节点",
+                        description = "登录账号后自动读取订阅里的节点",
+                        modifier = Modifier.weight(1f),
+                        actionText = "去登录",
+                        onAction = onLogin,
+                    )
+                } else {
+                    NodesEmptyState(
+                        title = if (nodes.isEmpty()) "还没有节点" else "没有匹配的节点",
+                        description = lastError
+                            ?: if (nodes.isEmpty()) "先刷新首页读取订阅" else "换个筛选条件或关键词试试",
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             } else {
                 LazyColumn(
                     modifier = Modifier.weight(1f),
@@ -484,6 +501,8 @@ private fun NodesEmptyState(
     title: String,
     description: String,
     modifier: Modifier = Modifier,
+    actionText: String? = null,
+    onAction: (() -> Unit)? = null,
 ) {
     val t = LocalTokens.current
     Column(
@@ -497,6 +516,14 @@ private fun NodesEmptyState(
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(text = description, style = hintStyle(t))
+        if (actionText != null && onAction != null) {
+            Spacer(modifier = Modifier.height(16.dp))
+            RioluButton(
+                text = actionText,
+                onClick = onAction,
+                style = RioluButtonStyle.Secondary,
+            )
+        }
     }
 }
 
@@ -774,3 +801,21 @@ private fun bucketMatches(bucket: String, delay: Int): Boolean = when (bucket) {
     "<300ms" -> delay < 300
     else -> delay >= 300
 }
+
+private val NodesHelp = HelpContent(
+    title = "全球节点",
+    sections = listOf(
+        HelpSection(
+            heading = "范围与筛选",
+            body = "顶部可切换全部、可用与收藏；可用只排除测速超时的节点。右上角漏斗可按地区、协议、倍率与延迟筛选。",
+        ),
+        HelpSection(
+            heading = "测速",
+            body = "点节点上的表盘测单个节点的握手延迟，右上角表盘可全量测速；测速结果是本机到节点的握手延迟，不代表实际带宽。",
+        ),
+        HelpSection(
+            heading = "收藏与切换",
+            body = "点爱心收藏节点；连接中直接点其他节点即可热切换，长按或点详情进入节点详情页。",
+        ),
+    ),
+)

@@ -48,6 +48,9 @@ class AccountRepository(
     /** 冷启动快照：账号先拿上次的顶上，站点校验在后台慢慢跑 */
     private val cachePrefs = context.getSharedPreferences("riolu_cache", Context.MODE_PRIVATE)
 
+    /** 游客模式偏好：单独存放，退出登录清缓存时不会把它一起清掉 */
+    private val guestPrefs = context.getSharedPreferences("riolu_guest", Context.MODE_PRIVATE)
+
     val auth = MutableStateFlow<AuthState>(AuthState.Checking)
     val user = MutableStateFlow<UserSummary?>(null)
     val flowRecords = MutableStateFlow<List<FlowRecord>>(emptyList())
@@ -128,7 +131,12 @@ class AccountRepository(
             this.lineName.value = lineName
             startupHint.value = "线路已就绪 · $lineName"
             if (portal.savedEmail() == null) {
-                auth.value = AuthState.LoggedOut
+                if (guestMode()) {
+                    RioluLogger.i("Repository", "游客模式进入，未登录使用本地功能")
+                    auth.value = AuthState.Guest
+                } else {
+                    auth.value = AuthState.LoggedOut
+                }
                 scope.launch { runCatching { portal.prepare() } }
                 return
             }
@@ -251,12 +259,25 @@ class AccountRepository(
     /** 登录页预填用：上次记住的账号 */
     fun savedEmail(): String? = portal.savedEmail()
 
+    /** 是否处于游客模式：不登录也能进入应用 */
+    fun guestMode(): Boolean = guestPrefs.getBoolean(KEY_GUEST, false)
+
+    /** 不登录直接进入应用；已登录时忽略 */
+    fun enterGuest() {
+        if (auth.value is AuthState.LoggedIn) return
+        guestPrefs.edit().putBoolean(KEY_GUEST, true).apply()
+        stopPlanWatch()
+        RioluLogger.i("Repository", "选择游客模式，不登录进入应用")
+        auth.value = AuthState.Guest
+    }
+
     suspend fun login(email: String, password: String, remember: Boolean): String? {
         busy.value = true
         return try {
             when (val outcome = portal.login(email, password, remember)) {
                 is LoginOutcome.Success -> {
                     RioluLogger.i("Repository", "登录成功")
+                    guestPrefs.edit().putBoolean(KEY_GUEST, false).apply()
                     auth.value = AuthState.LoggedIn
                     startPlanWatch()
                     refreshAll()
@@ -378,6 +399,7 @@ class AccountRepository(
 
     fun logout() {
         RioluLogger.i("Repository", "退出登录")
+        guestPrefs.edit().putBoolean(KEY_GUEST, false).apply()
         stopPlanWatch()
         nodes.clearOnLogout()
         CoreManager.stop()
@@ -507,6 +529,7 @@ class AccountRepository(
         const val CACHE_TRUST_MILLIS = 12 * 60 * 60 * 1000L
         const val KEY_USER_CACHE = "account_user"
         const val KEY_VERIFIED = "verified_at"
+        const val KEY_GUEST = "guest_mode"
         const val PLAN_REFRESH_MILLIS = 30_000L
     }
 }

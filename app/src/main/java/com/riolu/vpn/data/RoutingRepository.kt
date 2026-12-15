@@ -1,6 +1,7 @@
 package com.riolu.vpn.data
 
 import android.content.Context
+import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.vpn.AppRouting
 import com.riolu.vpn.vpn.AppRoutingMode
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +28,10 @@ class RoutingRepository(
         routingMode.value = mode
         routingAllowed.value = allowed - self
         routingDenied.value = denied - self
+        RioluLogger.i(
+            "Routing",
+            "保存分流设置：${mode.title}，仅选定 ${routingAllowed.value.size} 个，排除选定 ${routingDenied.value.size} 个",
+        )
     }
 
     /** 首页与设置页共用的一句话结论 */

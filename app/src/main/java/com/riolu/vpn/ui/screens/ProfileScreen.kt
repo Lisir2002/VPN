@@ -31,8 +31,9 @@ import com.riolu.vpn.BuildConfig
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.vpn.AppRouting
 import com.riolu.vpn.core.model.trafficText
-import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.system.AppPermissions
+import com.riolu.vpn.ui.components.HelpContent
+import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.HideBottomBar
 import com.riolu.vpn.ui.components.LocalBarReserve
 import com.riolu.vpn.ui.components.RioluButton
@@ -77,6 +78,8 @@ fun ProfileScreen(
     repo: Repository,
     appearance: Appearance,
     onAppearance: (Appearance) -> Unit,
+    isGuest: Boolean = false,
+    onLogin: (() -> Unit)? = null,
 ) {
     // T-Profile：10 处 collectAsState 聚合为单一 ProfileUiState，交互与视觉零变化
     val vm: ProfileViewModel = viewModel(factory = ProfileViewModel.factory(repo))
@@ -112,7 +115,12 @@ fun ProfileScreen(
 
     if (current != null) {
         when (current) {
-            ProfilePage.Account -> AccountScreen(repo = repo, onBack = { page = null })
+            ProfilePage.Account -> AccountScreen(
+                repo = repo,
+                onBack = { page = null },
+                isGuest = isGuest,
+                onLogin = onLogin ?: {},
+            )
             ProfilePage.Kernel -> KernelScreen(repo = repo, onBack = { page = null })
             ProfilePage.Permissions -> PermissionsScreen(onBack = { page = null })
             ProfilePage.Appearance -> AppearanceScreen(
@@ -137,6 +145,7 @@ fun ProfileScreen(
         // 顶栏固定，滚动只发生在下面的内容区
         RioluTopBar(
             title = "我的",
+            help = ProfileHelp,
             actions = {
                 RioluIconButton(
                     icon = RioluIcons.refresh,
@@ -160,49 +169,59 @@ fun ProfileScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(interactionSource = accountInteraction, indication = null) {
-                        page = ProfilePage.Account.name
+                        if (isGuest) onLogin?.invoke() else page = ProfilePage.Account.name
                     },
             ) {
                 Column(modifier = Modifier.padding(RioluSpace.md)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = user?.email ?: "未登录",
+                            text = if (isGuest) "游客模式" else user?.email ?: "未登录",
                             style = RioluType.headline,
                             color = t.textPrimary,
                             modifier = Modifier.weight(1f),
                         )
                         Text(
-                            text = "查看 ›",
+                            text = if (isGuest) "登录 ›" else "查看 ›",
                             style = RioluType.captionLarge,
                             color = t.textTertiary,
                         )
                     }
                     Spacer(modifier = Modifier.height(RioluSpace.xs))
                     Row {
-                        RioluTag(text = user?.plan?.takeIf { it.isNotBlank() } ?: "未订阅")
+                        RioluTag(
+                            text = if (isGuest) "未登录" else user?.plan?.takeIf { it.isNotBlank() } ?: "未订阅",
+                        )
                     }
                     Spacer(modifier = Modifier.height(RioluSpace.md))
-                    if (fraction != null) {
-                        LinearProgressIndicator(
-                            progress = { fraction },
-                            modifier = Modifier.fillMaxWidth(),
-                            color = t.textPrimary,
-                            trackColor = t.bgFill,
-                        )
-                        Spacer(modifier = Modifier.height(RioluSpace.xs))
-                    }
-                    Row(modifier = Modifier.fillMaxWidth()) {
+                    if (isGuest) {
                         Text(
-                            text = user.trafficText(),
-                            style = RioluType.captionLarge,
-                            color = t.textSecondary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = "到期 ${expiryText(user)}",
+                            text = "登录后同步套餐与流量",
                             style = RioluType.captionLarge,
                             color = t.textSecondary,
                         )
+                    } else {
+                        if (fraction != null) {
+                            LinearProgressIndicator(
+                                progress = { fraction },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = t.textPrimary,
+                                trackColor = t.bgFill,
+                            )
+                            Spacer(modifier = Modifier.height(RioluSpace.xs))
+                        }
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = user.trafficText(),
+                                style = RioluType.captionLarge,
+                                color = t.textSecondary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "到期 ${expiryText(user)}",
+                                style = RioluType.captionLarge,
+                                color = t.textSecondary,
+                            )
+                        }
                     }
                 }
             }
@@ -245,7 +264,6 @@ fun ProfileScreen(
                     RioluDivider()
                     RioluNavRow(
                         title = "运行日志",
-                        subtitle = RioluLogger.currentStore()?.currentDir()?.absolutePath ?: "应用专属目录",
                         onClick = { page = ProfilePage.Logs.name },
                     )
                 }
@@ -280,19 +298,21 @@ fun ProfileScreen(
             }
 
             Spacer(modifier = Modifier.height(RioluSpace.lg))
-            RioluButton(
-                text = "退出登录",
-                onClick = { vm.logout() },
-                modifier = Modifier.fillMaxWidth(),
-                style = RioluButtonStyle.Outline,
-            )
-
-            Spacer(modifier = Modifier.height(RioluSpace.sm))
-            Text(
-                text = "构建 ${BuildConfig.BUILD_STAMP}",
-                style = RioluType.footnote,
-                color = t.textTertiary,
-            )
+            if (isGuest) {
+                RioluButton(
+                    text = "登录账号",
+                    onClick = { onLogin?.invoke() },
+                    modifier = Modifier.fillMaxWidth(),
+                    style = RioluButtonStyle.Primary,
+                )
+            } else {
+                RioluButton(
+                    text = "退出登录",
+                    onClick = { vm.logout() },
+                    modifier = Modifier.fillMaxWidth(),
+                    style = RioluButtonStyle.Outline,
+                )
+            }
 
             Spacer(modifier = Modifier.height(RioluSpace.xl + LocalBarReserve.current))
         }
@@ -302,3 +322,21 @@ fun ProfileScreen(
         LineSheet(repo = repo, onDismiss = { lineSheetOpen = false })
     }
 }
+
+private val ProfileHelp = HelpContent(
+    title = "我的",
+    sections = listOf(
+        HelpSection(
+            heading = "账号与套餐",
+            body = "登录后在这里查看套餐余量、到期时间、签到与流量明细；点账号卡片进入详情。",
+        ),
+        HelpSection(
+            heading = "游客模式",
+            body = "未登录时显示为游客模式，本地设置照常可用；点账号卡片或底部登录按钮即可登录同步账号与订阅。",
+        ),
+        HelpSection(
+            heading = "应用设置",
+            body = "线路、内核组件、权限、分应用代理、主题与运行日志都在这里集中管理。",
+        ),
+    ),
+)

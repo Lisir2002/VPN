@@ -8,8 +8,8 @@ import com.riolu.vpn.BuildConfig
  * 全局日志门面：双写内存环形缓冲（页面快照）与滚动文件（落盘排查），
  * 同时映射到系统 logcat，开发期可直接抓现场。
  *
- * release 构建（!BuildConfig.DEBUG）默认只放行 WARN 及以上写入 logcat 与日志文件，
- * DEBUG/INFO 直接丢弃，只保留 ERROR/FATAL/WARN。
+ * 发布构建（!BuildConfig.DEBUG）丢弃 DEBUG，但 INFO 及以上仍写内存与文件，
+ * 便于用户分享日志排查问题；logcat 只保留 WARN 及以上，避免刷屏。
  */
 object RioluLogger {
 
@@ -26,8 +26,8 @@ object RioluLogger {
     }
 
     fun log(level: LogLevel, tag: String, message: String, throwable: Throwable? = null) {
-        // release 构建只放行 WARN 及以上（syslog 数值越小越严重），DEBUG/INFO 不落任何地方
-        if (!BuildConfig.DEBUG && level.syslog > LogLevel.WARN.syslog) return
+        // 发布构建丢弃 DEBUG；INFO 及以上保留到快照与文件，logcat 另按级别过滤
+        if (!BuildConfig.DEBUG && level == LogLevel.DEBUG) return
         val record = LogRecord(
             timestamp = System.currentTimeMillis(),
             level = level,
@@ -41,12 +41,14 @@ object RioluLogger {
             while (ring.size > RING_SIZE) ring.removeFirst()
         }
         store?.enqueue(record)
-        when (level) {
-            LogLevel.DEBUG -> Log.d(tag, message, throwable)
-            LogLevel.INFO -> Log.i(tag, message, throwable)
-            LogLevel.WARN -> Log.w(tag, message, throwable)
-            LogLevel.ERROR -> Log.e(tag, message, throwable)
-            LogLevel.FATAL -> Log.wtf(tag, message, throwable)
+        if (BuildConfig.DEBUG || level.syslog <= LogLevel.WARN.syslog) {
+            when (level) {
+                LogLevel.DEBUG -> Log.d(tag, message, throwable)
+                LogLevel.INFO -> Log.i(tag, message, throwable)
+                LogLevel.WARN -> Log.w(tag, message, throwable)
+                LogLevel.ERROR -> Log.e(tag, message, throwable)
+                LogLevel.FATAL -> Log.wtf(tag, message, throwable)
+            }
         }
     }
 
@@ -66,6 +68,12 @@ object RioluLogger {
 
     fun clear() {
         synchronized(ring) { ring.clear() }
+    }
+
+    /** 清空内存快照与已落盘日志文件 */
+    fun clearAll() {
+        synchronized(ring) { ring.clear() }
+        store?.clearAll()
     }
 
     fun d(tag: String, message: String, throwable: Throwable? = null) =

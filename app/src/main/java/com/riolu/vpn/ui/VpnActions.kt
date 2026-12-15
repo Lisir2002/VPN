@@ -1,7 +1,9 @@
 package com.riolu.vpn.ui
 
+import com.riolu.vpn.core.model.AuthState
 import com.riolu.vpn.core.model.formatBytes
 import com.riolu.vpn.data.Repository
+import com.riolu.vpn.log.RioluLogger
 
 import android.content.Context
 import android.content.Intent
@@ -75,12 +77,18 @@ fun rememberVpnConnector(repo: Repository): (String?) -> Unit {
     }
     return { node: String? ->
         scope.launch {
+            if (repo.auth.value is AuthState.Guest) {
+                repo.postNotice("请先登录账号后再连接")
+                return@launch
+            }
             if (repo.routingMode.value == AppRoutingMode.Allow && repo.routingAllowed.value.isEmpty()) {
                 repo.postNotice("「仅选定」模式还没有选择应用，请先选择应用")
                 return@launch
             }
+            RioluLogger.i("VpnActions", "准备发起连接：${node ?: "自动选择"}")
             // 订阅拉取只能在 data 层发起：UI 先保证配置就位，再拉起不依赖 data 的隧道服务
             if (!repo.ensureSubscriptionConfig()) {
+                RioluLogger.w("VpnActions", "连接前订阅配置不可用")
                 repo.postNotice("订阅获取失败，请检查网络")
                 return@launch
             }

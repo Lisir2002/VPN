@@ -124,5 +124,7 @@ sealed interface VpnStatus {
 sealed interface AuthState {
     data object Checking : AuthState
     data object LoggedOut : AuthState
+    /** 游客模式：未登录也能进入应用使用本地设置，账号与订阅相关功能需要登录后才有 */
+    data object Guest : AuthState
     data object LoggedIn : AuthState
 }

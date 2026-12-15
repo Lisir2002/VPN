@@ -215,6 +215,7 @@ class NodeRepository(
     suspend fun measureAll() {
         if (testing.value) return
         testing.value = true
+        RioluLogger.i("Repository", "开始全量测速：${nodes.value.size} 个节点")
         try {
             val map = loadEndpoints()
             val targets = nodes.value.mapNotNull { map[it.name] }
@@ -246,10 +247,15 @@ class NodeRepository(
             measuringNames.value = emptySet()
             testProgress.value = null
             testing.value = false
+            RioluLogger.i(
+                "Repository",
+                "全量测速结束：成功 ${delays.value.size} 个，超时 ${timeouts.value.count { it.value }} 个",
+            )
         }
     }
 
     suspend fun selectNode(name: String) {
+        RioluLogger.i("Repository", "选择节点：$name")
         selected.value = name
         if (CoreManager.running()) {
             coreApi.select(CoreManager.GROUP, name)

@@ -86,13 +86,16 @@ class AppUpdateRepository(
         appDownloading.value = true
         appDownloadError.value = null
         appApkPath.value = null
+        RioluLogger.i("Updater", "开始下载新版安装包：${release.version}")
         val result = AppDownloader.download(context, release) { appDownloadProgress.value = it }
         appDownloading.value = false
         appDownloadProgress.value = null
         result.onSuccess { file ->
             appApkPath.value = file.absolutePath
+            RioluLogger.i("Updater", "安装包下载完成：${file.length()} 字节")
             notice.value = "安装包已下载，点「安装」继续"
         }.onFailure { error ->
+            RioluLogger.w("Updater", "安装包下载失败：${error.message}")
             appDownloadError.value = error.message ?: "下载失败，请稍后重试"
         }
     }
@@ -104,7 +107,9 @@ class AppUpdateRepository(
     /** 把下载好的安装包交给系统安装器 */
     fun installAppUpdate() {
         val path = appApkPath.value ?: return
+        RioluLogger.i("Updater", "交给系统安装器：$path")
         AppDownloader.install(context, File(path)).onFailure { error ->
+            RioluLogger.w("Updater", "无法启动安装：${error.message}")
             appDownloadError.value = "无法启动安装：${error.message}"
         }
     }
