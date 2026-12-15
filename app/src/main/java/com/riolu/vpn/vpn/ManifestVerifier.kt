@@ -22,13 +22,12 @@ object ManifestVerifier {
     /**
      * 清单签名公钥：base64 单行裸公钥（32 字节）。
      *
-     * 当前值是 scripts/sign-manifest.py 生成的**演示密钥**，发布前必须替换：
-     * 1. `python3 scripts/sign-manifest.py generate-key`（新私钥只留发布机，keys/ 不入库）；
-     * 2. 把脚本打印的 Kotlin 常量粘贴到这里；
-     * 3. 用新私钥重签全部清单并随包上传 `.sig`。
+     * 正式发布公钥 2026-02-15（scripts/sign-manifest.py generate-key 生成，
+     * 私钥只留发布机，keys/ 不入库）。密钥轮换时才替换本常量：
+     * 生成新密钥对 → 粘贴脚本打印的常量 → 用新私钥重签全部清单并随包上传 `.sig`。
      * 详见 scripts/README-signing.md。
      */
-    const val MANIFEST_PUBLIC_KEY_BASE64: String = "K5idsJcexVI2nfgXcoMMzkQk6A1Ssmi+cJ0Xe9izLYU="
+    const val MANIFEST_PUBLIC_KEY_BASE64: String = "gb1U2I4ZFqW5CAeHEofsbMrOi/0jo0xW/CCP+Vw2pYY="
 
     /** Ed25519 裸公钥长度（字节） */
     private const val PUBLIC_KEY_BYTES = 32
