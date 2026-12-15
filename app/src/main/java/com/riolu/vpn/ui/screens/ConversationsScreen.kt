@@ -48,13 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -93,9 +87,6 @@ import kotlin.math.roundToInt
 
 /** 左滑露出的操作区宽度：置顶 / 重命名 / 删除各占 60dp */
 private val SwipeActionsWidth = 180.dp
-
-/** 操作画布左缘渐透带占画布宽度的比例：只有左侧四分之一渐透，右侧四分之三不透明 */
-private const val SwipeFadeFraction = 0.25f
 
 /** 滑开或收回的甩动速度阈值（像素/秒） */
 private const val FlingVelocity = 900f
@@ -503,7 +494,7 @@ private fun ConversationItem(
         }
 
         // 左滑展开的操作画布：盖在卡片之上的一整块独立面板，边界不在卡片上做位移，
-        // 而是从卡片右缘向左滑出来。画布只有左侧四分之一渐透，右侧四分之三不透明。
+        // 而是从卡片右缘向左滑出来，整块不透明。
         Box(
             modifier = Modifier
                 .matchParentSize()
@@ -516,27 +507,6 @@ private fun ConversationItem(
                     .fillMaxHeight()
                     .offset { IntOffset((actionsWidthPx - reveal).roundToInt(), 0) }
                     .then(horizontalSwipe)
-                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        drawContent()
-                        val visibleWidth = reveal.coerceIn(0f, size.width)
-                        if (visibleWidth <= 0f) return@drawWithContent
-                        // 渐透带宽度取画布宽度的四分之一（45dp）：从画布左缘渐显到实心，其后保持不透明
-                        val fadeWidth = (actionsWidthPx * SwipeFadeFraction).coerceAtLeast(1f)
-                        drawRect(
-                            brush = Brush.horizontalGradient(
-                                colorStops = arrayOf(
-                                    0f to Color.Black.copy(alpha = 0f),
-                                    1f to Color.Black.copy(alpha = 1f),
-                                ),
-                                startX = 0f,
-                                endX = fadeWidth,
-                            ),
-                            topLeft = Offset.Zero,
-                            size = Size(visibleWidth, size.height),
-                            blendMode = BlendMode.DstIn,
-                        )
-                    }
                     .background(t.bgFill),
             ) {
                 Row(
@@ -765,7 +735,7 @@ private val ConversationsHelp = HelpContent(
         ),
         HelpSection(
             heading = "左滑操作",
-            body = "在卡片上向左滑动，操作画布会从右侧滑出来盖住卡片，卡片本身不会左右移动；画布只有左侧四分之一渐透，后面四分之三不透明，露出置顶、重命名与删除。滑开后点一下卡片会先收起，再点一下才进入对话。打开一条时其余卡片会自动收起。",
+            body = "在卡片上向左滑动，操作画布会从右侧滑出来盖住卡片，卡片本身不会左右移动，画布整块不透明，露出置顶、重命名与删除。滑开后点一下卡片会先收起，再点一下才进入对话。打开一条时其余卡片会自动收起。",
         ),
         HelpSection(
             heading = "数据保存",
