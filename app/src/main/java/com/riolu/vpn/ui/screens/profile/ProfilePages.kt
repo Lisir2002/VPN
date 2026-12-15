@@ -3,6 +3,7 @@ package com.riolu.vpn.ui.screens.profile
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,6 +36,7 @@ internal enum class ProfilePage(val title: String) {
     Appearance("主题"),
     Logs("运行日志"),
     About("关于精灵VPN"),
+    AiProviders("AI 供应商"),
 }
 
 /**
@@ -46,11 +48,12 @@ internal fun ProfileSubPage(
     title: String,
     onBack: () -> Unit,
     help: HelpContent? = null,
+    actions: @Composable RowScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         // 标题行留在滚动容器之外：二级页翻到底时返回键也在原位
-        RioluTopBar(title = title, onBack = onBack, help = help)
+        RioluTopBar(title = title, onBack = onBack, help = help, actions = actions)
         Column(
             modifier = Modifier
                 .weight(1f)

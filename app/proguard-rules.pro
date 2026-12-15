@@ -14,6 +14,12 @@
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 
+# 公式渲染：jlatexmath 通过类名反射加载字体、符号与解析类，不能被混淆或移除
+-keep class org.scilab.forge.jlatexmath.** { *; }
+-keep class ru.noties.jlatexmath.** { *; }
+-dontwarn org.scilab.forge.jlatexmath.**
+-dontwarn ru.noties.jlatexmath.**
+
 # 协程：保留调度器工厂与异常处理器的类名，供运行时按名查找
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
 -keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}

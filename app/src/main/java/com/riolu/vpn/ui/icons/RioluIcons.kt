@@ -446,4 +446,134 @@ object RioluIcons {
         lineTo(12f, 16f)
         lineTo(18.5f, 9.5f)
     }
+
+    /** 显示密钥：眼睛轮廓加瞳孔 */
+    val eye = lineIcon("eye") {
+        moveTo(2.8f, 12f)
+        curveTo(5.6f, 7.4f, 8.6f, 6f, 12f, 6f)
+        curveTo(15.4f, 6f, 18.4f, 7.4f, 21.2f, 12f)
+        curveTo(18.4f, 16.6f, 15.4f, 18f, 12f, 18f)
+        curveTo(8.6f, 18f, 5.6f, 16.6f, 2.8f, 12f)
+        close()
+        circle(12f, 12f, 2.8f)
+    }
+
+    /** 隐藏密钥：在眼睛上划一条斜线 */
+    val eyeOff = lineIcon("eyeOff") {
+        moveTo(2.8f, 12f)
+        curveTo(5.6f, 7.4f, 8.6f, 6f, 12f, 6f)
+        curveTo(15.4f, 6f, 18.4f, 7.4f, 21.2f, 12f)
+        curveTo(18.4f, 16.6f, 15.4f, 18f, 12f, 18f)
+        curveTo(8.6f, 18f, 5.6f, 16.6f, 2.8f, 12f)
+        close()
+        circle(12f, 12f, 2.8f)
+        moveTo(4.5f, 4.5f)
+        lineTo(19.5f, 19.5f)
+    }
+
+    /** 模型：立方体轮廓 */
+    val cube = lineIcon("cube") {
+        moveTo(12f, 3.2f)
+        lineTo(20f, 7.6f)
+        lineTo(12f, 12.2f)
+        lineTo(4f, 7.6f)
+        close()
+        moveTo(4f, 7.6f)
+        lineTo(4f, 16.4f)
+        lineTo(12f, 20.8f)
+        lineTo(20f, 16.4f)
+        lineTo(20f, 7.6f)
+        moveTo(12f, 12.2f)
+        lineTo(12f, 20.8f)
+    }
+
+    /** 操作组：三层叠放的菱形 */
+    val layers = lineIcon("layers") {
+        moveTo(12f, 3.5f)
+        lineTo(20.5f, 8f)
+        lineTo(12f, 12.5f)
+        lineTo(3.5f, 8f)
+        close()
+        moveTo(3.5f, 12f)
+        lineTo(12f, 16.5f)
+        lineTo(20.5f, 12f)
+        moveTo(3.5f, 16f)
+        lineTo(12f, 20.5f)
+        lineTo(20.5f, 16f)
+    }
+
+    /** 思考：灯泡轮廓与灯座 */
+    val bulb = lineIcon("bulb") {
+        moveTo(9f, 18f)
+        lineTo(15f, 18f)
+        moveTo(10f, 21f)
+        lineTo(14f, 21f)
+        moveTo(12f, 3f)
+        curveTo(8.4f, 3f, 5.5f, 5.9f, 5.5f, 9.5f)
+        curveTo(5.5f, 11.7f, 6.7f, 13.3f, 8.2f, 14.6f)
+        curveTo(8.7f, 15.1f, 9f, 15.8f, 9f, 16.5f)
+        lineTo(15f, 16.5f)
+        curveTo(15f, 15.8f, 15.3f, 15.1f, 15.8f, 14.6f)
+        curveTo(17.3f, 13.3f, 18.5f, 11.7f, 18.5f, 9.5f)
+        curveTo(18.5f, 5.9f, 15.6f, 3f, 12f, 3f)
+        close()
+    }
+
+    /** 工具：斜放的扳手 */
+    val wrench = lineIcon("wrench") {
+        moveTo(4.5f, 19.5f)
+        lineTo(13.2f, 10.8f)
+        moveTo(14.2f, 7.4f)
+        curveTo(13.8f, 5.8f, 14.8f, 4.4f, 16.4f, 4.2f)
+        lineTo(17.6f, 6.4f)
+        lineTo(19.8f, 7.6f)
+        curveTo(19.6f, 9.2f, 18.2f, 10.2f, 16.6f, 9.8f)
+        lineTo(14.2f, 7.4f)
+        close()
+        moveTo(9f, 15.6f)
+        lineTo(12.4f, 19f)
+    }
+
+    /** 技能：四角星 */
+    val spark = lineIcon("spark") {
+        moveTo(12f, 3.5f)
+        lineTo(13.7f, 9.4f)
+        lineTo(19.5f, 11.1f)
+        lineTo(13.7f, 12.8f)
+        lineTo(12f, 18.7f)
+        lineTo(10.3f, 12.8f)
+        lineTo(4.5f, 11.1f)
+        lineTo(10.3f, 9.4f)
+        close()
+    }
+
+    /** 插件：插头与线 */
+    val plug = lineIcon("plug") {
+        moveTo(9f, 3.5f)
+        lineTo(9f, 7f)
+        moveTo(15f, 3.5f)
+        lineTo(15f, 7f)
+        moveTo(6.5f, 7f)
+        lineTo(17.5f, 7f)
+        lineTo(17.5f, 10.5f)
+        curveTo(17.5f, 13.6f, 15.2f, 16f, 12f, 16f)
+        curveTo(8.8f, 16f, 6.5f, 13.6f, 6.5f, 10.5f)
+        close()
+        moveTo(12f, 16f)
+        lineTo(12f, 20.5f)
+    }
+
+    /** 停止生成：圆角方块 */
+    val stop = lineIcon("stop") {
+        moveTo(8f, 7f)
+        lineTo(16f, 7f)
+        arcTo(2f, 2f, 0f, false, true, 18f, 9f)
+        lineTo(18f, 15f)
+        arcTo(2f, 2f, 0f, false, true, 16f, 17f)
+        lineTo(8f, 17f)
+        arcTo(2f, 2f, 0f, false, true, 6f, 15f)
+        lineTo(6f, 9f)
+        arcTo(2f, 2f, 0f, false, true, 8f, 7f)
+        close()
+    }
 }

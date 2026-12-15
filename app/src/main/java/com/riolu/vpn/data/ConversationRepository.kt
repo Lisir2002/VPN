@@ -2,24 +2,44 @@ package com.riolu.vpn.data
 
 import android.content.Context
 import com.riolu.vpn.core.model.AgentConversation
+import com.riolu.vpn.core.model.ChatBlock
+import com.riolu.vpn.core.model.ChatMessage
+import com.riolu.vpn.core.model.ChatRole
+import com.riolu.vpn.core.model.DemoConversation
+import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.log.RioluLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.UUID
 
 /**
- * 对话列表仓储：agent 对话摘要的本地增删改、置顶与手动排序。
+ * 对话列表与聊天消息仓储。
  *
- * 只落盘到本机 SharedPreferences，不随账号同步，退出登录也不会清掉；
- * 对话正文和消息收发在对话页里做，这里先只管列表本身。
+ * 对话摘要与消息只落盘到本机 SharedPreferences，不随账号同步，退出登录也不会清掉。
+ * 内置演示对话硬编码在 [DemoConversation] 里，始终排在列表最前，不落盘、
+ * 不能重命名、置顶、删除或拖动；普通对话删除时会把它的消息一起删掉。
  */
 class ConversationRepository(context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val messagePrefs = context.getSharedPreferences(PREFS_MESSAGES, Context.MODE_PRIVATE)
+    private val loaded = ConversationCodec.decode(prefs.getString(KEY_LIST, null))
+        .filterNot { it.builtIn || it.id == DemoConversation.ID }
+    private var stored = loaded
 
-    /** 当前列表，始终已按置顶分组与手动顺序排好 */
-    val conversations = MutableStateFlow(
-        ConversationCodec.sort(ConversationCodec.decode(prefs.getString(KEY_LIST, null))),
-    )
+    /** 当前列表：内置演示对话永远在最前，其余按置顶分组与手动顺序排好 */
+    val conversations = MutableStateFlow(withBuiltIn(loaded))
+
+    init {
+        val raw = ConversationCodec.decode(prefs.getString(KEY_LIST, null))
+        if (raw.size != stored.size) {
+            prefs.edit().putString(KEY_LIST, ConversationCodec.encode(stored)).apply()
+        }
+    }
+
+    private fun withBuiltIn(list: List<AgentConversation>): List<AgentConversation> =
+        listOf(DemoConversation.conversation) + ConversationCodec.sort(list)
+
+    fun isBuiltIn(id: String): Boolean = id == DemoConversation.ID
 
     fun create(title: String? = null): AgentConversation {
         val name = title?.trim().orEmpty().ifBlank { ConversationCodec.DEFAULT_TITLE }
@@ -36,6 +56,7 @@ class ConversationRepository(context: Context) {
     }
 
     fun rename(id: String, title: String) {
+        if (isBuiltIn(id)) return
         val name = title.trim().ifBlank { ConversationCodec.DEFAULT_TITLE }
         val current = conversations.value
         if (current.none { it.id == id }) return
@@ -45,6 +66,7 @@ class ConversationRepository(context: Context) {
 
     /** 置顶与取消置顶：切到目标分组后放到该组最上面 */
     fun togglePin(id: String) {
+        if (isBuiltIn(id)) return
         val current = conversations.value
         val target = current.firstOrNull { it.id == id } ?: return
         val pinned = !target.pinned
@@ -58,34 +80,98 @@ class ConversationRepository(context: Context) {
     }
 
     fun delete(id: String) {
+        if (isBuiltIn(id)) return
         val current = conversations.value
         val target = current.firstOrNull { it.id == id } ?: return
         persist(current.filterNot { it.id == id })
+        messagePrefs.edit().remove(messageKey(id)).apply()
         RioluLogger.i(TAG, "删除对话：${target.title}")
     }
 
     /** 按界面上的最终顺序落盘，仅调整手动顺序，不动置顶与时间 */
     fun reorder(orderedIds: List<String>) {
         if (orderedIds.isEmpty()) return
-        persist(ConversationCodec.reorder(conversations.value, orderedIds))
-        RioluLogger.i(TAG, "调整对话顺序：${orderedIds.size} 条")
+        val ids = orderedIds.filterNot { it == DemoConversation.ID }
+        if (ids.isEmpty()) return
+        persist(ConversationCodec.reorder(conversations.value, ids))
+        RioluLogger.i(TAG, "调整对话顺序：${ids.size} 条")
     }
 
-    /** 目标分组的顶部序号：取该组最小 order 再往前一位，空组从 0 开始 */
+    // —— 聊天消息 ——
+
+    /** 读取某个对话的消息；内置演示对话返回硬编码内容，不读本地存储 */
+    fun messages(id: String): List<ChatMessage> {
+        if (isBuiltIn(id)) return DemoConversation.messages
+        return ChatCodec.decode(messagePrefs.getString(messageKey(id), null))
+    }
+
+    /** 保存某个对话的消息，同时把列表里的预览与更新时间刷新成最后一条内容 */
+    fun saveMessages(id: String, messages: List<ChatMessage>) {
+        if (isBuiltIn(id)) return
+        messagePrefs.edit().putString(messageKey(id), ChatCodec.encode(messages)).apply()
+        val preview = previewOf(messages)
+        val current = conversations.value
+        if (current.none { it.id == id }) return
+        persist(
+            current.map {
+                if (it.id == id) {
+                    it.copy(preview = preview, updatedAt = System.currentTimeMillis())
+                } else {
+                    it
+                }
+            },
+        )
+    }
+
+    /** 清空某个对话的消息（留给后续清空记录用） */
+    fun clearMessages(id: String) {
+        if (isBuiltIn(id)) return
+        messagePrefs.edit().remove(messageKey(id)).apply()
+    }
+
+    private fun messageKey(id: String): String = "messages_$id"
+
+    private fun previewOf(messages: List<ChatMessage>): String {
+        val last = messages.lastOrNull() ?: return ""
+        val raw = when (last.role) {
+            ChatRole.User -> last.text
+            ChatRole.Assistant -> last.finalReplyText().ifBlank {
+                last.blocks.filterIsInstance<ChatBlock.Segment>().lastOrNull()?.let { segment ->
+                    segment.reply?.text?.ifBlank { segment.thinking?.text }
+                        ?: segment.thinking?.text
+                }.orEmpty()
+            }
+        }
+        val cleaned = raw
+            .replace("```", " ")
+            .replace("$$", " ")
+            .replace(Regex("[#>*`_]"), "")
+            .replace('$', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned.take(60)
+    }
+
+    /** 目标分组的顶部序号：取该组最小 order 再往前一位，空组从 0 开始；内置演示不参与 */
     private fun topOrder(current: List<AgentConversation>, pinned: Boolean): Long {
-        val min = current.filter { it.pinned == pinned }.minOfOrNull { it.order } ?: return 0L
+        val min = current
+            .filter { !it.builtIn && it.pinned == pinned }
+            .minOfOrNull { it.order }
+            ?: return 0L
         return min - 1L
     }
 
     private fun persist(list: List<AgentConversation>) {
-        val sorted = ConversationCodec.sort(list)
-        conversations.value = sorted
-        prefs.edit().putString(KEY_LIST, ConversationCodec.encode(sorted)).apply()
+        val users = list.filterNot { it.builtIn || it.id == DemoConversation.ID }
+        stored = users
+        conversations.value = withBuiltIn(users)
+        prefs.edit().putString(KEY_LIST, ConversationCodec.encode(users)).apply()
     }
 
     private companion object {
         const val TAG = "Conversation"
         const val PREFS = "riolu_conversations"
+        const val PREFS_MESSAGES = "riolu_conversation_messages"
         const val KEY_LIST = "list"
     }
 }

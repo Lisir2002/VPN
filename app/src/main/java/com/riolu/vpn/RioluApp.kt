@@ -2,6 +2,7 @@ package com.riolu.vpn
 
 import android.app.Application
 import com.riolu.vpn.data.AccountRepository
+import com.riolu.vpn.data.AiProviderRepository
 import com.riolu.vpn.data.AppUpdateRepository
 import com.riolu.vpn.data.ConversationRepository
 import com.riolu.vpn.data.KernelRepository
@@ -31,6 +32,8 @@ class RioluApp : Application() {
         super.onCreate()
         // 日志与崩溃捕获要在任何业务初始化之前就位
         RioluLogger.init(this)
+        // 公式渲染依赖的应用上下文；ContentProvider 也会初始化一次，这里再兜底一次
+        runCatching { ru.noties.jlatexmath.JLatexMathAndroid.init(this) }
         CrashHandler.install(this)
         RioluLogger.i("App", "应用启动，版本 ${packageManager.getPackageInfo(packageName, 0).versionName}")
         container = AppContainer(this)
@@ -68,6 +71,7 @@ class AppContainer(context: android.content.Context) {
     val routingRepository = RoutingRepository(context)
     val appUpdateRepository = AppUpdateRepository(context, notice)
     val conversationRepository = ConversationRepository(context)
+    val aiProviderRepository = AiProviderRepository(secretStore)
 
     // T04 核心域
     val nodeRepository = NodeRepository(context, portal, coreApi, notice, lastError, busy)
@@ -92,6 +96,7 @@ class AppContainer(context: android.content.Context) {
         appUpdater = appUpdateRepository,
         routing = routingRepository,
         conversation = conversationRepository,
+        aiProvider = aiProviderRepository,
         coreApi = coreApi,
     )
 }
