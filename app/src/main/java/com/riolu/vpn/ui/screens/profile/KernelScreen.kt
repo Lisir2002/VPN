@@ -36,8 +36,8 @@ import com.riolu.vpn.vpn.KernelProgress
 import com.riolu.vpn.vpn.KernelStage
 import com.riolu.vpn.vpn.KernelStatus
 import kotlinx.coroutines.launch
-import com.riolu.vpn.data.formatBytes
-import com.riolu.vpn.data.formatSpeed
+import com.riolu.vpn.core.model.formatBytes
+import com.riolu.vpn.core.model.formatSpeed
 
 /**
  * 内核组件：部署状态、版本、更新与下载都在这一页，不再和账号信息混排。

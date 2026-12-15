@@ -25,9 +25,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.riolu.vpn.data.FlowRecord
+import com.riolu.vpn.core.model.FlowRecord
 import com.riolu.vpn.data.Repository
-import com.riolu.vpn.data.trafficText
+import com.riolu.vpn.core.model.trafficText
 import com.riolu.vpn.ui.components.RioluCard
 import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluEmptyState

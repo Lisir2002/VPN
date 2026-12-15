@@ -53,6 +53,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -70,16 +71,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.riolu.vpn.data.FlowRecord
-import com.riolu.vpn.data.NodeInfo
+import com.riolu.vpn.core.model.FlowRecord
+import com.riolu.vpn.core.model.NodeInfo
 import com.riolu.vpn.ui.AppCatalog
 import com.riolu.vpn.data.Repository
-import com.riolu.vpn.data.Speed
-import com.riolu.vpn.data.TestProgress
-import com.riolu.vpn.data.UserSummary
-import com.riolu.vpn.data.VpnStatus
-import com.riolu.vpn.data.formatGb
-import com.riolu.vpn.data.toTrafficGb
+import com.riolu.vpn.core.model.Speed
+import com.riolu.vpn.core.model.TestProgress
+import com.riolu.vpn.core.model.UserSummary
+import com.riolu.vpn.core.model.VpnStatus
+import com.riolu.vpn.core.model.formatGb
+import com.riolu.vpn.core.model.toTrafficGb
 import com.riolu.vpn.ui.enterUp
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
@@ -92,6 +93,7 @@ import com.riolu.vpn.ui.relativeTime
 import com.riolu.vpn.ui.rememberVpnConnector
 import com.riolu.vpn.ui.stopVpn
 import com.riolu.vpn.ui.switchVpnNode
+import com.riolu.vpn.ui.vm.HomeViewModel
 import com.riolu.vpn.ui.theme.LocalFontScale
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluType
@@ -101,12 +103,11 @@ import com.riolu.vpn.ui.theme.successColor
 import com.riolu.vpn.ui.theme.warningColor
 import com.riolu.vpn.vpn.AppRouting
 import com.riolu.vpn.vpn.AppRoutingMode
-import com.riolu.vpn.vpn.RioluVpnService
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import com.riolu.vpn.data.formatSpeed
+import com.riolu.vpn.core.model.formatSpeed
 
 /** 首页推荐的节点数量：只给最值得用的几个，完整列表在节点页 */
 private const val RECOMMEND_COUNT = 4
@@ -124,27 +125,29 @@ fun HomeScreen(
     onOpenUsage: () -> Unit,
 ) {
     val t = LocalTokens.current
-    val user by repo.user.collectAsState()
-    val nodes by repo.nodes.collectAsState()
-    val status by RioluVpnService.statusFlow.collectAsState()
-    val selected by repo.selected.collectAsState()
-    val delays by repo.delays.collectAsState()
-    val timeouts by repo.timeouts.collectAsState()
-    val measuring by repo.measuringNames.collectAsState()
-    val favorites by repo.favorites.collectAsState()
-    val speed by repo.speed.collectAsState()
-    val testing by repo.testing.collectAsState()
-    val testProgress by repo.testProgress.collectAsState()
-    val flowRecords by repo.flowRecords.collectAsState()
-    val planRefreshing by repo.planRefreshing.collectAsState()
-    val planUpdatedAt by repo.planUpdatedAt.collectAsState()
-    val routingMode by repo.routingMode.collectAsState()
-    val routingAllowed by repo.routingAllowed.collectAsState()
-    val routingDenied by repo.routingDenied.collectAsState()
-    val subscribedAt by repo.subscribedAt.collectAsState()
-    val busy by repo.busy.collectAsState()
-    val lastError by repo.lastError.collectAsState()
-    val scope = rememberCoroutineScope()
+    // T05：21 处 collectAsState 聚合为单一 HomeUiState，交互与视觉零变化
+    val vm: HomeViewModel = viewModel(factory = HomeViewModel.factory(repo))
+    val state by vm.uiState.collectAsState()
+    val user = state.user
+    val nodes = state.nodes
+    val status = state.status
+    val selected = state.selected
+    val delays = state.delays
+    val timeouts = state.timeouts
+    val measuring = state.measuringNames
+    val favorites = state.favorites
+    val speed = state.speed
+    val testing = state.testing
+    val testProgress = state.testProgress
+    val flowRecords = state.flowRecords
+    val planRefreshing = state.planRefreshing
+    val planUpdatedAt = state.planUpdatedAt
+    val routingMode = state.routingMode
+    val routingAllowed = state.routingAllowed
+    val routingDenied = state.routingDenied
+    val subscribedAt = state.subscribedAt
+    val busy = state.busy
+    val lastError = state.lastError
     val context = LocalContext.current
     val connect = rememberVpnConnector()
     var subscriptionOpen by rememberSaveable { mutableStateOf(false) }
@@ -179,13 +182,13 @@ fun HomeScreen(
                         icon = RioluIcons.refresh,
                         description = "刷新",
                         tint = t.textSecondary,
-                        onClick = { scope.launch { repo.refreshAll() } },
+                        onClick = { vm.refreshAll() },
                     )
                     DarkIconButton(
                         icon = RioluIcons.speed,
                         description = "测速",
                         tint = if (testing) t.progressColor else t.textSecondary,
-                        onClick = { scope.launch { repo.measureAll() } },
+                        onClick = { vm.measureAll() },
                     )
                 },
             )
@@ -216,15 +219,7 @@ fun HomeScreen(
                                 connect(selected)
                             } else {
                                 // 没选过节点：先全量测速挑最低延迟，进度显示在连接卡片上
-                                scope.launch {
-                                    val best = repo.pickBestNode()
-                                    if (best == null) {
-                                        repo.postNotice("没有可用节点，请先刷新节点列表")
-                                    } else {
-                                        repo.markSelected(best)
-                                        connect(best)
-                                    }
-                                }
+                                vm.pickBestAndConnect(connect)
                             }
                         },
                         routingMode = routingMode,
@@ -235,13 +230,13 @@ fun HomeScreen(
                         records = flowRecords,
                         onOpenUsage = onOpenUsage,
                         onModeChange = { mode ->
-                            repo.saveRouting(mode, routingAllowed, routingDenied)
+                            vm.saveRouting(mode, routingAllowed, routingDenied)
                             val live = status as? VpnStatus.Connected
                             if (live != null) {
                                 context.reconnectVpn(live.node)
-                                repo.postNotice("分流已改为「${mode.title}」，正在重建隧道")
+                                vm.postNotice("分流已改为「${mode.title}」，正在重建隧道")
                             } else {
-                                repo.postNotice("分流已改为「${mode.title}」，连接时生效")
+                                vm.postNotice("分流已改为「${mode.title}」，连接时生效")
                             }
                         },
                         onManage = onOpenRouting,
@@ -260,7 +255,7 @@ fun HomeScreen(
                         syncing = busy,
                         nodeCount = nodes.size,
                         subscribedAt = subscribedAt,
-                        onSync = { scope.launch { repo.syncAccountAndSubscription() } },
+                        onSync = { vm.syncAccountAndSubscription() },
                         onOpenSubscription = { subscriptionOpen = true },
                     )
                 }
@@ -289,17 +284,17 @@ fun HomeScreen(
                             onOpen = {
                                 val live = (status as? VpnStatus.Connected)?.node
                                 if (live != null && live != node.name) {
-                                    repo.markSelected(node.name)
+                                    vm.markSelected(node.name)
                                     switchingNode = node.name
                                     context.switchVpnNode(node.name)
-                                    repo.postNotice("正在切换到 ${node.displayName}")
+                                    vm.postNotice("正在切换到 ${node.displayName}")
                                 } else {
                                     onOpenNode(node.name)
                                 }
                             },
                             onLongPress = { onOpenNode(node.name) },
-                            onFavorite = { repo.toggleFavorite(node.name) },
-                            onMeasure = { scope.launch { repo.measure(node.name) } },
+                            onFavorite = { vm.toggleFavorite(node.name) },
+                            onMeasure = { vm.measure(node.name) },
                             modifier = Modifier.enterUp(index),
                         )
                     }

@@ -44,7 +44,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import com.riolu.vpn.R
-import com.riolu.vpn.data.AuthState
+import com.riolu.vpn.core.model.AuthState
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.system.AppPermissions

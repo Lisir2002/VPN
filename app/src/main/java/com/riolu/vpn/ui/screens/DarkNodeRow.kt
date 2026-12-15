@@ -44,7 +44,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.riolu.vpn.R
-import com.riolu.vpn.data.NodeInfo
+import com.riolu.vpn.core.model.NodeInfo
 import com.riolu.vpn.ui.components.cardFill
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.ColorTokens

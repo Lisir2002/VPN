@@ -1,4 +1,4 @@
-package com.riolu.vpn.data
+package com.riolu.vpn.core.model
 
 import java.util.Locale
 

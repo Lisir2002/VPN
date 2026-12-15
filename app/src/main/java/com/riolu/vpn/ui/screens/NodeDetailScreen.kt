@@ -52,10 +52,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.riolu.vpn.data.NodeInfo
+import com.riolu.vpn.core.model.NodeInfo
 import com.riolu.vpn.data.Repository
-import com.riolu.vpn.data.Speed
-import com.riolu.vpn.data.VpnStatus
+import com.riolu.vpn.core.model.Speed
+import com.riolu.vpn.core.model.VpnStatus
 import com.riolu.vpn.ui.components.ScreenHeaderHeight
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.rememberVpnConnector
@@ -66,9 +66,9 @@ import com.riolu.vpn.ui.theme.dangerColor
 import com.riolu.vpn.ui.theme.RioluMotion
 import com.riolu.vpn.ui.theme.latencyColor
 import com.riolu.vpn.ui.theme.successColor
-import com.riolu.vpn.vpn.RioluVpnService
+import com.riolu.vpn.core.tunnel.TunnelStateHolder
 import kotlinx.coroutines.launch
-import com.riolu.vpn.data.formatSpeed
+import com.riolu.vpn.core.model.formatSpeed
 
 /**
  * 节点详情：顶部数据位可横滑，标题与说明，规格标签，使用说明，节点信息，
@@ -86,7 +86,7 @@ fun NodeDetailScreen(
     val timeouts by repo.timeouts.collectAsState()
     val measuring by repo.measuringNames.collectAsState()
     val favorites by repo.favorites.collectAsState()
-    val status by RioluVpnService.statusFlow.collectAsState()
+    val status by TunnelStateHolder.status.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current

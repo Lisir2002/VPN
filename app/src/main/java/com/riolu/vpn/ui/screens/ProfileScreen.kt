@@ -29,7 +29,7 @@ import androidx.compose.ui.unit.dp
 import com.riolu.vpn.BuildConfig
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.vpn.AppRouting
-import com.riolu.vpn.data.trafficText
+import com.riolu.vpn.core.model.trafficText
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.system.AppPermissions
 import com.riolu.vpn.ui.components.HideBottomBar

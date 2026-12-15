@@ -2,7 +2,7 @@ package com.riolu.vpn.vpn
 
 import android.content.Context
 import android.net.ConnectivityManager
-import com.riolu.vpn.data.Diagnostics
+import com.riolu.vpn.log.Diagnostics
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.PortalClient
 import com.riolu.vpn.net.SecretStore
@@ -67,7 +67,10 @@ object CoreManager {
     suspend fun pullSubscription(context: Context, portal: PortalClient): Boolean =
         withContext(Dispatchers.IO) {
             repeat(2) {
-                val dashboard = portal.dashboardHtml() ?: return@withContext false
+                val dashboard = when (val r = portal.dashboardHtml()) {
+                    is com.riolu.vpn.core.model.PortalResult.Ok -> r.value
+                    else -> return@withContext false
+                }
                 val url = com.riolu.vpn.net.PortalParser.subscriptionUrl(dashboard)
                     ?: return@withContext false
                 val yaml = portal.subscriptionYaml(url) ?: return@repeat

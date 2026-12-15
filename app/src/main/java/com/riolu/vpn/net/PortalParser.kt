@@ -1,7 +1,7 @@
 package com.riolu.vpn.net
 
-import com.riolu.vpn.data.FlowRecord
-import com.riolu.vpn.data.UserSummary
+import com.riolu.vpn.core.model.FlowRecord
+import com.riolu.vpn.core.model.UserSummary
 import org.json.JSONObject
 
 /**

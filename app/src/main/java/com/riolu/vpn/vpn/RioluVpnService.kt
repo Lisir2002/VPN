@@ -12,10 +12,11 @@ import android.os.ParcelFileDescriptor
 import com.riolu.vpn.MainActivity
 import com.riolu.vpn.R
 import com.riolu.vpn.RioluApp
-import com.riolu.vpn.data.VpnStatus
-import com.riolu.vpn.data.formatBytes
-import com.riolu.vpn.data.formatDuration
-import com.riolu.vpn.data.formatSpeed
+import com.riolu.vpn.core.model.VpnStatus
+import com.riolu.vpn.core.model.formatBytes
+import com.riolu.vpn.core.model.formatDuration
+import com.riolu.vpn.core.model.formatSpeed
+import com.riolu.vpn.core.tunnel.TunnelStateHolder
 import com.riolu.vpn.log.RioluLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -23,8 +24,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.WebSocket
 
@@ -105,15 +104,17 @@ class RioluVpnService : VpnService() {
         logSocket = null
         CoreManager.stop()
         // 服务被系统回收时界面可能还停在「已连接」，这里让状态如实回落
-        status.value = VpnStatus.Disconnected
+        TunnelStateHolder.setStatus(VpnStatus.Disconnected)
+        TunnelStateHolder.endSession()
         scope.cancel()
         super.onDestroy()
     }
 
     private fun connect(node: String?, startId: Int) {
-        if (status.value is VpnStatus.Connecting || status.value is VpnStatus.Connected) return
+        val current = TunnelStateHolder.status.value
+        if (current is VpnStatus.Connecting || current is VpnStatus.Connected) return
         RioluLogger.i("VpnService", "发起隧道连接，节点 ${node ?: "默认"}")
-        status.value = VpnStatus.Connecting
+        TunnelStateHolder.setStatus(VpnStatus.Connecting)
         scope.launch {
             val container = (applicationContext as RioluApp).container
             if (!CoreManager.ensureConfig(applicationContext, container.portal)) {
@@ -139,7 +140,8 @@ class RioluVpnService : VpnService() {
                 container.coreApi.select(CoreManager.GROUP, node)
             }
             watchCoreLogs()
-            status.value = VpnStatus.Connected(node.orEmpty())
+            TunnelStateHolder.setStatus(VpnStatus.Connected(node.orEmpty()))
+            TunnelStateHolder.beginSession()
             startTelemetry(node)
             watchTunnel()
         }
@@ -151,7 +153,7 @@ class RioluVpnService : VpnService() {
      */
     private fun switchNode(node: String?, startId: Int) {
         if (node.isNullOrBlank()) return
-        val current = status.value
+        val current = TunnelStateHolder.status.value
         if (current !is VpnStatus.Connected) {
             RioluLogger.w("VpnService", "未连接时收到切换指令，忽略：$node")
             // 未连接无隧道可切：撤前台并回收服务本体，不留空壳
@@ -168,7 +170,7 @@ class RioluVpnService : VpnService() {
                 RioluLogger.w("VpnService", "节点切换失败，保留原连接：$node")
                 return@launch
             }
-            status.value = VpnStatus.Connected(node)
+            TunnelStateHolder.setStatus(VpnStatus.Connected(node))
             startTelemetry(node)
         }
     }
@@ -202,15 +204,13 @@ class RioluVpnService : VpnService() {
 
     private fun startTelemetry(node: String?) {
         telemetryJob?.cancel()
-        val repo = (applicationContext as RioluApp).container.repository
         val title = if (node.isNullOrBlank()) "已连接" else "已连接 · $node"
         telemetryJob = scope.launch {
-            while (status.value is VpnStatus.Connected) {
-                val speed = repo.speed.value
-                val startedAt = repo.sessionStartedAt.value
-                val elapsed = if (startedAt > 0L) System.currentTimeMillis() - startedAt else 0L
-                val sub = "${formatDuration(elapsed)} · 已用 ${formatBytes(repo.sessionTraffic.value)}"
-                val text = "↑ ${formatSpeed(speed.up)}  ↓ ${formatSpeed(speed.down)}"
+            while (TunnelStateHolder.status.value is VpnStatus.Connected) {
+                val session = TunnelStateHolder.session.value
+                val elapsed = if (session.startedAt > 0L) System.currentTimeMillis() - session.startedAt else 0L
+                val sub = "${formatDuration(elapsed)} · 已用 ${formatBytes(session.totalBytes)}"
+                val text = "↑ ${formatSpeed(session.speedUp)}  ↓ ${formatSpeed(session.speedDown)}"
                 publish(buildNotification(title, text, sub))
                 delay(TELEMETRY_INTERVAL_MILLIS)
             }
@@ -294,7 +294,7 @@ class RioluVpnService : VpnService() {
             var lastFd: String? = null
             var lastTun: String? = null
             var tick = 0
-            while (status.value is VpnStatus.Connected) {
+            while (TunnelStateHolder.status.value is VpnStatus.Connected) {
                 delay(2000)
                 val alive = CoreManager.running()
                 if (alive != lastAlive) {
@@ -330,7 +330,7 @@ class RioluVpnService : VpnService() {
     private fun abandon(message: String, startId: Int) {
         RioluLogger.w("VpnService", "连接放弃：$message")
         stopTelemetry()
-        status.value = VpnStatus.Failed(message)
+        TunnelStateHolder.setStatus(VpnStatus.Failed(message))
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         // 只停本次 startId：期间若来了新的 start，系统不会销毁服务
         stopSelf(startId)
@@ -347,7 +347,8 @@ class RioluVpnService : VpnService() {
         logSocket?.cancel()
         logSocket = null
         CoreManager.stop()
-        status.value = VpnStatus.Disconnected
+        TunnelStateHolder.setStatus(VpnStatus.Disconnected)
+        TunnelStateHolder.endSession()
         // 撤掉前台通知；普通断开再连服务本体一起回收
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         if (stopWhenDone) {
@@ -406,8 +407,5 @@ class RioluVpnService : VpnService() {
 
         /** 与内核运行配置里的隧道段保持一致 */
         private const val TUN_MTU = 1280
-
-        private val status = MutableStateFlow<VpnStatus>(VpnStatus.Disconnected)
-        val statusFlow = status.asStateFlow()
     }
 }
