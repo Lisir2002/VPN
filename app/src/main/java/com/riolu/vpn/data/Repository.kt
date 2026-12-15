@@ -132,6 +132,7 @@ class Repository(
     val kernelProgress = kernel.kernelProgress
     val kernelStage = kernel.kernelStage
     val kernelDownloading = kernel.kernelDownloading
+    val kernelPaused = kernel.kernelPaused
     val kernelError = kernel.kernelError
     val kernelInstalledTag = kernel.kernelInstalledTag
     val kernelChecking = kernel.kernelChecking
@@ -144,6 +145,8 @@ class Repository(
     suspend fun updateKernel() = kernel.updateKernel()
     suspend fun checkKernelUpdate() = kernel.checkKernelUpdate()
     fun dismissKernelNote() = kernel.dismissKernelNote()
+    fun pauseKernelDownload() = kernel.pauseKernelDownload()
+    fun resumeKernelDownload() = kernel.resumeKernelDownload()
     fun cancelKernelDownload() = kernel.cancelKernelDownload()
     fun restartApp() = kernel.restartApp()
 
@@ -153,6 +156,7 @@ class Repository(
     val appChecking = appUpdater.appChecking
     val appCheckNote = appUpdater.appCheckNote
     val appDownloading = appUpdater.appDownloading
+    val appDownloadPaused = appUpdater.appDownloadPaused
     val appDownloadProgress = appUpdater.appDownloadProgress
     val appDownloadError = appUpdater.appDownloadError
     val appApkPath = appUpdater.appApkPath
@@ -160,6 +164,8 @@ class Repository(
     suspend fun checkAppUpdate(quiet: Boolean = false) = appUpdater.checkAppUpdate(quiet)
     fun scheduleSilentUpdateCheck() = appUpdater.scheduleSilentUpdateCheck()
     suspend fun downloadAppUpdate() = appUpdater.downloadAppUpdate()
+    fun pauseAppDownload() = appUpdater.pauseAppDownload()
+    fun resumeAppDownload() = appUpdater.resumeAppDownload()
     fun cancelAppDownload() = appUpdater.cancelAppDownload()
     fun installAppUpdate() = appUpdater.installAppUpdate()
 

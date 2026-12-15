@@ -34,6 +34,7 @@ class AppUpdateRepository(
     val appChecking = MutableStateFlow(false)
     val appCheckNote = MutableStateFlow<String?>(null)
     val appDownloading = MutableStateFlow(false)
+    val appDownloadPaused = MutableStateFlow(false)
     val appDownloadProgress = MutableStateFlow<AppDownloadProgress?>(null)
     val appDownloadError = MutableStateFlow<String?>(null)
 
@@ -84,11 +85,13 @@ class AppUpdateRepository(
         val release = appUpdate.value ?: return
         if (appDownloading.value) return
         appDownloading.value = true
+        appDownloadPaused.value = false
         appDownloadError.value = null
         appApkPath.value = null
         RioluLogger.i("Updater", "开始下载新版安装包：${release.version}")
         val result = AppDownloader.download(context, release) { appDownloadProgress.value = it }
         appDownloading.value = false
+        appDownloadPaused.value = false
         appDownloadProgress.value = null
         result.onSuccess { file ->
             appApkPath.value = file.absolutePath
@@ -100,7 +103,24 @@ class AppUpdateRepository(
         }
     }
 
+    /** 暂停：保留已下载的部分，界面换成「继续下载」 */
+    fun pauseAppDownload() {
+        if (appDownloading.value && !appDownloadPaused.value) {
+            AppDownloader.pause()
+            appDownloadPaused.value = true
+        }
+    }
+
+    /** 继续：从断点接着下 */
+    fun resumeAppDownload() {
+        if (appDownloading.value) {
+            appDownloadPaused.value = false
+            AppDownloader.resume()
+        }
+    }
+
     fun cancelAppDownload() {
+        appDownloadPaused.value = false
         AppDownloader.cancel()
     }
 

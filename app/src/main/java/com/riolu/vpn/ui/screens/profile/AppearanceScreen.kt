@@ -272,6 +272,8 @@ internal fun AppearanceScreen(
             pack = pack,
             state = pendingState ?: FontPackState.Missing,
             onDownload = { vm.installFont(context, pack) },
+            onPause = { vm.pauseFont(pack) },
+            onResume = { vm.resumeFont(pack) },
             onDismiss = { pending = null },
         )
     }
@@ -280,13 +282,16 @@ internal fun AppearanceScreen(
 /**
  * 字体资源包的下载确认与进度。
  *
- * 体积、用途、存放位置一次讲清；下载中可以关掉对话框，进度留在字体卡上继续走。
+ * 体积、用途、存放位置一次讲清；下载中可以暂停或继续，也可以关掉对话框，
+ * 进度留在字体卡上继续走。
  */
 @Composable
 private fun FontPackDialog(
     pack: FontPack,
     state: FontPackState,
     onDownload: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val t = LocalTokens.current
@@ -297,7 +302,11 @@ private fun FontPackDialog(
         textContentColor = t.textSecondary,
         title = {
             Text(
-                text = if (state is FontPackState.Installed) "${pack.label}已就绪" else "下载${pack.label}资源包",
+                text = when (state) {
+                    is FontPackState.Installed -> "${pack.label}已就绪"
+                    is FontPackState.Paused -> "${pack.label}已暂停"
+                    else -> "下载${pack.label}资源包"
+                },
                 style = RioluType.headline,
                 color = t.textPrimary,
             )
@@ -329,6 +338,29 @@ private fun FontPackDialog(
                         )
                     }
 
+                    is FontPackState.Paused -> {
+                        val percent = if (state.total > 0) state.bytes * 100 / state.total else 0L
+                        Text(
+                            text = "已下载 ${FontCatalog.sizeText(state.bytes)} / " +
+                                FontCatalog.sizeText(state.total) + "（$percent%）",
+                            style = RioluType.caption,
+                            color = t.textSecondary,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { if (state.total > 0) state.bytes.toFloat() / state.total else 0f },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = t.textPrimary,
+                            trackColor = t.bgFill,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "已保存当前进度，点「继续下载」接着下",
+                            style = RioluType.caption,
+                            color = t.textTertiary,
+                        )
+                    }
+
                     is FontPackState.Failed -> {
                         Text(text = state.message, style = RioluType.body, color = t.textSecondary)
                     }
@@ -345,8 +377,12 @@ private fun FontPackDialog(
         },
         confirmButton = {
             when (state) {
-                is FontPackState.Downloading -> TextButton(onClick = onDismiss) {
-                    Text(text = "后台下载", color = t.textSecondary)
+                is FontPackState.Downloading -> TextButton(onClick = onPause) {
+                    Text(text = "暂停下载", color = t.textPrimary)
+                }
+
+                is FontPackState.Paused -> TextButton(onClick = onResume) {
+                    Text(text = "继续下载", color = t.textPrimary)
                 }
 
                 is FontPackState.Failed -> TextButton(onClick = onDownload) {
@@ -361,7 +397,11 @@ private fun FontPackDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text(
-                    text = if (state is FontPackState.Downloading) "关闭" else "取消",
+                    text = if (state is FontPackState.Downloading || state is FontPackState.Paused) {
+                        "关闭"
+                    } else {
+                        "取消"
+                    },
                     color = t.textSecondary,
                 )
             }
@@ -572,6 +612,10 @@ private fun FontCard(
             is FontPackState.Downloading -> {
                 val percent = if (state.total > 0) state.bytes * 100 / state.total else 0L
                 "下载中 $percent%"
+            }
+            is FontPackState.Paused -> {
+                val percent = if (state.total > 0) state.bytes * 100 / state.total else 0L
+                "已暂停 $percent%"
             }
             is FontPackState.Failed -> "下载失败，点此重试"
             FontPackState.Installed -> null

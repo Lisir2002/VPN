@@ -50,6 +50,7 @@ data class ProfileUiState(
     val kernelProgress: KernelProgress? = null,
     val kernelStage: KernelStage = KernelStage.Connecting,
     val kernelDownloading: Boolean = false,
+    val kernelPaused: Boolean = false,
     val kernelError: String? = null,
     val kernelInstalledTag: String? = null,
     val kernelChecking: Boolean = false,
@@ -60,6 +61,7 @@ data class ProfileUiState(
     val appChecking: Boolean = false,
     val appCheckNote: String? = null,
     val appDownloading: Boolean = false,
+    val appDownloadPaused: Boolean = false,
     val appDownloadProgress: AppDownloadProgress? = null,
     val appDownloadError: String? = null,
     val appApkPath: String? = null,
@@ -132,6 +134,11 @@ private data class ProfileHead(
     val c5: ProfileChunk5,
 )
 
+private data class ProfileChunk7(
+    val kernelPaused: Boolean,
+    val appDownloadPaused: Boolean,
+)
+
 /**
  * Profile 组 ViewModel：把七屏共 30 处 collectAsState 聚合为单一 [ProfileUiState]。
  *
@@ -201,7 +208,13 @@ class ProfileViewModel(
         ) { probes, busy, records, states, hint ->
             ProfileChunk6(probes, busy, records, states, hint)
         },
-    ) { head, c6 ->
+        combine(
+            repo.kernelPaused,
+            repo.appDownloadPaused,
+        ) { kernelPaused, appDownloadPaused ->
+            ProfileChunk7(kernelPaused, appDownloadPaused)
+        },
+    ) { head, c6, c7 ->
         ProfileUiState(
             user = head.c1.user,
             kernelStatus = head.c1.kernelStatus,
@@ -215,6 +228,7 @@ class ProfileViewModel(
             kernelProgress = head.c2.kernelProgress,
             kernelStage = head.c3.kernelStage,
             kernelDownloading = head.c3.kernelDownloading,
+            kernelPaused = c7.kernelPaused,
             kernelError = head.c3.kernelError,
             kernelInstalledTag = head.c3.kernelInstalledTag,
             kernelChecking = head.c3.kernelChecking,
@@ -224,6 +238,7 @@ class ProfileViewModel(
             appChecking = head.c4.appChecking,
             appCheckNote = head.c4.appCheckNote,
             appDownloading = head.c5.appDownloading,
+            appDownloadPaused = c7.appDownloadPaused,
             appDownloadProgress = head.c5.appDownloadProgress,
             appDownloadError = head.c5.appDownloadError,
             appApkPath = head.c5.appApkPath,
@@ -268,6 +283,10 @@ class ProfileViewModel(
         viewModelScope.launch { repo.checkKernelUpdate() }
     }
 
+    fun pauseKernelDownload() = repo.pauseKernelDownload()
+
+    fun resumeKernelDownload() = repo.resumeKernelDownload()
+
     fun cancelKernelDownload() = repo.cancelKernelDownload()
 
     fun restartApp() = repo.restartApp()
@@ -281,6 +300,10 @@ class ProfileViewModel(
     fun downloadAppUpdate() {
         viewModelScope.launch { repo.downloadAppUpdate() }
     }
+
+    fun pauseAppDownload() = repo.pauseAppDownload()
+
+    fun resumeAppDownload() = repo.resumeAppDownload()
 
     fun cancelAppDownload() = repo.cancelAppDownload()
 
@@ -318,6 +341,12 @@ class ProfileViewModel(
     fun removeFont(context: Context, pack: FontPack) {
         viewModelScope.launch { FontStore.remove(context.applicationContext, pack) }
     }
+
+    /** 暂停字体包下载：保留已下载的部分，再点继续接着下 */
+    fun pauseFont(pack: FontPack) = FontStore.pause(pack)
+
+    /** 继续字体包下载 */
+    fun resumeFont(pack: FontPack) = FontStore.resume(pack)
 
     companion object {
         /** 工厂注入 AppContainer.repository，不引入 DI 框架 */

@@ -47,8 +47,8 @@ object AppDownloader {
     @Volatile
     private var call: Call? = null
 
-    @Volatile
-    private var cancelled = false
+    /** 暂停 / 继续 / 取消共用的闸门；暂停保留半截文件，取消才删除 */
+    private val gate = DownloadGate()
 
     fun apkFile(context: Context, release: AppRelease): File =
         File(File(context.cacheDir, "updates"), "riolu-${release.version}.apk")
@@ -58,12 +58,12 @@ object AppDownloader {
         release: AppRelease,
         onProgress: (AppDownloadProgress) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
-        cancelled = false
+        gate.reset()
         if (!VERSION_PATTERN.matches(release.version)) {
             return@withContext Result.failure(IOException("清单版本号格式非法，已拒绝下载"))
         }
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-        // 同版本重复下载时从头开始，避免拿上一次的半截文件
+        // 每次新下载从头开始，避免拿上一次留下的半截文件
         val target = apkFile(context, release).apply { if (exists()) delete() }
 
         val result = runCatching {
@@ -76,8 +76,8 @@ object AppDownloader {
                     return@runCatching target
                 }
                 lastError = attempt.exceptionOrNull() ?: IOException("下载中断")
+                if (gate.isCancelled) throw lastError
                 RioluLogger.w(TAG, "线路失败：${GithubMirror.label(url)}，${lastError.message}")
-                if (cancelled) throw lastError
             }
             throw IOException("已试过 ${sources.size} 条线路都没成功，请换网络或稍后重试")
         }
@@ -85,7 +85,7 @@ object AppDownloader {
         call = null
         result.onFailure {
             runCatching { target.delete() }
-            if (cancelled) {
+            if (gate.isCancelled) {
                 RioluLogger.w(TAG, "安装包下载已取消")
             } else {
                 RioluLogger.e(TAG, "安装包下载失败", it)
@@ -94,26 +94,39 @@ object AppDownloader {
         result
     }
 
+    /** 暂停：保留连接与已下载的部分，等用户点继续 */
+    fun pause() = gate.pause()
+
+    /** 继续：从断点接着读 */
+    fun resume() = gate.resume()
+
+    /** 从一条线路取安装包；已有的部分能续传就续传 */
     private fun fetch(
         url: String,
         target: File,
         release: AppRelease,
         onProgress: (AppDownloadProgress) -> Unit,
     ) {
-        val request = Request.Builder().url(url).get().build()
-        val current = client.newCall(request)
+        gate.awaitResume()
+        val resumeFrom = if (target.exists()) target.length() else 0L
+        val builder = Request.Builder().url(url).get()
+        if (resumeFrom > 0) builder.header("Range", "bytes=$resumeFrom-")
+        val current = client.newCall(builder.build())
         call = current
         current.execute().use { response ->
             if (!response.isSuccessful) throw IOException("服务器返回 HTTP ${response.code}")
             val body = response.body ?: throw IOException("服务器没有返回内容")
+            // 代理可能忽略续传请求：只要不是 206 就从头重写，避免把两段内容拼在一起
+            val append = resumeFrom > 0 && response.code == 206
+            val start = if (append) resumeFrom else 0L
             val declared = body.contentLength()
-            val total = if (declared > 0) declared else release.apkSize
+            val total = if (declared > 0) start + declared else release.apkSize
             val source = GithubMirror.label(url)
 
-            var bytes = 0L
+            var bytes = start
             var lastTick = System.currentTimeMillis()
-            var lastBytes = 0L
-            FileOutputStream(target).use { out ->
+            var lastBytes = start
+            FileOutputStream(target, append).use { out ->
                 body.byteStream().use { input ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
@@ -121,6 +134,8 @@ object AppDownloader {
                         if (n < 0) break
                         out.write(buf, 0, n)
                         bytes += n
+                        // 暂停时在这里等，继续后从下一块接着读
+                        gate.awaitResume()
                         val now = System.currentTimeMillis()
                         if (now - lastTick >= 200L) {
                             val speed = (bytes - lastBytes) * 1000 / (now - lastTick).coerceAtLeast(1)
@@ -173,7 +188,7 @@ object AppDownloader {
     }
 
     fun cancel() {
-        cancelled = true
+        gate.cancel()
         call?.runCatching { cancel() }
         call = null
     }
