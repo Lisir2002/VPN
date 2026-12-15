@@ -500,7 +500,7 @@ private fun ConversationItem(
         }
 
         // 左滑展开的操作画布：盖在卡片之上的一整块独立面板，边界不在卡片上做位移，
-        // 而是从卡片右缘向左滑出来。左边缘渐透、右边缘不透明，卡片内容能透出来一截。
+        // 而是从卡片右缘向左滑出来。只有最左侧四分之一渐透，其余部分不透明。
         Box(
             modifier = Modifier
                 .matchParentSize()
@@ -518,12 +518,13 @@ private fun ConversationItem(
                         drawContent()
                         val visibleWidth = reveal.coerceIn(0f, size.width)
                         if (visibleWidth <= 0f) return@drawWithContent
-                        // 只对已经滑进卡片的那一段做透明度遮罩：靠卡片中间更透，靠右缘实心
+                        // 渐透只占画布最左侧四分之一，过渡到实心后右边四分之三保持不透明，
+                        // 这样左缘有柔和的过渡，操作按钮本身不会被整体冲淡
                         drawRect(
                             brush = Brush.horizontalGradient(
                                 colorStops = arrayOf(
                                     0f to Color.Black.copy(alpha = 0f),
-                                    0.5f to Color.Black.copy(alpha = 0.55f),
+                                    0.25f to Color.Black.copy(alpha = 1f),
                                     1f to Color.Black.copy(alpha = 1f),
                                 ),
                                 startX = 0f,
@@ -762,7 +763,7 @@ private val ConversationsHelp = HelpContent(
         ),
         HelpSection(
             heading = "左滑操作",
-            body = "在卡片上向左滑动，操作画布会从右侧滑出来盖住卡片，卡片本身不会左右移动；画布靠左渐透、靠右不透明，露出置顶、重命名与删除。滑开后点一下卡片会先收起，再点一下才进入对话。打开一条时其余卡片会自动收起。",
+            body = "在卡片上向左滑动，操作画布会从右侧滑出来盖住卡片，卡片本身不会左右移动；画布只有最左侧四分之一渐透，其余部分不透明，露出置顶、重命名与删除。滑开后点一下卡片会先收起，再点一下才进入对话。打开一条时其余卡片会自动收起。",
         ),
         HelpSection(
             heading = "数据保存",
