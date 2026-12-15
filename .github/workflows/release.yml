@@ -6,23 +6,32 @@ on:
       - 'v*'
       - '!v*-kernel'
       - '!v*-fonts'
-  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  apk:
-    name: 构建并发布安装包
+  build:
+    name: 构建安装包
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     # 内核与字体资源包的标签同样是 v 开头，但它们不是应用版本，不参与构建
     if: ${{ !contains(github.ref_name, '-fonts') && !contains(github.ref_name, '-kernel') }}
+    environment: release
+    permissions:
+      contents: read
     steps:
       - name: 检出代码
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: 配置 JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '17'
@@ -33,11 +42,14 @@ jobs:
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platform-tools" "build-tools;36.0.0" || true
-          sdkmanager "platforms;android-37" || true
+          sdkmanager "platform-tools" "build-tools;36.0.0" "platforms;android-37" "cmake;3.22.1" "ndk;27.0.12077973" || true
 
       - name: 核对版本号
         run: |
+          if ! printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'; then
+            echo "::error::tag 不符合版本格式：$GITHUB_REF_NAME"
+            exit 1
+          fi
           TAG="${GITHUB_REF_NAME#v}"
           NAME=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
           echo "tag=$TAG versionName=$NAME"
@@ -68,6 +80,33 @@ jobs:
       - name: 构建正式包
         run: ./gradlew :app:assembleRelease
 
+      - name: 上传安装包
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+  publish:
+    name: 生成清单并发布
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: 下载安装包
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: release-apk
+          path: dist
+
       - name: 整理发布说明
         run: |
           mkdir -p build/notes
@@ -90,7 +129,7 @@ jobs:
 
           tag = os.environ["GITHUB_REF_NAME"]
           repo = os.environ["GITHUB_REPOSITORY"]
-          apk = "app/build/outputs/apk/release/app-release.apk"
+          apk = "dist/app-release.apk"
           size = os.path.getsize(apk)
           digest = hashlib.sha256()
           with open(apk, "rb") as handle:
@@ -159,10 +198,10 @@ jobs:
           rm -f "$KEY_FILE"
 
       - name: 发布到 Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
-            app/build/outputs/apk/release/*.apk
+            dist/app-release.apk
             build/notes/version.json
             build/notes/version.json.sig
           body_path: build/notes/body.md
