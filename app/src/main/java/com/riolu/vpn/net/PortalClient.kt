@@ -364,7 +364,7 @@ class PortalClient(
      */
     suspend fun subscriptionYaml(url: String): String? = withContext(Dispatchers.IO) {
         val parsed = url.toHttpUrlOrNull()
-        if (parsed == null || !parsed.isHttps || parsed.host !in ALLOWED_SUBSCRIPTION_HOSTS) {
+        if (parsed == null || !isAllowedSubscriptionUrl(url)) {
             // 订阅地址带凭据参数，只记 scheme/host，不落完整 URL
             RioluLogger.w(
                 "Portal",
@@ -425,7 +425,7 @@ class PortalClient(
         }
     }
 
-    private companion object {
+    internal companion object {
         /** 门户线路池：同一套后端，三条独立通道互为备份 */
         val LINES = listOf(
             PortalLine("https://user.riolu-node.link", "CloudFront 通道"),
@@ -436,6 +436,12 @@ class PortalClient(
         /** 订阅地址白名单：取自门户线路 base 的域名，其余一律拒绝 */
         val ALLOWED_SUBSCRIPTION_HOSTS: Set<String> =
             LINES.mapNotNull { it.base.toHttpUrlOrNull()?.host }.toSet()
+
+        /** 订阅地址校验：必须 https 且 host 在门户线路域名白名单内 */
+        internal fun isAllowedSubscriptionUrl(raw: String): Boolean {
+            val parsed = raw.toHttpUrlOrNull() ?: return false
+            return parsed.isHttps && parsed.host in ALLOWED_SUBSCRIPTION_HOSTS
+        }
         const val KEY_LINE = "portal_line"
         const val CLASH_USER_AGENT = "clash-verge/v2.5.1"
         const val KEY_EMAIL = "portal_email"

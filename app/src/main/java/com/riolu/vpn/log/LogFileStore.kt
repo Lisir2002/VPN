@@ -15,8 +15,8 @@ import java.util.zip.GZIPOutputStream
 /**
  * 日志落盘：单线程异步追加，按大小与天数滚动归档。
  *
- * 目录固定写应用专属目录（无需任何存储权限）：优先 getExternalFilesDir("logs")，
- * 外部存储不可用时退到 filesDir/logs。
+ * 目录固定写应用内部目录 filesDir/logs（无需任何存储权限），
+ * 不落外部存储，避免被其它应用读取。
  */
 class LogFileStore(private val context: Context) {
 
@@ -128,10 +128,8 @@ class LogFileStore(private val context: Context) {
         return root
     }
 
-    /** 应用专属日志目录：外部专属目录优先，拿不到再退回内部 filesDir/logs */
+    /** 应用专属日志目录：固定写内部 filesDir/logs，不依赖外部存储 */
     private fun appLogDir(): File? {
-        val external = context.getExternalFilesDir("logs")
-        if (external != null && (external.isDirectory || external.mkdirs())) return external
         val internal = File(context.filesDir, "logs")
         return internal.takeIf { it.isDirectory || it.mkdirs() }
     }

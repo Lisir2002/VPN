@@ -36,6 +36,9 @@ object AppDownloader {
 
     private const val TAG = "AppDownloader"
 
+    /** 版本号只允许安全字符，避免清单里的 tag 被用来拼出越界路径 */
+    private val VERSION_PATTERN = Regex("""^[0-9A-Za-z._-]+$""")
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -56,6 +59,9 @@ object AppDownloader {
         onProgress: (AppDownloadProgress) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         cancelled = false
+        if (!VERSION_PATTERN.matches(release.version)) {
+            return@withContext Result.failure(IOException("清单版本号格式非法，已拒绝下载"))
+        }
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
         // 同版本重复下载时从头开始，避免拿上一次的半截文件
         val target = apkFile(context, release).apply { if (exists()) delete() }
@@ -134,7 +140,7 @@ object AppDownloader {
      * 摘要缺失或非法（非 64 位 hex）一律拒绝安装，不再静默放行；
      * 有有效摘要时按摘要校验，长度有效时比长度。
      */
-    private fun verify(file: File, release: AppRelease) {
+    internal fun verify(file: File, release: AppRelease) {
         if (release.apkSize > 0 && file.length() != release.apkSize) {
             throw IOException("下载不完整：${file.length()} / ${release.apkSize} 字节")
         }

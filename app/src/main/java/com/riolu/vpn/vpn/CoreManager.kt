@@ -164,8 +164,8 @@ object CoreManager {
      * 被覆盖成的协议栈无法建立监听，虚拟网卡随即被系统回收。
      * 路由与地址由系统建立，所以这里关闭内核的自动路由，只打开监听。
      *
-     * 订阅原文里的 external-controller / secret / allow-lan / bind-address
-     * 一律剥离后重写，防止订阅把控制接口暴露到局域网或换掉鉴权凭据。
+     * 订阅原文经白名单过滤，只保留代理与规则相关段；控制接口、监听端口、
+     * DNS 与 hosts 等顶层段一律丢弃后重写，防止订阅接管本机监听面或域名解析。
      */
     private fun prepareRuntimeConfig(
         source: File,
@@ -173,27 +173,12 @@ object CoreManager {
         tunFd: Int,
         controllerSecret: String,
     ): Boolean = runCatching {
-        val text = source.readText()
-        val cleaned = STRIP_TOP_LEVEL_KEYS.fold(text) { acc, key ->
-            stripTopLevelSection(acc, key)
-        }
+        val cleaned = SubscriptionSanitizer.sanitize(source.readText())
         target.writeText(cleaned + controlSection(controllerSecret) + tunSection(tunFd))
         true
     }.getOrElse {
         RioluLogger.e(TAG, "写入运行配置失败", it)
         false
-    }
-
-    /** 删除顶层配置段（如 tun）或顶层标量键，其下缩进行一并移除，其余内容保持原样 */
-    private fun stripTopLevelSection(text: String, key: String): String {
-        val out = StringBuilder()
-        var skipping = false
-        for (line in text.lineSequence()) {
-            val topKey = Regex("""^([A-Za-z0-9_-]+):""").find(line)?.groupValues?.get(1)
-            if (topKey != null) skipping = topKey == key
-            if (!skipping) out.appendLine(line)
-        }
-        return out.toString()
     }
 
     /**
@@ -241,18 +226,6 @@ object CoreManager {
     }
 
     private const val MAX_CORE_LOG_LINES = 120
-
-    /**
-     * 生成运行配置时必须从订阅原文剥离的顶层键：
-     * 隧道段由本应用重写；控制接口与共享开关不允许订阅覆盖。
-     */
-    private val STRIP_TOP_LEVEL_KEYS = listOf(
-        "tun",
-        "external-controller",
-        "secret",
-        "allow-lan",
-        "bind-address",
-    )
 
     /** 与系统建的虚拟网卡保持一致 */
     private const val TUN_MTU = 1280

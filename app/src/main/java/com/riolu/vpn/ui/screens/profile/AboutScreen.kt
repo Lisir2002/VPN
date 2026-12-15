@@ -144,7 +144,8 @@ internal fun AboutScreen(
             Column(modifier = Modifier.padding(RioluSpace.md)) {
                 Text(
                     text = "应用本身不收集使用数据，不含广告与第三方统计。订阅、节点与套餐由你登录的服务方提供，" +
-                        "应用只按其接口读写。运行日志与崩溃记录仅保存在本机，可用于自行导出排查。",
+                        "应用只按其接口读写。应用启动及更新时会访问 GitHub 发布页检查版本，内核与字体资源同样从该发布页下载。" +
+                        "运行日志与崩溃记录仅保存在应用私有目录，可用于自行导出排查。",
                     style = RioluType.body,
                     color = t.textSecondary,
                 )
@@ -173,6 +174,16 @@ internal fun AboutScreen(
                     subtitle = "github.com/Lisir2002/VPN",
                     onClick = {
                         runCatching { uriHandler.openUri("https://github.com/Lisir2002/VPN") }
+                    },
+                )
+                RioluDivider()
+                RioluNavRow(
+                    title = "开源许可",
+                    subtitle = "第三方组件与字体授权说明",
+                    onClick = {
+                        runCatching {
+                            uriHandler.openUri("https://github.com/Lisir2002/VPN/blob/main/THIRD_PARTY_NOTICES.md")
+                        }
                     },
                 )
             }

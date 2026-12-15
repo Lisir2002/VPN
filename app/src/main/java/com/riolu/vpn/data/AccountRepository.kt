@@ -80,7 +80,7 @@ class AccountRepository(
 
     /** 把上次看到的账号读回内存，界面可以先显示内容再等刷新 */
     private fun restoreUserCache() {
-        cachePrefs.getString(KEY_USER, null)?.let { raw ->
+        store.get(KEY_USER_CACHE)?.let { raw ->
             runCatching {
                 val json = JSONObject(raw)
                 user.value = UserSummary(
@@ -96,23 +96,21 @@ class AccountRepository(
     }
 
     fun saveUserCache(summary: UserSummary?) {
-        val editor = cachePrefs.edit()
         if (summary == null) {
-            editor.remove(KEY_USER)
-        } else {
-            editor.putString(
-                KEY_USER,
-                JSONObject()
-                    .put("email", summary.email)
-                    .put("balance", summary.balance)
-                    .put("plan", summary.plan)
-                    .put("expiredAt", summary.expiredAt)
-                    .put("usedGb", summary.usedGb)
-                    .put("totalGb", summary.totalGb)
-                    .toString(),
-            )
+            store.remove(KEY_USER_CACHE)
+            return
         }
-        editor.apply()
+        store.put(
+            KEY_USER_CACHE,
+            JSONObject()
+                .put("email", summary.email)
+                .put("balance", summary.balance)
+                .put("plan", summary.plan)
+                .put("expiredAt", summary.expiredAt)
+                .put("usedGb", summary.usedGb)
+                .put("totalGb", summary.totalGb)
+                .toString(),
+        )
     }
 
     /**
@@ -388,6 +386,7 @@ class AccountRepository(
         flowRecords.value = emptyList()
         subscriptionUrl.value = null
         planUpdatedAt.value = 0L
+        store.remove(KEY_USER_CACHE)
         cachePrefs.edit().clear().apply()
         lastError.value = null
         auth.value = AuthState.LoggedOut
@@ -506,7 +505,7 @@ class AccountRepository(
     private companion object {
         /** 快照可信期：这段时间内冷启动不阻塞在站点校验上 */
         const val CACHE_TRUST_MILLIS = 12 * 60 * 60 * 1000L
-        const val KEY_USER = "user"
+        const val KEY_USER_CACHE = "account_user"
         const val KEY_VERIFIED = "verified_at"
         const val PLAN_REFRESH_MILLIS = 30_000L
     }

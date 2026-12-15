@@ -9,5 +9,5 @@
 | `smiley.zip` | 得意黑 Smiley Sans | SIL Open Font License 1.1 | https://github.com/atelier-anchor/smiley-sans |
 | `marker.zip` | 霞鹜漫黑 LXGW Marker Gothic | SIL Open Font License 1.1 | https://github.com/lxgw/LxgwMarkerGothic |
 
-OFL 允许打包、再分发与商用，要求保留版权声明与许可证全文；各项目的许可证文本在其仓库内。
+OFL 允许打包、再分发与商用，要求保留版权声明与许可证全文；本项目随仓库提供的 OFL 1.1 全文见 `licenses/OFL-1.1.txt`，各项目的许可证文本亦在其仓库内。
 新增字体请沿用同样的做法：只收 OFL 或等价授权的字体，并在上表补齐一行。

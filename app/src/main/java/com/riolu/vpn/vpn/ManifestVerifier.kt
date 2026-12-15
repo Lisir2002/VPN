@@ -22,7 +22,7 @@ object ManifestVerifier {
     /**
      * 清单签名公钥：base64 单行裸公钥（32 字节）。
      *
-     * 正式发布公钥 2026-02-15（scripts/sign-manifest.py generate-key 生成，
+     * 正式发布公钥 2026-12-15（scripts/sign-manifest.py generate-key 生成，
      * 私钥只留发布机，keys/ 不入库）。密钥轮换时才替换本常量：
      * 生成新密钥对 → 粘贴脚本打印的常量 → 用新私钥重签全部清单并随包上传 `.sig`。
      * 详见 scripts/README-signing.md。
@@ -42,13 +42,21 @@ object ManifestVerifier {
      * @param sigText 旁路签名文件的内容：base64 单行 64 字节签名
      * @return 验签通过返回 true；签名缺失、格式不对、长度不对或验签失败一律 false
      */
-    fun verify(originalBytes: ByteArray, sigText: String): Boolean {
+    fun verify(originalBytes: ByteArray, sigText: String): Boolean =
+        verifyWithKey(originalBytes, sigText, MANIFEST_PUBLIC_KEY_BASE64)
+
+    /** 使用指定 base64 裸公钥验签，供密钥轮换与单元测试使用 */
+    internal fun verifyWithKey(
+        originalBytes: ByteArray,
+        sigText: String,
+        publicKeyBase64: String,
+    ): Boolean {
         val signature = decodeBase64(sigText.trim())
         if (signature == null || signature.size != SIGNATURE_BYTES) {
             RioluLogger.w(TAG, "签名缺失或格式不对，验签失败")
             return false
         }
-        val publicKey = decodeBase64(MANIFEST_PUBLIC_KEY_BASE64)
+        val publicKey = decodeBase64(publicKeyBase64)
         if (publicKey == null || publicKey.size != PUBLIC_KEY_BYTES) {
             RioluLogger.w(TAG, "内置公钥格式不对，验签失败")
             return false

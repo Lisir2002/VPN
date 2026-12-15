@@ -79,7 +79,7 @@ git push origin v0.0.1-rc30
 Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CHANGELOG.md` 中对应段落写入 Release 正文。
 `v*-kernel` 与 `v*-fonts` 标签不触发应用构建。
 
-仓库 Secrets 需配置：
+发布密钥存放在 GitHub Environment `release` 的 Environment secrets 中（该环境配置 Required reviewers，且仅允许 `v*` 标签部署）。发布工作流拆分为「构建安装包」与「生成清单并发布」两个 job，均引用该环境：
 
 | 名称 | 内容 |
 | --- | --- |
@@ -87,16 +87,18 @@ Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CH
 | `KEYSTORE_PASSWORD` | 密钥库口令 |
 | `KEY_ALIAS` | 密钥别名 |
 | `KEY_PASSWORD` | 密钥口令 |
+| `MANIFEST_SIGNING_KEY` | 清单 Ed25519 私钥 PEM 的 base64 |
 
 ## 权限说明
 
 | 权限 | 用途 |
 | --- | --- |
+| `INTERNET` / `ACCESS_NETWORK_STATE` | 访问门户、订阅与发布页，读取网络状态 |
 | `BIND_VPN_SERVICE` | 系统绑定隧道服务 |
 | `FOREGROUND_SERVICE` / `_SPECIAL_USE` | 隧道期间前台驻留 |
 | `POST_NOTIFICATIONS` | 显示隧道状态通知 |
+| `REQUEST_INSTALL_PACKAGES` | 应用内更新下载完成后交给系统安装器 |
 | `QUERY_ALL_PACKAGES` | 分应用代理列出可代理的应用，不做其它用途 |
-| `MANAGE_EXTERNAL_STORAGE` | 日志写入公共目录，未授权时改存应用私有目录 |
 
 ## 设计约定
 
@@ -108,4 +110,6 @@ Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CH
 
 ## 许可
 
-字体资源包遵循各自授权，逐项记录在 `fonts/LICENSES.md`。
+本项目自有代码采用 MIT License，见 `LICENSE`。
+
+第三方组件与字体授权见 `THIRD_PARTY_NOTICES.md` 与 `licenses/`（含 GPL-3.0 与 OFL-1.1 全文）；字体资源包遵循各自授权，逐项记录在 `fonts/LICENSES.md`。

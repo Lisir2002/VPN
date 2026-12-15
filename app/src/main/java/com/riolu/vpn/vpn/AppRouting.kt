@@ -69,7 +69,8 @@ object AppRouting {
             AppRoutingMode.Allow -> {
                 val list = allowed(context) - self
                 if (list.isEmpty()) {
-                    // 一个都没选等于所有应用直连，退回全局，避免用户以为连不上
+                    // 正常路径已在服务与 UI 入口拦截空名单；走到这里说明拦截被绕过，记告警后兜底
+                    RioluLogger.w(TAG, "仅选定模式名单为空，已由上层拦截；此处兜底")
                     builder.addDisallowedApplication(self)
                 } else {
                     list.forEach { pkg ->
@@ -98,7 +99,7 @@ object AppRouting {
         when (mode) {
             AppRoutingMode.Global -> "所有应用走隧道"
             AppRoutingMode.Allow -> when {
-                allowed.isEmpty() -> "还没选择应用"
+                allowed.isEmpty() -> "仅选定模式未选应用，无法连接"
                 else -> "仅 ${allowed.size} 个应用走隧道"
             }
             AppRoutingMode.Deny -> when {

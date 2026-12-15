@@ -116,6 +116,12 @@ class RioluVpnService : VpnService() {
         RioluLogger.i("VpnService", "发起隧道连接，节点 ${node ?: "默认"}")
         TunnelStateHolder.setStatus(VpnStatus.Connecting)
         scope.launch {
+            if (AppRouting.mode(applicationContext) == AppRoutingMode.Allow &&
+                AppRouting.allowed(applicationContext).isEmpty()
+            ) {
+                abandon("「仅选定」模式还没有选择应用，请先选择或改用全局模式", startId)
+                return@launch
+            }
             val container = (applicationContext as RioluApp).container
             if (!CoreManager.ensureConfig(applicationContext)) {
                 abandon("本地没有订阅配置，请先同步订阅", startId)

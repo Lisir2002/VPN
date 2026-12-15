@@ -14,6 +14,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
+import com.riolu.vpn.vpn.AppRoutingMode
 import com.riolu.vpn.vpn.RioluVpnService
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -74,6 +75,10 @@ fun rememberVpnConnector(repo: Repository): (String?) -> Unit {
     }
     return { node: String? ->
         scope.launch {
+            if (repo.routingMode.value == AppRoutingMode.Allow && repo.routingAllowed.value.isEmpty()) {
+                repo.postNotice("「仅选定」模式还没有选择应用，请先选择应用")
+                return@launch
+            }
             // 订阅拉取只能在 data 层发起：UI 先保证配置就位，再拉起不依赖 data 的隧道服务
             if (!repo.ensureSubscriptionConfig()) {
                 repo.postNotice("订阅获取失败，请检查网络")

@@ -77,11 +77,18 @@ object FontCatalog {
     fun packOfFontId(fontId: String): FontPack? =
         if (fontId.startsWith(FONT_PACK_PREFIX)) pack(fontId.removePrefix(FONT_PACK_PREFIX)) else null
 
-    /** 读本地缓存，让界面在联网前就有列表 */
+    /** 读本地缓存，让界面在联网前就有列表；缓存同样先验签再解析 */
     fun loadCache(context: Context) {
         val file = cacheFile(context)
-        if (!file.isFile) return
-        val parsed = runCatching { parse(file.readText()) }.getOrNull() ?: return
+        val sigFile = cacheSigFile(context)
+        if (!file.isFile || !sigFile.isFile) return
+        val raw = runCatching { file.readBytes() }.getOrNull() ?: return
+        val sigText = runCatching { sigFile.readText() }.getOrNull() ?: return
+        if (!ManifestVerifier.verify(raw, sigText)) {
+            RioluLogger.w(TAG, "字体目录缓存验签失败，已忽略")
+            return
+        }
+        val parsed = runCatching { parse(String(raw, Charsets.UTF_8)) }.getOrNull() ?: return
         _packs.value = parsed
     }
 
@@ -96,7 +103,8 @@ object FontCatalog {
             if (packs != null) {
                 _packs.value = packs
                 cacheFile(context).parentFile?.mkdirs()
-                runCatching { cacheFile(context).writeText(rawManifest ?: "") }
+                runCatching { cacheFile(context).writeBytes(rawManifest ?: ByteArray(0)) }
+                runCatching { cacheSigFile(context).writeText(rawSignature.orEmpty()) }
                 _hint.value = null
                 RioluLogger.i(TAG, "字体目录就绪：${packs.size} 个资源包")
                 return@withContext Result.success(Unit)
@@ -108,7 +116,8 @@ object FontCatalog {
         Result.failure(lastError)
     }
 
-    private var rawManifest: String? = null
+    private var rawManifest: ByteArray? = null
+    private var rawSignature: String? = null
 
     /** 同线路下载清单原文与旁路签名（<URL>.sig），验签通过才解析 */
     private fun fetch(url: String): List<FontPack> {
@@ -121,7 +130,8 @@ object FontCatalog {
         val body = String(raw, Charsets.UTF_8)
         val packs = parse(body)
         if (packs.isEmpty()) throw IOException("目录里没有字体包")
-        rawManifest = body
+        rawManifest = raw
+        rawSignature = sigText
         return packs
     }
 
@@ -168,6 +178,9 @@ object FontCatalog {
 
     private fun cacheFile(context: Context): File =
         File(File(context.filesDir, "fonts"), "catalog.json")
+
+    private fun cacheSigFile(context: Context): File =
+        File(File(context.filesDir, "fonts"), "catalog.json.sig")
 
     /** 体积文案，例如 19.9 MB */
     fun sizeText(bytes: Long): String =

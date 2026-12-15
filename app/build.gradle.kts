@@ -20,13 +20,14 @@ val keystoreProperties = Properties().apply {
 android {
     namespace = "com.riolu.vpn"
     compileSdk = 37
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.riolu.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 35
-        versionName = "0.0.1-rc35"
+        versionCode = 36
+        versionName = "0.0.1-rc36"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -43,7 +44,8 @@ android {
             storePassword = keystoreProperties.getProperty("storePassword")
             keyAlias = keystoreProperties.getProperty("keyAlias")
             keyPassword = keystoreProperties.getProperty("keyPassword")
-            enableV1Signing = true
+            // minSdk 26 已覆盖 V2/V3 校验，不再启用存在历史风险的 V1 签名
+            enableV1Signing = false
             enableV2Signing = true
             enableV3Signing = true
         }
@@ -59,6 +61,17 @@ android {
             )
             signingConfig = signingConfigs.getByName("release")
         }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 
     compileOptions {
