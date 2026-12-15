@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit
  * 应用版本检查。
  *
  * 先读发布页的订阅流（atom）拿最新版本号，再读这个版本附带的清单取说明与安装包信息；
- * 清单读不到时按版本号拼出安装包地址，至少保证能更新。
+ * 清单缺失或不完整一律拒绝更新，不按版本号拼安装包地址。
  *
  * 两个地址都在 github.com 域名下，直连不通时可以整段交给镜像代理，
  * 不依赖接口调用配额。
@@ -63,22 +63,10 @@ object AppUpdater {
             return@withContext Result.success(it)
         }
 
-        // 清单缺失时只给版本号：能提示有新版本，说明为空
-        RioluLogger.w(TAG, "清单不可用，按发布页版本号兜底")
-        Result.success(
-            entries.map { (tag, updatedAt) ->
-                AppRelease(
-                    tag = tag,
-                    name = tag,
-                    body = "",
-                    publishedAt = updatedAt,
-                    prerelease = tag.contains("-rc"),
-                    apkUrl = "https://github.com/Lisir2002/VPN/releases/download/$tag/app-release.apk",
-                    apkSize = 0L,
-                    apkDigest = null,
-                )
-            }.sortedWith { a, b -> AppRelease.compareVersions(b.version, a.version) },
-        )
+        // 清单缺失时不伪造可安装版本：缺摘要的安装包会被下载校验直接拒绝，
+        // 这里直接报「清单不完整，已拒绝更新」，不让用户走到必然失败的下载流程
+        RioluLogger.w(TAG, "清单不可用，拒绝更新")
+        Result.failure(IOException("清单不完整，已拒绝更新"))
     }
 
     /** 比当前版本新的第一个版本；没有则返回 null */

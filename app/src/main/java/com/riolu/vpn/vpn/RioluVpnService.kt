@@ -58,24 +58,30 @@ class RioluVpnService : VpnService() {
         if (action == null) {
             // 进程被系统按粘性重建：隧道描述符与内核都随旧进程一起没了，
             // 留一个没有前台通知的空服务只会被再次清理，直接退出
-            stopSelf()
+            stopSelf(startId)
             return START_STICKY
         }
+        // 无论用 startForegroundService 还是 startService 拉起，入口先满足前台服务契约：
+        // 先驻留前台再处理动作，避免系统判定「未及时 startForeground」而杀进程
         when (action) {
             ACTION_CONNECT -> {
                 // 进服务先挂常驻通知升到前台，再去拉订阅、建网卡，
                 // 避免连接窗口期内服务还留在后台被系统回收
                 promoteToForeground("正在连接…")
-                connect(intent.getStringExtra(EXTRA_NODE))
+                connect(intent.getStringExtra(EXTRA_NODE), startId)
             }
-            ACTION_SWITCH -> switchNode(intent.getStringExtra(EXTRA_NODE))
+            ACTION_SWITCH -> {
+                promoteToForeground("正在切换…")
+                switchNode(intent.getStringExtra(EXTRA_NODE), startId)
+            }
             ACTION_DISCONNECT -> {
+                promoteToForeground("正在断开…")
                 RioluLogger.i("VpnService", "收到断开指令")
-                disconnect("收到断开指令")
+                disconnect("收到断开指令", startId)
             }
             ACTION_RECONNECT -> {
                 promoteToForeground("正在重建…")
-                reconnect(intent.getStringExtra(EXTRA_NODE))
+                reconnect(intent.getStringExtra(EXTRA_NODE), startId)
             }
         }
         return START_STICKY
@@ -89,7 +95,8 @@ class RioluVpnService : VpnService() {
             "VpnService",
             "系统收回了隧道：内核${if (CoreManager.running()) "仍在运行" else "已退出"}",
         )
-        disconnect("系统收回隧道")
+        // 系统回调拿不到 startId，shutdown 里走 stopSelf() 兜底
+        disconnect("系统收回隧道", null)
     }
 
     override fun onDestroy() {
@@ -103,19 +110,19 @@ class RioluVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun connect(node: String?) {
+    private fun connect(node: String?, startId: Int) {
         if (status.value is VpnStatus.Connecting || status.value is VpnStatus.Connected) return
         RioluLogger.i("VpnService", "发起隧道连接，节点 ${node ?: "默认"}")
         status.value = VpnStatus.Connecting
         scope.launch {
             val container = (applicationContext as RioluApp).container
             if (!CoreManager.ensureConfig(applicationContext, container.portal)) {
-                abandon("订阅获取失败，请检查网络")
+                abandon("订阅获取失败，请检查网络", startId)
                 return@launch
             }
             val descriptor = runCatching { establish() }.getOrNull()
             if (descriptor == null) {
-                abandon("无法建立隧道，请确认已授予 VPN 权限")
+                abandon("无法建立隧道，请确认已授予 VPN 权限", startId)
                 return@launch
             }
             // 描述符的所有权随 detachFd 转移给内核，由内核在关闭时释放
@@ -125,7 +132,7 @@ class RioluVpnService : VpnService() {
             val started = CoreManager.start(applicationContext, container.secretStore, fd)
             if (!started.ok) {
                 runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
-                abandon("内核启动失败：${started.error ?: "未知原因"}")
+                abandon("内核启动失败：${started.error ?: "未知原因"}", startId)
                 return@launch
             }
             if (!node.isNullOrBlank()) {
@@ -142,11 +149,14 @@ class RioluVpnService : VpnService() {
      * 连接期间换节点：只改内核代理组的选中项，隧道与网卡保持不动。
      * 内核对新连接立即生效，已有的长连接会自然重连，用户不需要先断开。
      */
-    private fun switchNode(node: String?) {
+    private fun switchNode(node: String?, startId: Int) {
         if (node.isNullOrBlank()) return
         val current = status.value
         if (current !is VpnStatus.Connected) {
             RioluLogger.w("VpnService", "未连接时收到切换指令，忽略：$node")
+            // 未连接无隧道可切：撤前台并回收服务本体，不留空壳
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf(startId)
             return
         }
         if (current.node == node) return
@@ -312,41 +322,58 @@ class RioluVpnService : VpnService() {
         }
     }
 
-    private fun disconnect(reason: String) {
-        scope.launch { shutdown(reason) }
+    private fun disconnect(reason: String, startId: Int?) {
+        scope.launch { shutdown(reason, startId) }
     }
 
     /** 连接中途失败：撤掉前台通知并退出服务，不留一个空壳驻留 */
-    private fun abandon(message: String) {
+    private fun abandon(message: String, startId: Int) {
         RioluLogger.w("VpnService", "连接放弃：$message")
         stopTelemetry()
         status.value = VpnStatus.Failed(message)
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        stopSelf()
+        // 只停本次 startId：期间若来了新的 start，系统不会销毁服务
+        stopSelf(startId)
     }
 
-    /** 断开动作本身：停内核、撤通知、状态回落，供断开与重连共用 */
-    private suspend fun shutdown(reason: String) {
+    /**
+     * 断开动作本身：停内核、撤通知、状态回落，供断开与重连共用。
+     * 普通断开完成后回收服务本体，避免空壳 started Service 常驻；
+     * 重连路径传 stopWhenDone = false，继续复用本服务完成重建。
+     */
+    private suspend fun shutdown(reason: String, startId: Int?, stopWhenDone: Boolean = true) {
         RioluLogger.i("VpnService", "断开隧道（$reason）")
         stopTelemetry()
         logSocket?.cancel()
         logSocket = null
         CoreManager.stop()
         status.value = VpnStatus.Disconnected
-        // 只撤掉前台通知，服务本身保留，避免销毁与立刻重连相互踩踏
+        // 撤掉前台通知；普通断开再连服务本体一起回收
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        if (stopWhenDone) {
+            if (startId != null) {
+                // 只停本次 startId：DISCONNECT 异步收尾与紧随的 CONNECT 互不踩
+                stopSelf(startId)
+            } else {
+                // 非 onStartCommand 触发（如 onRevoke）拿不到 startId，兜底直接停
+                stopSelf()
+            }
+        }
     }
 
     /**
      * 应用名单变更后重建隧道：系统只在建立隧道那一刻登记包名，
      * 名单要生效必须重新建立，节点与内核配置沿用当前连接。
      */
-    private fun reconnect(node: String?) {
+    private fun reconnect(node: String?, startId: Int) {
         RioluLogger.i("VpnService", "重建隧道以应用新的分流名单")
         scope.launch {
-            shutdown("应用名单变更")
+            // 重连仍要复用本服务，中途不能 stopSelf 把后续 connect 踩掉
+            shutdown("应用名单变更", startId, stopWhenDone = false)
             delay(500)
-            connect(node)
+            // shutdown 已撤掉前台通知，建隧道前再挂回来
+            promoteToForeground("正在重建…")
+            connect(node, startId)
         }
     }
 

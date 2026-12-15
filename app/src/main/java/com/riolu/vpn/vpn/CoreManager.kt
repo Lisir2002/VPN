@@ -111,9 +111,11 @@ object CoreManager {
             RioluLogger.i(TAG, "工作目录已切换到 $home")
 
             // 订阅原文里没有隧道段，内核即使拿到描述符也不会开监听，
-            // 必须在运行配置里把隧道开关打开，地址与系统建的虚拟网卡保持一致
+            // 必须在运行配置里把隧道开关打开，地址与系统建的虚拟网卡保持一致。
+            // 控制接口的地址、开关与凭据也必须由本应用强制写入，不能信订阅原文
+            val controllerSecret = secret(store)
             val runtime = runtimeConfig(context)
-            if (!prepareRuntimeConfig(configFile(context), runtime, tunFd)) {
+            if (!prepareRuntimeConfig(configFile(context), runtime, tunFd, controllerSecret)) {
                 val message = "无法生成运行配置"
                 RioluLogger.e(TAG, message)
                 return@withContext CoreStartResult(false, message)
@@ -132,7 +134,7 @@ object CoreManager {
                     // 内核收到非零描述符时会用写死的协议栈覆盖配置里的设置
                     0L,
                     CONTROLLER,
-                    secret(store),
+                    controllerSecret,
                     dnsServers,
                 )
             }
@@ -159,23 +161,35 @@ object CoreManager {
         File(KernelManager.kernelDir(context).apply { mkdirs() }, "core.log")
 
     /**
-     * 生成运行配置：订阅原文去掉自带的隧道段，补上与本应用隧道一致的参数。
+     * 生成运行配置：订阅原文去掉自带的隧道段与控制接口相关键，
+     * 强制写入本应用的隧道参数、控制接口地址/开关与随机凭据。
      *
      * 描述符必须写进配置而不是作为启动参数：内核收到非零描述符参数时，
      * 会用写死的协议栈覆盖配置里的设置，而这个预编译内核没有 gVisor，
      * 被覆盖成的协议栈无法建立监听，虚拟网卡随即被系统回收。
      * 路由与地址由系统建立，所以这里关闭内核的自动路由，只打开监听。
+     *
+     * 订阅原文里的 external-controller / secret / allow-lan / bind-address
+     * 一律剥离后重写，防止订阅把控制接口暴露到局域网或换掉鉴权凭据。
      */
-    private fun prepareRuntimeConfig(source: File, target: File, tunFd: Int): Boolean = runCatching {
+    private fun prepareRuntimeConfig(
+        source: File,
+        target: File,
+        tunFd: Int,
+        controllerSecret: String,
+    ): Boolean = runCatching {
         val text = source.readText()
-        target.writeText(stripTopLevelSection(text, "tun") + tunSection(tunFd))
+        val cleaned = STRIP_TOP_LEVEL_KEYS.fold(text) { acc, key ->
+            stripTopLevelSection(acc, key)
+        }
+        target.writeText(cleaned + controlSection(controllerSecret) + tunSection(tunFd))
         true
     }.getOrElse {
         RioluLogger.e(TAG, "写入运行配置失败", it)
         false
     }
 
-    /** 删除顶层配置段（如 tun），其下缩进行一并移除，其余内容保持原样 */
+    /** 删除顶层配置段（如 tun）或顶层标量键，其下缩进行一并移除，其余内容保持原样 */
     private fun stripTopLevelSection(text: String, key: String): String {
         val out = StringBuilder()
         var skipping = false
@@ -186,6 +200,17 @@ object CoreManager {
         }
         return out.toString()
     }
+
+    /**
+     * 控制接口段：只监听回环地址、关闭局域网共享，凭据用本机随机值。
+     * 覆盖订阅原文里可能存在的同名键，保证控制面不被订阅接管。
+     */
+    private fun controlSection(secret: String): String = """
+        external-controller: $CONTROLLER
+        allow-lan: false
+        secret: $secret
+
+    """.trimIndent() + "\n"
 
     /**
      * 隧道段：接管系统建好的虚拟网卡，声明监听方式与网卡地址。
@@ -221,6 +246,18 @@ object CoreManager {
     }
 
     private const val MAX_CORE_LOG_LINES = 120
+
+    /**
+     * 生成运行配置时必须从订阅原文剥离的顶层键：
+     * 隧道段由本应用重写；控制接口与共享开关不允许订阅覆盖。
+     */
+    private val STRIP_TOP_LEVEL_KEYS = listOf(
+        "tun",
+        "external-controller",
+        "secret",
+        "allow-lan",
+        "bind-address",
+    )
 
     /** 与系统建的虚拟网卡保持一致 */
     private const val TUN_MTU = 1280
