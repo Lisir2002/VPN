@@ -38,7 +38,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,7 +58,6 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -96,7 +94,7 @@ import kotlin.math.roundToInt
 /** 左滑露出的操作区宽度：置顶 / 重命名 / 删除各占 60dp */
 private val SwipeActionsWidth = 180.dp
 
-/** 操作画布左侧渐透带占整张卡片宽度的比例：视觉上就是整卡的左侧四分之一 */
+/** 操作画布左缘渐透带占画布宽度的比例：只有左侧四分之一渐透，右侧四分之三不透明 */
 private const val SwipeFadeFraction = 0.25f
 
 /** 滑开或收回的甩动速度阈值（像素/秒） */
@@ -392,7 +390,6 @@ private fun ConversationItem(
     val scope = rememberCoroutineScope()
     val actionsWidthPx = with(LocalDensity.current) { SwipeActionsWidth.toPx() }
     var reveal by remember { mutableFloatStateOf(0f) }
-    var cardWidthPx by remember { mutableIntStateOf(0) }
     var swipeJob by remember { mutableStateOf<Job?>(null) }
     val swipeVelocity = remember { SwipeVelocityTracker() }
     val interaction = remember { MutableInteractionSource() }
@@ -470,7 +467,6 @@ private fun ConversationItem(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .onSizeChanged { cardWidthPx = it.width }
             .zIndex(if (dragging) 2f else 0f)
             .graphicsLayer {
                 translationY = dragOffsetY
@@ -507,8 +503,7 @@ private fun ConversationItem(
         }
 
         // 左滑展开的操作画布：盖在卡片之上的一整块独立面板，边界不在卡片上做位移，
-        // 而是从卡片右缘向左滑出来。渐透带按整张卡片宽度的四分之一算（视觉上的左侧 1/4），
-        // 之后的部分保持不透明。
+        // 而是从卡片右缘向左滑出来。画布只有左侧四分之一渐透，右侧四分之三不透明。
         Box(
             modifier = Modifier
                 .matchParentSize()
@@ -526,10 +521,8 @@ private fun ConversationItem(
                         drawContent()
                         val visibleWidth = reveal.coerceIn(0f, size.width)
                         if (visibleWidth <= 0f) return@drawWithContent
-                        // 渐透带宽度取整卡宽度的四分之一：从画布左缘渐显到实心，其后保持不透明
-                        val fadeWidth = (
-                            if (cardWidthPx > 0) cardWidthPx * SwipeFadeFraction else actionsWidthPx
-                        ).coerceAtLeast(1f)
+                        // 渐透带宽度取画布宽度的四分之一（45dp）：从画布左缘渐显到实心，其后保持不透明
+                        val fadeWidth = (actionsWidthPx * SwipeFadeFraction).coerceAtLeast(1f)
                         drawRect(
                             brush = Brush.horizontalGradient(
                                 colorStops = arrayOf(
@@ -772,7 +765,7 @@ private val ConversationsHelp = HelpContent(
         ),
         HelpSection(
             heading = "左滑操作",
-            body = "在卡片上向左滑动，操作画布会从右侧滑出来盖住卡片，卡片本身不会左右移动；画布左缘按整卡宽度的四分之一渐透，之后不透明，露出置顶、重命名与删除。滑开后点一下卡片会先收起，再点一下才进入对话。打开一条时其余卡片会自动收起。",
+            body = "在卡片上向左滑动，操作画布会从右侧滑出来盖住卡片，卡片本身不会左右移动；画布只有左侧四分之一渐透，后面四分之三不透明，露出置顶、重命名与删除。滑开后点一下卡片会先收起，再点一下才进入对话。打开一条时其余卡片会自动收起。",
         ),
         HelpSection(
             heading = "数据保存",
