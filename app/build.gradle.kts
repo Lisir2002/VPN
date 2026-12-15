@@ -26,8 +26,8 @@ android {
         applicationId = "com.riolu.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 41
-        versionName = "0.0.1-rc41"
+        versionCode = 42
+        versionName = "0.0.1-rc42"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -109,6 +109,8 @@ dependencies {
     implementation("dev.chrisbanes.haze:haze:2.2.0")
     implementation("dev.chrisbanes.haze:haze-glass:2.2.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // 聊天公式渲染：JLatexMath 的 Android 版，把 LaTeX 画成位图（资源与字体在 AAR 内）
+    implementation("ru.noties:jlatexmath-android:0.2.0")
     // 清单验签：Ed25519。java.security 原生 Ed25519 要 API 33+（minSdk 26 不够），
     // 用 BouncyCastle 纯 Java 实现，见 ManifestVerifier
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")

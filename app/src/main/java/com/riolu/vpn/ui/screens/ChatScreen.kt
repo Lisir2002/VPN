@@ -1,31 +1,70 @@
 package com.riolu.vpn.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.riolu.vpn.core.model.AgentConversation
+import com.riolu.vpn.core.model.ChatBlock
+import com.riolu.vpn.core.model.ChatMessage
+import com.riolu.vpn.core.model.ChatRole
+import com.riolu.vpn.core.model.activeAiChat
+import com.riolu.vpn.data.Repository
+import com.riolu.vpn.ui.chat.AssistantTimeline
 import com.riolu.vpn.ui.components.HelpContent
 import com.riolu.vpn.ui.components.HelpSection
+import com.riolu.vpn.ui.components.RioluCard
+import com.riolu.vpn.ui.components.RioluErrorBanner
+import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluTopBar
 import com.riolu.vpn.ui.components.ScreenPadding
 import com.riolu.vpn.ui.icons.RioluIcons
@@ -33,35 +72,227 @@ import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluShape
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
+import com.riolu.vpn.ui.vm.ChatViewModel
 
 /**
- * 聊天页占位：消息与 agent 接入之前先把页面骨架立起来。
+ * 聊天页：风格 D 的 Agent 时间线。
  *
- * 顶部返回与对话标题，中间说明还在开发，底部只画出发送栏的形状且不可输入；
- * 接入真实消息后替换中间区域与发送栏即可，列表侧不用再改导航。
+ * 顶部返回与对话标题，中间是用户气泡与助手时间线：思考块流式展开（最多 7 行、自动跟随），
+ * 正文开始输出时思考收起；正式回复开始时前面的过程整体收成「执行过程」，
+ * 点开后内部成对单元与操作子组仍可分别开合。底部是发送栏，生成中变成停止按钮。
+ * 内置演示对话只读，不显示输入栏。
  */
 @Composable
-fun ChatScreen(conversation: AgentConversation, onBack: () -> Unit) {
+fun ChatScreen(
+    conversation: AgentConversation,
+    repo: Repository,
+    onBack: () -> Unit,
+) {
     val t = LocalTokens.current
+    val vm: ChatViewModel = viewModel(
+        key = conversation.id,
+        factory = ChatViewModel.factory(repo, conversation.id),
+    )
+    val state by vm.uiState.collectAsState()
+    val providers by repo.aiProviders.collectAsState()
+    val active = remember(providers) { activeAiChat(providers) }
+    val isDemo = conversation.builtIn || repo.isBuiltInConversation(conversation.id)
+    val messages = state.messages
+    val listState = rememberLazyListState()
+    var input by rememberSaveable { mutableStateOf("") }
+    val toggles: SnapshotStateMap<String, Boolean> = remember(conversation.id) {
+        mutableStateMapOf<String, Boolean>()
+    }
+    var followTail by remember { mutableStateOf(true) }
+    var hadScroll by remember { mutableStateOf(false) }
+
+    val lastMessage = messages.lastOrNull()
+    val tailLength = lastMessage?.let { message ->
+        message.text.length + message.blocks.sumOf { block ->
+            when (block) {
+                is ChatBlock.Segment ->
+                    (block.thinking?.text?.length ?: 0) + (block.reply?.text?.length ?: 0)
+
+                is ChatBlock.Operations -> block.items.size
+            }
+        }
+    } ?: 0
+
+    val modelName = active?.model
+        ?: messages.lastOrNull { it.model.isNotBlank() }?.model
+        ?: ""
+    val subtitle = when {
+        isDemo -> "内置演示 · 只读"
+        state.generating -> modelName.ifBlank { "未配置模型" } + " · 处理中"
+        state.error != null -> modelName.ifBlank { "未配置模型" } + " · 出错"
+        modelName.isBlank() -> "未配置模型"
+        else -> modelName + " · 已完成"
+    }
+    val streamingId = if (state.generating) lastMessage?.id else null
+
+    // 列表滚动到底的状态：只有用户真的滑过才更新跟随标记，避免内容变长被误判为离开底部
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+            .collect { (scrolling, canForward) ->
+                if (scrolling) {
+                    hadScroll = true
+                } else if (hadScroll) {
+                    hadScroll = false
+                    followTail = !canForward
+                }
+            }
+    }
+    // 有新消息或流式内容增长时跟到底部；用户上滑后不再自动滚，回到底部再恢复
+    LaunchedEffect(messages.size, tailLength, state.generating) {
+        if (messages.isNotEmpty() && followTail) {
+            listState.scrollBy(100_000f)
+        }
+    }
+
+    fun submit() {
+        val text = input.trim()
+        if (text.isEmpty() || state.generating || isDemo) return
+        followTail = true
+        input = ""
+        vm.send(text)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(t.bgBase),
+            .background(t.bgBase)
+            .imePadding(),
     ) {
         RioluTopBar(
             title = conversation.title,
-            subtitle = "聊天页 · 开发中",
+            subtitle = subtitle,
             onBack = onBack,
             help = ChatHelp,
         )
-        Column(
+        state.error?.let { error ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ScreenPadding, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RioluErrorBanner(
+                    text = error,
+                    modifier = Modifier.weight(1f),
+                )
+                RioluIconButton(
+                    icon = RioluIcons.close,
+                    contentDescription = "关闭错误提示",
+                    tint = t.textTertiary,
+                    onClick = { vm.dismissError() },
+                )
+            }
+        }
+        Box(
             modifier = Modifier
-                .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = RioluSpace.lg),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+                .weight(1f),
         ) {
+            if (messages.isEmpty()) {
+                ChatEmptyState()
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    if (event.type == PointerEventType.Move) {
+                                        followTail = false
+                                    }
+                                }
+                            }
+                        },
+                    contentPadding = PaddingValues(
+                        start = ScreenPadding,
+                        end = ScreenPadding,
+                        top = RioluSpace.xs,
+                        bottom = RioluSpace.xs,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    items(messages, key = { it.id }) { message ->
+                        when (message.role) {
+                            ChatRole.User -> UserMessage(message)
+                            ChatRole.Assistant -> AssistantTimeline(
+                                message = message,
+                                streaming = message.id == streamingId,
+                                toggles = toggles,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (!isDemo && active == null) {
+            RioluCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ScreenPadding)
+                    .padding(bottom = 4.dp),
+            ) {
+                Text(
+                    text = "还没有可用的 AI 供应商：到「我的 → AI 供应商」添加一家、填好密钥并选好默认模型，再回来聊天。",
+                    style = RioluType.caption,
+                    color = t.textSecondary,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        }
+        if (isDemo) {
+            DemoReadOnlyBar()
+        } else {
+            ChatComposer(
+                value = input,
+                onValueChange = { input = it },
+                onSend = { submit() },
+                onStop = { vm.stop() },
+                generating = state.generating,
+                canSend = active != null,
+            )
+        }
+    }
+}
+
+/** 用户消息：右对齐的浅底胶囊 */
+@Composable
+private fun UserMessage(message: ChatMessage) {
+    val t = LocalTokens.current
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        Text(
+            text = message.text,
+            style = RioluType.body,
+            color = t.textPrimary,
+            modifier = Modifier
+                .widthIn(max = 300.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(t.bgFill)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        )
+    }
+}
+
+/** 空对话：提示从下方输入 */
+@Composable
+private fun ChatEmptyState() {
+    val t = LocalTokens.current
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = RioluSpace.lg),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Box(
                 modifier = Modifier
                     .size(72.dp)
@@ -76,75 +307,167 @@ fun ChatScreen(conversation: AgentConversation, onBack: () -> Unit) {
                     modifier = Modifier.size(32.dp),
                 )
             }
-            Spacer(modifier = Modifier.height(RioluSpace.md))
+            Spacer(modifier = Modifier.height(RioluSpace.sm))
             Text(
-                text = "聊天内容还在开发中",
+                text = "开始新的对话",
                 style = RioluType.headline,
                 color = t.textPrimary,
                 textAlign = TextAlign.Center,
             )
             Spacer(modifier = Modifier.height(RioluSpace.xs))
             Text(
-                text = "接入 agent 之后，这里会显示这段对话的消息，也可以继续追问。",
+                text = "在下方输入问题，思考过程与正式回复会按时间线流式显示在这里。",
                 style = RioluType.captionLarge,
                 color = t.textSecondary,
                 textAlign = TextAlign.Center,
             )
         }
-        // 发送栏占位：只示意布局，不响应输入与点击
+    }
+}
+
+/** 内置演示对话的只读提示条，替代发送栏 */
+@Composable
+private fun DemoReadOnlyBar() {
+    val t = LocalTokens.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = ScreenPadding, vertical = 12.dp),
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = ScreenPadding, vertical = 12.dp),
+                .height(48.dp)
+                .clip(RioluShape.pill)
+                .background(t.bgFill)
+                .padding(horizontal = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp)
-                    .clip(RioluShape.pill)
-                    .background(t.bgFill)
-                    .padding(horizontal = 20.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
+            Icon(
+                imageVector = RioluIcons.cube,
+                contentDescription = null,
+                tint = t.textTertiary,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "内置演示对话 · 只读，不能发送或修改",
+                style = RioluType.captionLarge,
+                color = t.textTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** 发送栏：圆角输入框与发送 / 停止按钮，生成中按钮切换成停止 */
+@Composable
+private fun ChatComposer(
+    value: String,
+    onValueChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onStop: () -> Unit,
+    generating: Boolean,
+    canSend: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val t = LocalTokens.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val sendEnabled = generating || (canSend && value.isNotBlank())
+    val containerColor: Color = if (sendEnabled) t.textPrimary else t.bgFill
+    val iconTint: Color = if (sendEnabled) t.textInverse else t.textDisabled
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = ScreenPadding, vertical = 10.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp, max = 128.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(t.bgFill)
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (value.isEmpty()) {
                 Text(
-                    text = "发消息…（开发中）",
+                    text = "发消息…",
                     style = RioluType.body,
                     color = t.textTertiary,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(RioluShape.pill)
-                    .background(t.bgFill),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = RioluIcons.send,
-                    contentDescription = null,
-                    tint = t.textDisabled,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                textStyle = RioluType.body.copy(color = t.textPrimary),
+                cursorBrush = SolidColor(t.textPrimary),
+                maxLines = 4,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(
+                    onSend = {
+                        if (canSend && !generating && value.isNotBlank()) {
+                            onSend()
+                            keyboard?.hide()
+                        }
+                    },
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RioluShape.pill)
+                .background(containerColor)
+                .clickable(enabled = sendEnabled) {
+                    if (generating) onStop() else onSend()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (generating) RioluIcons.stop else RioluIcons.send,
+                contentDescription = if (generating) "停止生成" else "发送",
+                tint = iconTint,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
 
 private val ChatHelp = HelpContent(
-    title = "聊天页",
+    title = "聊天",
     sections = listOf(
         HelpSection(
-            heading = "当前状态",
-            body = "这是聊天页的占位版本：顶部显示对话标题，底部发送栏只示意布局，暂不能输入或发送消息。",
+            heading = "时间线怎么读",
+            body = "同一轮的思考与它对应的回复绑在一起，不拆开也不和别的折叠混在一起；两段中间回复之间的工具、技能、插件操作单独做子折叠。正式回复开始输出时，前面的过程会收成一行「执行过程」，点开后仍是原来的顺序。",
         ),
         HelpSection(
-            heading = "后续",
-            body = "接入 agent 后，这里会按时间显示消息记录，并支持继续追问；对话标题仍可在列表页重命名。",
+            heading = "展开与收起",
+            body = "折叠标题整行都可以点：收起时是箭头朝右的摘要行，展开后右侧变成「收起」，底部还有一行「收起执行过程」。每个思考块与操作子组也能各自来回开合；手动展开过的组不会被之后的自动折叠收掉。",
+        ),
+        HelpSection(
+            heading = "思考与正文",
+            body = "思考块在流式输出时展开，最多显示 7 行，超出可上下滑动并自动跟随；你上滑打断后 5 秒没有操作会恢复跟随。正文一开始输出，思考就自动收成一行。",
+        ),
+        HelpSection(
+            heading = "模型与请求",
+            body = "聊天固定使用第一家已启用且选好默认模型的供应商，模型在「我的 → AI 供应商 → 模型」里改。请求会尽量开启模型自身的思考能力：Anthropic 带 thinking 预算，Gemini 带思考摘要，OpenAI 推理模型带 reasoning_effort。",
+        ),
+        HelpSection(
+            heading = "内置演示对话",
+            body = "「对话流演示」硬编码在应用里，固定在列表最前，不能重命名、置顶、删除或修改；打开就能看到完整的思考、中间回复、操作子折叠、公式与代码渲染。",
+        ),
+        HelpSection(
+            heading = "消息保存",
+            body = "普通对话与消息只保存在这台设备上，退出登录不会被清掉；停止生成时保留已经输出的部分并标记「已停止生成」。",
         ),
     ),
 )

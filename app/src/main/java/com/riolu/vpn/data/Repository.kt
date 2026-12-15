@@ -2,6 +2,7 @@ package com.riolu.vpn.data
 
 import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.AiModel
+import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AuthState
 import com.riolu.vpn.core.model.FlowRecord
@@ -12,6 +13,8 @@ import com.riolu.vpn.core.model.UserSummary
 import com.riolu.vpn.core.model.VpnStatus
 import com.riolu.vpn.core.tunnel.TunnelStateHolder
 import com.riolu.vpn.log.RioluLogger
+import com.riolu.vpn.net.AiChatClient
+import com.riolu.vpn.net.AiChatEvent
 import com.riolu.vpn.net.LineProbe
 import com.riolu.vpn.vpn.AppDownloadProgress
 import com.riolu.vpn.vpn.AppRelease
@@ -24,6 +27,7 @@ import com.riolu.vpn.vpn.KernelStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.WebSocket
@@ -192,6 +196,13 @@ class Repository(
     fun toggleConversationPin(id: String) = conversation.togglePin(id)
     fun deleteConversation(id: String) = conversation.delete(id)
     fun reorderConversations(orderedIds: List<String>) = conversation.reorder(orderedIds)
+    fun isBuiltInConversation(id: String): Boolean = conversation.isBuiltIn(id)
+
+    fun conversationMessages(id: String): List<ChatMessage> = conversation.messages(id)
+    fun saveConversationMessages(id: String, messages: List<ChatMessage>) =
+        conversation.saveMessages(id, messages)
+
+    fun clearConversationMessages(id: String) = conversation.clearMessages(id)
 
     // —— AI 供应商域转发 ——
     val aiProviders = aiProvider.providers
@@ -202,6 +213,13 @@ class Repository(
 
     fun setAiProviderModels(id: String, models: List<AiModel>, defaultModel: String) =
         aiProvider.setModels(id, models, defaultModel)
+
+    /** 按指定供应商与模型发流式对话请求，返回思考与正文的增量事件流 */
+    fun streamAiChat(
+        provider: AiProvider,
+        model: String,
+        history: List<ChatMessage>,
+    ): Flow<AiChatEvent> = AiChatClient.stream(provider, model, history)
 
     // —— UI 反馈 ——
     fun postNotice(text: String) {

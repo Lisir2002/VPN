@@ -140,12 +140,12 @@ fun ConversationsScreen(repo: Repository) {
     HideBottomBar(chatTarget != null)
 
     if (chatTarget != null) {
-        ChatScreen(conversation = chatTarget, onBack = { chatId = null })
+        ChatScreen(conversation = chatTarget, repo = repo, onBack = { chatId = null })
         return
     }
 
     fun startDrag(item: AgentConversation) {
-        if (keyword.isNotEmpty() || draggingId == item.id) return
+        if (keyword.isNotEmpty() || draggingId == item.id || item.builtIn) return
         settleJob?.cancel()
         settleJob = null
         openId = null
@@ -165,6 +165,7 @@ fun ConversationsScreen(repo: Repository) {
         val center = self.offset + self.size / 2f + dragOffset
         val target = list.firstOrNull { other ->
             other.id != id &&
+                !other.builtIn &&
                 other.pinned == dragged.pinned &&
                 infoOf(other.id)?.let { center >= it.offset && center <= it.offset + it.size } == true
         } ?: return
@@ -234,7 +235,7 @@ fun ConversationsScreen(repo: Repository) {
                     if (conversations.isEmpty()) {
                         RioluEmptyState(
                             title = "还没有对话",
-                            description = "新建的对话会保存在这台设备上，之后接入 agent 就能在这里接着聊。",
+                            description = "新建的对话会保存在这台设备上，配置好 AI 供应商后就能在这里接着聊；也可以先打开内置的演示对话看时间线效果。",
                             actionText = "新建对话",
                             onAction = { creating = true },
                         )
@@ -251,6 +252,7 @@ fun ConversationsScreen(repo: Repository) {
                     ConversationItem(
                         item = item,
                         expanded = openId == item.id,
+                        locked = item.builtIn,
                         dragging = isDragging,
                         dragOffsetY = if (isDragging) dragOffset else 0f,
                         modifier = if (isDragging) Modifier else Modifier.animateItem(),
@@ -364,6 +366,7 @@ fun ConversationsScreen(repo: Repository) {
 private fun ConversationItem(
     item: AgentConversation,
     expanded: Boolean,
+    locked: Boolean,
     dragging: Boolean,
     dragOffsetY: Float,
     onSwipeStart: () -> Unit,
@@ -429,8 +432,8 @@ private fun ConversationItem(
 
     // 横向手势同时挂在卡片与操作画布上：画布展开后盖住卡片右半边，
     // 从画布上向右滑也能把它收回去，不会因为画布挡住了手势而收不起来
-    val horizontalSwipe = Modifier.pointerInput(item.id, dragging) {
-        if (!dragging) {
+    val horizontalSwipe = Modifier.pointerInput(item.id, dragging, locked) {
+        if (!dragging && !locked) {
             detectHorizontalDragGestures(
                 onDragStart = {
                     swipeVelocity.reset()
@@ -475,31 +478,38 @@ private fun ConversationItem(
                     interactionSource = interaction,
                     indication = null,
                     onClick = { currentOnClick() },
-                    onLongClick = { currentOnDragStart() },
+                    onLongClick = { if (!locked) currentOnDragStart() },
                 )
-                .pointerInput(item.id) {
-                    detectDragGesturesAfterLongPress(
-                        onDragStart = { currentOnDragStart() },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            currentOnDrag(dragAmount.y)
-                        },
-                        onDragEnd = { currentOnDragEnd() },
-                        onDragCancel = { currentOnDragEnd() },
-                    )
-                }
+                .then(
+                    if (locked) {
+                        Modifier
+                    } else {
+                        Modifier.pointerInput(item.id) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { currentOnDragStart() },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    currentOnDrag(dragAmount.y)
+                                },
+                                onDragEnd = { currentOnDragEnd() },
+                                onDragCancel = { currentOnDragEnd() },
+                            )
+                        }
+                    },
+                )
                 .then(horizontalSwipe),
         ) {
             ConversationCardContent(item)
         }
 
         // 左滑展开的操作画布：盖在卡片之上的一整块独立面板，边界不在卡片上做位移，
-        // 而是从卡片右缘向左滑出来，整块不透明。
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .clipToBounds(),
-        ) {
+        // 而是从卡片右缘向左滑出来，整块不透明；内置演示对话不提供任何左滑操作。
+        if (!locked) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clipToBounds(),
+            ) {
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
@@ -533,6 +543,7 @@ private fun ConversationItem(
                         onClick = { if (expanded) onDelete() },
                     )
                 }
+            }
             }
         }
     }
@@ -573,9 +584,16 @@ private fun ConversationCardContent(item: AgentConversation) {
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (item.pinned) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    RioluTag(text = "置顶")
+                when {
+                    item.builtIn -> {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        RioluTag(text = "演示")
+                    }
+
+                    item.pinned -> {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        RioluTag(text = "置顶")
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(4.dp))
@@ -743,7 +761,11 @@ private val ConversationsHelp = HelpContent(
         ),
         HelpSection(
             heading = "对话内容",
-            body = "点开某条对话进入聊天页，目前是占位版本，消息收发与 agent 接入还在开发中。",
+            body = "点开某条对话进入聊天页：思考与正文会流式输出，过程按时间线折叠；在输入栏发消息即可继续追问。",
+        ),
+        HelpSection(
+            heading = "内置演示对话",
+            body = "「对话流演示」硬编码在应用里，固定在列表最前并标有「演示」标签，不能拖动、重命名、置顶或删除；打开后是只读时间线，用来查看思考、中间回复、操作子折叠、公式与代码的渲染效果。",
         ),
     ),
 )
