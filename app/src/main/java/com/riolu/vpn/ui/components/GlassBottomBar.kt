@@ -520,6 +520,10 @@ fun GlassActionBar(
  *
  * 高度只取 tokens.actionHeight，边距、圆角、折射、轮廓光、外投影都在这里定死，
  * 所以主界面底栏和子页面底部那条是同一颗胶囊，换一处两边一起变。
+ *
+ * 胶囊外缘自带一层柔和垫层：自带投影的外缘很淡，直接落在平涂背景上会显出一圈
+ * 孤立的大弧；垫层用同一色系、多圈低透明度叠加出连续衰减，把投影外缘包进渐变里。
+ * 垫层是胶囊组件的一部分，每个底部胶囊都会自动带上，胶囊本体与投影参数都不动。
  */
 @Composable
 fun GlassCapsule(
@@ -534,6 +538,26 @@ fun GlassCapsule(
     Box(
         modifier = modifier
             .fillMaxWidth()
+            // 垫层往胶囊上方多出这一圈，先把它算进布局，垫层不会被父容器裁掉；
+            // 胶囊靠底部对齐，多出来的高度只向上长，位置不变
+            .drawBehind {
+                val margin = tokens.horizontalMargin.toPx()
+                val capsuleTop = CapsuleHaloSpread.toPx()
+                val capsuleBottom = capsuleTop + tokens.actionHeight.toPx()
+                val radius = tokens.actionHeight.toPx() / 2f
+                val spread = CapsuleHaloSpread.toPx()
+                val layerColor = tokens.shadowColor.copy(alpha = tokens.shadowColor.alpha * CapsuleHaloAlphaFactor)
+                for (i in CapsuleHaloLayers - 1 downTo 0) {
+                    val inset = spread * i / (CapsuleHaloLayers - 1)
+                    drawRoundRect(
+                        color = layerColor,
+                        topLeft = Offset(margin - inset, capsuleTop - inset),
+                        size = Size(size.width - margin * 2f + inset * 2f, capsuleBottom - capsuleTop + inset * 2f),
+                        cornerRadius = CornerRadius(radius + inset, radius + inset),
+                    )
+                }
+            }
+            .padding(top = CapsuleHaloSpread)
             .padding(horizontal = tokens.horizontalMargin)
             .navigationBarsPadding()
             .padding(bottom = tokens.bottomMargin),
@@ -567,11 +591,7 @@ fun GlassCapsule(
  * 只负责胶囊下方那段：从胶囊下沿到屏幕最底部收成纯设计色，
  * 页面内容不会从胶囊底下漏出一条亮线。胶囊所在的区域交给 [GlassBarScrim]，
  * 画在这里没有用——玻璃只采样内容层，画在外面的东西它看不到。
- *
- * 画布还给胶囊垫了一层比投影更宽、更柔的过渡影：胶囊自带的投影外缘很淡，
- * 直接落在平涂的画布上会显出一圈孤立的大弧；垫层用同一色系、多圈低透明度
- * 叠加出连续衰减，把那段外缘包进渐变里，观感上不再有一条突兀的线。
- * 胶囊本体与其投影参数都不动，垫层只画在胶囊之下。
+ * 胶囊外缘的柔和垫层在 [GlassCapsule] 里，每个底部胶囊自动带上，不归画布管。
  */
 @Composable
 fun BoxScope.GlassBarCanvas(tokens: GlassBarTokens = rememberGlassBarTokens()) {
@@ -598,41 +618,16 @@ fun BoxScope.GlassBarCanvas(tokens: GlassBarTokens = rememberGlassBarTokens()) {
                 ),
             ),
     )
-    // 胶囊外缘的柔和垫层：圈数越多、单圈越淡，叠加出来的衰减越连续。
-    // 必须画在 14dp 渐变之后：垫层要盖在渐变和底部实色上面，否则下半截会被它们盖掉。
-    Box(
-        modifier = Modifier
-            .align(Alignment.BottomCenter)
-            .fillMaxWidth()
-            .height(tokens.actionHeight + tokens.bottomMargin + navBottom + CanvasHaloSpread)
-            .drawBehind {
-                val margin = tokens.horizontalMargin.toPx()
-                val capsuleBottom = size.height - (tokens.bottomMargin + navBottom).toPx()
-                val capsuleTop = capsuleBottom - tokens.actionHeight.toPx()
-                val radius = tokens.actionHeight.toPx() / 2f
-                val spread = CanvasHaloSpread.toPx()
-                val layerColor = tokens.shadowColor.copy(alpha = tokens.shadowColor.alpha * CanvasHaloAlphaFactor)
-                for (i in CanvasHaloLayers - 1 downTo 0) {
-                    val inset = spread * i / (CanvasHaloLayers - 1)
-                    drawRoundRect(
-                        color = layerColor,
-                        topLeft = Offset(margin - inset, capsuleTop - inset),
-                        size = Size(size.width - margin * 2f + inset * 2f, capsuleBottom - capsuleTop + inset * 2f),
-                        cornerRadius = CornerRadius(radius + inset, radius + inset),
-                    )
-                }
-            },
-    )
 }
 
-/** 画布垫层向外扩出的范围：比胶囊本体多出这一圈，投影外缘落在这段渐变里 */
-private val CanvasHaloSpread = 22.dp
+/** 胶囊垫层向外扩出的范围：比胶囊本体多出这一圈，投影外缘落在这段渐变里 */
+private val CapsuleHaloSpread = 22.dp
 
 /** 垫层叠圈数量：层数越多，衰减越接近连续渐变 */
-private const val CanvasHaloLayers = 10
+private const val CapsuleHaloLayers = 10
 
 /** 单圈透明度取投影颜色的这一比例，十圈叠加后总强度约为投影本身的三成 */
-private const val CanvasHaloAlphaFactor = 0.04f
+private const val CapsuleHaloAlphaFactor = 0.04f
 
 /**
  * 胶囊背后的一层压暗，必须画在采样层内部（页面内容之上、胶囊之下）。
