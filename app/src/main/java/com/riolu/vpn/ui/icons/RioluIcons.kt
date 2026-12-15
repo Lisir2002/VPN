@@ -389,6 +389,31 @@ object RioluIcons {
         lineTo(12f, 16.6f)
     }
 
+    /** 对话气泡：圆角气泡加左下尾巴，里面三个点 */
+    val chat = lineIcon("chat") {
+        moveTo(7f, 4.5f)
+        lineTo(17f, 4.5f)
+        arcTo(3f, 3f, 0f, false, true, 20f, 7.5f)
+        lineTo(20f, 13f)
+        arcTo(3f, 3f, 0f, false, true, 17f, 16f)
+        lineTo(11.5f, 16f)
+        lineTo(7f, 19.8f)
+        lineTo(7f, 16f)
+        arcTo(3f, 3f, 0f, false, true, 4f, 13f)
+        lineTo(4f, 7.5f)
+        arcTo(3f, 3f, 0f, false, true, 7f, 4.5f)
+        circle(8.6f, 10.2f, 0.6f)
+        circle(12f, 10.2f, 0.6f)
+        circle(15.4f, 10.2f, 0.6f)
+    }
+
+    /** 更多操作：横排三个点 */
+    val more = lineIcon("more") {
+        circle(5.5f, 12f, 0.8f)
+        circle(12f, 12f, 0.8f)
+        circle(18.5f, 12f, 0.8f)
+    }
+
     val chevronDown = lineIcon("chevronDown") {
         moveTo(5.5f, 9.5f)
         lineTo(12f, 16f)
