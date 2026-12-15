@@ -22,6 +22,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.riolu.vpn.BuildConfig
 import com.riolu.vpn.R
@@ -74,7 +75,7 @@ internal fun AboutScreen(
             )
             Spacer(modifier = Modifier.height(RioluSpace.sm))
             Text(
-                text = context.getString(R.string.app_name),
+                text = stringResource(R.string.app_name),
                 style = RioluType.headline,
                 color = t.textPrimary,
             )

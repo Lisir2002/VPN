@@ -1,5 +1,6 @@
 package com.riolu.vpn.ui
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -172,6 +173,7 @@ private fun LoadingScreen(hint: String) {
     }
 }
 
+@SuppressLint("UnusedMaterial3ScaffoldPaddingParameter")
 @Composable
 private fun MainScaffold(
     repo: Repository,
