@@ -146,11 +146,24 @@ jobs:
           print("版本清单：%s，%d 条" % (tag, len(releases)))
           PY
 
+      - name: 签名版本清单
+        env:
+          MANIFEST_SIGNING_KEY: ${{ secrets.MANIFEST_SIGNING_KEY }}
+        run: |
+          set -e
+          KEY_FILE="$RUNNER_TEMP/manifest_signing.pem"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s' "$MANIFEST_SIGNING_KEY" | base64 -d > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          python3 scripts/sign-manifest.py sign build/notes/version.json --key "$KEY_FILE"
+          rm -f "$KEY_FILE"
+
       - name: 发布到 Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             app/build/outputs/apk/release/*.apk
             build/notes/version.json
+            build/notes/version.json.sig
           body_path: build/notes/body.md
           prerelease: ${{ contains(github.ref_name, '-rc') }}
