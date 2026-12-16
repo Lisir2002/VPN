@@ -208,8 +208,12 @@ object AiChatClient {
     private fun parseArguments(raw: String): JSONObject =
         runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
 
-    private fun buildOpenAiBody(model: String, turn: AiTurn): JSONObject {
+    internal fun buildOpenAiBody(model: String, turn: AiTurn): JSONObject {
         val messages = JSONArray()
+        val system = turn.systemPrompt.trim()
+        if (system.isNotEmpty()) {
+            messages.put(JSONObject().put("role", "system").put("content", system))
+        }
         turn.history.forEach { message ->
             val text = message.text.trim()
             if (text.isEmpty()) return@forEach
@@ -226,7 +230,8 @@ object AiChatClient {
                 messages.put(
                     JSONObject().apply {
                         put("role", "assistant")
-                        put("content", if (text.isEmpty()) JSONObject.NULL else text)
+                        put("content", text)
+                        if (round.thinking.isNotBlank()) put("reasoning_content", round.thinking)
                         put(
                             "tool_calls",
                             JSONArray().apply {
@@ -298,7 +303,7 @@ object AiChatClient {
         }
     }
 
-    private fun buildResponsesBody(model: String, turn: AiTurn): JSONObject {
+    internal fun buildResponsesBody(model: String, turn: AiTurn): JSONObject {
         val input = JSONArray()
         turn.history.forEach { message ->
             val text = message.text.trim()
@@ -321,6 +326,23 @@ object AiChatClient {
         }
         turn.toolRounds().forEach { round ->
             val text = round.text.trim()
+            if (round.thinking.isNotBlank() && isMimoModel(model)) {
+                input.put(
+                    JSONObject().apply {
+                        put("type", "reasoning")
+                        put("summary", JSONArray())
+                        put(
+                            "content",
+                            JSONArray().put(
+                                JSONObject().apply {
+                                    put("type", "reasoning_text")
+                                    put("text", round.thinking)
+                                },
+                            ),
+                        )
+                    },
+                )
+            }
             if (text.isNotEmpty()) {
                 input.put(
                     JSONObject().apply {
@@ -361,6 +383,8 @@ object AiChatClient {
         return JSONObject().apply {
             put("model", model)
             put("stream", true)
+            val system = turn.systemPrompt.trim()
+            if (system.isNotEmpty()) put("instructions", system)
             put("input", input)
             if (turn.tools.isNotEmpty()) {
                 put(
@@ -468,6 +492,8 @@ object AiChatClient {
         }
         return JSONObject().apply {
             put("model", model)
+            val system = turn.systemPrompt.trim()
+            if (system.isNotEmpty()) put("system", system)
             put("max_tokens", 4096)
             put("stream", true)
             put("messages", messages)
@@ -571,6 +597,16 @@ object AiChatClient {
         }
         return JSONObject().apply {
             put("contents", contents)
+            val system = turn.systemPrompt.trim()
+            if (system.isNotEmpty()) {
+                put(
+                    "systemInstruction",
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", system)),
+                    ),
+                )
+            }
             if (turn.tools.isNotEmpty()) {
                 put(
                     "tools",
@@ -1024,6 +1060,9 @@ object AiChatClient {
     }
 
     // —— 模型能力判断 ——
+
+    private fun isMimoModel(model: String): Boolean =
+        model.lowercase().substringAfterLast('/').startsWith("mimo")
 
     private fun isOpenAiReasoningModel(model: String): Boolean {
         val name = model.lowercase().substringAfterLast('/')

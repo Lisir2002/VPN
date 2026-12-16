@@ -231,6 +231,25 @@ class LinuxEnv(private val context: Context) {
         }
     }
 
+    /**
+     * 在隔离环境里开一个长生命周期会话，供后台任务使用。
+     *
+     * 与普通命令一样不允许退回宿主进程；会话由调用方负责关闭。
+     */
+    suspend fun openCommand(command: String, capture: Boolean = false): LinuxSession? {
+        if (!store.isInstalled()) return null
+        store.prepareDirs()
+        prepareContainerDns()
+        return open(
+            argv = listOf("/bin/sh", "-lc", command),
+            cols = 120,
+            rows = 40,
+            capture = capture,
+            allowLocalFallback = false,
+            fakeRoot = true,
+        )
+    }
+
     /** 开一个交互会话，供终端页使用；隔离不可用时允许退回宿主进程并标明降级 */
     suspend fun openInteractive(cols: Int, rows: Int): LinuxSession? {
         if (!store.isInstalled()) return null

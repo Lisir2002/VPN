@@ -6,7 +6,16 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
+import com.riolu.vpn.core.agent.CheckpointInfo
+import com.riolu.vpn.core.agent.Checkpoints
 import com.riolu.vpn.core.agent.ContainerFiles
+import com.riolu.vpn.core.agent.FileDiff
+import com.riolu.vpn.core.agent.FileDiffResult
+import com.riolu.vpn.core.agent.JobLogBuffer
+import com.riolu.vpn.core.agent.TodoItem
+import com.riolu.vpn.core.agent.TodoList
+import com.riolu.vpn.core.agent.rethrowIfCancellation
+import com.riolu.vpn.core.agent.runCatchingCancellable
 import com.riolu.vpn.core.agent.ContainerGlob
 import com.riolu.vpn.core.agent.ContainerHttp
 import com.riolu.vpn.core.agent.ContainerHttpResponse
@@ -23,15 +32,28 @@ import com.riolu.vpn.core.agent.WebSearchHit
 import com.riolu.vpn.core.agent.WebSearchParser
 import com.riolu.vpn.linux.ContainerProvision
 import com.riolu.vpn.linux.LinuxEnv
+import com.riolu.vpn.linux.LinuxEvent
+import com.riolu.vpn.linux.LinuxSession
 import com.riolu.vpn.core.agent.WebPageExtractor
 import com.riolu.vpn.core.agent.WebSearchOptimizer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -59,6 +81,11 @@ class AgentToolHost(
     /** 记忆库每次操作都会启停 PostgreSQL，串行执行避免并发读写互相打断 */
     private val memoryDbMutex = Mutex()
 
+    /** 后台任务由宿主统一持有，切换对话或上下文压缩都不会打断 */
+    private val jobScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val jobs = ConcurrentHashMap<String, BackgroundJob>()
+    private val jobCounter = AtomicInteger(0)
+
     /** 单次输出最多带回多少字符，避免把上下文撑爆 */
     private val outputLimit = 8_000
 
@@ -74,6 +101,13 @@ class AgentToolHost(
     /** 目录与查找结果输出上限 */
     private val listingCharLimit = 12_000
 
+    /** 容器命令列表缓存：同一容器短时间内不重复扫描，避免多次超时与结果波动 */
+    @Volatile
+    private var cachedContainerTools: ToolOutcome? = null
+
+    @Volatile
+    private var cachedContainerToolsAt = 0L
+
     /** 手动跟随重定向的回应码与次数上限 */
     private val redirectCodes = setOf(301, 302, 303, 307, 308)
     private val maxRedirects = 5
@@ -82,13 +116,21 @@ class AgentToolHost(
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
     override suspend fun listContainerTools(): ToolOutcome {
-        // 固定命令，不拼接任何外部输入：先列 busybox 自带 applet，再补 PATH 里的可执行文件
+        val now = System.currentTimeMillis()
+        cachedContainerTools?.let { cached ->
+            if (now - cachedContainerToolsAt < 300_000L) return cached
+        }
+        // 固定命令，不拼接任何外部输入：先列 busybox 自带 applet，再补 PATH 里的可执行文件。
+        // 用 shell 参数展开取文件名，避免为每个文件启动一次 basename 进程导致超时。
         val command = "{ busybox --list 2>/dev/null; " +
             "for d in /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin; do " +
-            "[ -d \"\$d\" ] && for f in \"\$d\"/*; do " +
-            "[ -x \"\$f\" ] && [ ! -d \"\$f\" ] && basename \"\$f\"; " +
+            "[ -d \"\$d\" ] || continue; for f in \"\$d\"/*; do " +
+            "[ -x \"\$f\" ] && [ ! -d \"\$f\" ] && printf '%s\\n' \"\${f##*/}\"; " +
             "done; done; } | sort -u"
         val result = linux.run(command, 20_000L)
+        if (result.exitCode == -1) {
+            return ToolOutcome("读取容器工具列表超时或被中断，已经获取的列表不完整；可以直接使用常见命令，或稍后再试。", true)
+        }
         val names = result.output.lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.contains(' ') && !it.startsWith("\"") }
@@ -98,15 +140,24 @@ class AgentToolHost(
             val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
             return ToolOutcome("获取容器工具列表失败：" + reason, true)
         }
-        val text = "容器内可用工具（" + names.size + " 个）：\n" + names.joinToString("  ")
-        return ToolOutcome(text.take(outputLimit))
+        val header = "容器内可用工具（" + names.size + " 个）。提示：列表已获取，同一对话中不要再次调用 list_tools，" +
+            "直接从已有工具开始任务；确认单个命令是否存在可在 shell 里执行 command -v 名称。\n"
+        val outcome = ToolOutcome((header + names.joinToString("  ")).take(outputLimit))
+        cachedContainerTools = outcome
+        cachedContainerToolsAt = now
+        return outcome
     }
 
     override suspend fun runShell(command: String): ToolOutcome {
         val result = linux.run(command, 120_000L)
         val body = result.output.trim().ifEmpty { "（没有输出）" }
+        val prefix = if (result.exitCode == -1) {
+            "命令超时或被中断（退出码 -1）；耗时或常驻任务请改用 job 工具后台运行。\n"
+        } else {
+            "退出码 " + result.exitCode + "\n"
+        }
         return ToolOutcome(
-            output = "退出码 " + result.exitCode + "\n" + body.take(outputLimit),
+            output = prefix + body.take(outputLimit),
             isError = result.exitCode != 0,
         )
     }
@@ -208,7 +259,7 @@ class AgentToolHost(
             val reason = readResult.output.trim().ifEmpty { "退出码 " + readResult.exitCode }
             return ToolOutcome("读取待编辑文件失败：" + cleaned + "\n" + reason.take(600), true)
         }
-        val bytes = runCatching { Base64.getMimeDecoder().decode(readResult.output.trim()) }.getOrNull()
+        val bytes = runCatchingCancellable { Base64.getMimeDecoder().decode(readResult.output.trim()) }.getOrNull()
             ?: return ToolOutcome("待编辑文件内容无法解码，请确认它是 UTF-8 文本文件。", true)
         if (bytes.any { it == 0.toByte() }) {
             return ToolOutcome("待编辑文件包含二进制内容，edit_file 只能处理文本文件。", true)
@@ -393,7 +444,7 @@ class AgentToolHost(
             return ToolOutcome("搜索内容不能包含换行符或空字符", true)
         }
         if (regex) {
-            val invalid = runCatching { Regex(pattern) }.exceptionOrNull()
+            val invalid = runCatchingCancellable { Regex(pattern) }.exceptionOrNull()
             if (invalid != null) return ToolOutcome("正则表达式不合法：" + (invalid.message ?: "语法错误"), true)
         }
         val cleanGlob = glob.trim()
@@ -403,7 +454,7 @@ class AgentToolHost(
         val matcher = if (cleanGlob.isBlank()) {
             null
         } else {
-            runCatching { ContainerGlob.Matcher(cleanGlob) }.getOrNull()
+            runCatchingCancellable { ContainerGlob.Matcher(cleanGlob) }.getOrNull()
                 ?: return ToolOutcome("glob 不合法：" + cleanGlob, true)
         }
         val cleanedPath = path.trim().ifEmpty { "." }
@@ -505,7 +556,7 @@ class AgentToolHost(
         if (cleanPattern.length > 500 || cleanPattern.any { it == '\n' || it == '\r' || it == '\u0000' }) {
             return ToolOutcome("pattern 不合法，请控制在 500 字符以内且不要包含换行", true)
         }
-        val matcher = runCatching { ContainerGlob.Matcher(cleanPattern) }.getOrNull()
+        val matcher = runCatchingCancellable { ContainerGlob.Matcher(cleanPattern) }.getOrNull()
             ?: return ToolOutcome("pattern 不合法：" + cleanPattern, true)
         val cleanedPath = path.trim().ifEmpty { "." }
         val guest = ContainerFiles.resolveWorkPath(cleanedPath)
@@ -797,7 +848,7 @@ class AgentToolHost(
                     val location = Regex("(?im)^location:\\s*(.+?)\\s*$").findAll(headerText)
                         .map { it.groupValues[1] }.lastOrNull()
                         ?: return ToolOutcome("下载失败：HTTP $status 没有 Location 响应头", true)
-                    val next = runCatching { current.resolve(location) }.getOrNull()
+                    val next = runCatchingCancellable { current.resolve(location) }.getOrNull()
                         ?: return ToolOutcome("下载失败：重定向地址无效", true)
                     if (!isAllowedHttpUri(next)) return ToolOutcome("下载失败：重定向目标不在允许范围（" + (next.host ?: "无效地址") + "）", true)
                     current = next
@@ -840,7 +891,7 @@ class AgentToolHost(
             val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
             return ToolOutcome("读取待导出文件失败：" + displayWorkPath(guest) + "\n" + reason.take(500), true)
         }
-        val bytes = runCatching { Base64.getMimeDecoder().decode(result.output.trim()) }.getOrNull()
+        val bytes = runCatchingCancellable { Base64.getMimeDecoder().decode(result.output.trim()) }.getOrNull()
             ?: return ToolOutcome("导出失败：无法解码文件内容", true)
         if (bytes.size > ContainerFiles.EXPORT_MAX_BYTES) {
             return ToolOutcome("导出失败：文件超过 " + ContainerFiles.EXPORT_MAX_BYTES + " 字节上限", true)
@@ -873,7 +924,7 @@ class AgentToolHost(
                     val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                     resolver.update(uri, done, null, null)
                 } catch (error: Throwable) {
-                    runCatching { resolver.delete(uri, null, null) }
+                    runCatchingCancellable { resolver.delete(uri, null, null) }
                     return ToolOutcome("导出失败：" + (error.message ?: "写入系统下载目录出错"), true)
                 }
                 ToolOutcome("已导出到手机「下载」目录：$safeName（" + formatBytes(bytes.size.toLong()) + "）")
@@ -886,6 +937,7 @@ class AgentToolHost(
                 ToolOutcome("已导出到应用下载目录：" + target.absolutePath + "（" + formatBytes(bytes.size.toLong()) + "）")
             }
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             ToolOutcome("导出失败：" + (error.message ?: "未知原因"), true)
         }
     }
@@ -924,7 +976,7 @@ class AgentToolHost(
             val location = response.location
             if (response.status in redirectCodes && !location.isNullOrBlank()) {
                 if (hops >= maxRedirects) return ToolOutcome("重定向次数过多", true)
-                val next = runCatching { current.resolve(location.trim()) }.getOrNull()
+                val next = runCatchingCancellable { current.resolve(location.trim()) }.getOrNull()
                 if (next == null || !isAllowedHttpUri(next)) {
                     return ToolOutcome("重定向目标不在允许范围：" + (next?.host ?: "无效地址"), true)
                 }
@@ -964,7 +1016,7 @@ class AgentToolHost(
         val trimmed = value.trim()
         if (trimmed.isEmpty()) return null
         if (trimmed.any { it == '\u0000' || it == '\n' || it == '\r' }) return null
-        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        val uri = runCatchingCancellable { URI(trimmed) }.getOrNull() ?: return null
         val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
         if (scheme != "http" && scheme != "https") return null
         if (uri.host.isNullOrBlank()) return null
@@ -1030,6 +1082,10 @@ class AgentToolHost(
             else -> return ToolOutcome("不支持的 action：" + action + "，可用 search / info / list / install / update", true)
         }
         val result = linux.run(command, timeout)
+        if (verb == "install" && result.exitCode == 0) {
+            cachedContainerTools = null
+            cachedContainerToolsAt = 0L
+        }
         val body = result.output.trim().ifEmpty { "（没有输出）" }
         val prefix = if (verb == "install" && result.exitCode == 0) {
             "安装完成，可以重新执行刚才缺少命令的操作。\n"
@@ -1342,6 +1398,7 @@ class AgentToolHost(
             }
             finalOutcome
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             ToolOutcome("网页搜索失败：" + (error.message ?: "未知原因"), true)
         }
     }
@@ -1361,6 +1418,7 @@ class AgentToolHost(
         val html = try {
             fetchPublicTextRetry(cleaned, mapOf("User-Agent" to mobileUserAgent, "Accept" to "text/html,application/xhtml+xml"))
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             return ToolOutcome("网页抓取失败：" + (error.message ?: "未知原因"), true)
         }
         if (html.indexOf('\u0000') >= 0) {
@@ -1417,6 +1475,614 @@ class AgentToolHost(
         return ToolOutcome("搜索并读取正文：\n" + outcome.output)
     }
 
+    override suspend fun jobTool(
+        action: String,
+        command: String,
+        id: String,
+        offset: Long,
+        lines: Int,
+    ): ToolOutcome {
+        return when (action.trim().lowercase(Locale.ROOT)) {
+            "start" -> startBackgroundJob(command)
+            "status" -> jobStatus(id)
+            "logs" -> jobLogs(id, offset, lines)
+            "stop" -> stopBackgroundJob(id)
+            "list" -> listBackgroundJobs()
+            else -> ToolOutcome("action 只能是 start、status、logs、stop、list。", true)
+        }
+    }
+
+    private suspend fun startBackgroundJob(command: String): ToolOutcome {
+        val cmd = command.trim()
+        if (cmd.isEmpty()) return ToolOutcome("action=start 需要提供 command。", true)
+        val active = jobs.values.count { it.status == BackgroundJob.STATUS_RUNNING }
+        if (active >= MAX_ACTIVE_JOBS) {
+            return ToolOutcome("后台任务已有 $active 个在运行，最多同时运行 $MAX_ACTIVE_JOBS 个；请先停止不需要的任务。", true)
+        }
+        val id = "job-" + jobCounter.incrementAndGet()
+        val scriptPath = JOB_DIR + "/" + id + ".sh"
+        val logPath = JOB_DIR + "/" + id + ".log"
+        val script = buildString {
+            appendLine("#!/bin/sh")
+            appendLine("set -o pipefail 2>/dev/null")
+            appendLine("{")
+            appendLine(cmd)
+            appendLine("} 2>&1 | tee -a " + ContainerFiles.quote(logPath))
+        }
+        val prepare = "set -e\n" + ContainerFiles.writeCommands(scriptPath, script).joinToString("\n")
+        val prepared = linux.run(prepare, 30_000L)
+        if (prepared.exitCode != 0) {
+            val reason = prepared.output.trim().ifEmpty { "退出码 " + prepared.exitCode }.take(600)
+            return ToolOutcome("启动后台任务失败：无法写入任务脚本\n" + reason, true)
+        }
+        val session = linux.openCommand("/bin/sh " + scriptPath, capture = false)
+            ?: return ToolOutcome(
+                "后台任务无法启动：隔离进程当前不可用，命令未执行（不会退回应用主进程运行）。",
+                true,
+            )
+        val job = BackgroundJob(
+            id = id,
+            command = cmd,
+            logPath = logPath,
+            scriptPath = scriptPath,
+            session = session,
+            startedAt = System.currentTimeMillis(),
+        )
+        jobs[id] = job
+        pruneJobHistory()
+        collectJobOutput(job)
+        // 等一小会儿收集启动输出，让立刻失败的命令能在结果里直接看到原因
+        delay(250L)
+        return ToolOutcome(formatJobStart(job))
+    }
+
+    private fun collectJobOutput(job: BackgroundJob) {
+        jobScope.launch {
+            val decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE)
+            val chars = CharBuffer.allocate(16 * 1024)
+            try {
+                job.session.events.collect { event ->
+                    when (event) {
+                        is LinuxEvent.Output -> {
+                            val bytes = ByteBuffer.wrap(event.bytes)
+                            while (true) {
+                                chars.clear()
+                                val result = decoder.decode(bytes, chars, false)
+                                chars.flip()
+                                if (chars.hasRemaining()) {
+                                    job.append(chars.toString())
+                                }
+                                if (!result.isOverflow) break
+                            }
+                        }
+
+                        is LinuxEvent.Exit -> job.markExited(event.code)
+                        is LinuxEvent.Failure -> job.markFailed(event.message)
+                    }
+                }
+                if (job.status == BackgroundJob.STATUS_RUNNING) {
+                    job.markFailed("任务输出流意外结束")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                error.rethrowIfCancellation()
+                job.markFailed(error.message ?: "读取任务输出失败")
+            }
+        }
+    }
+
+    private fun pruneJobHistory() {
+        if (jobs.size <= MAX_RETAINED_JOBS) return
+        val removable = jobs.values
+            .filter { it.status != BackgroundJob.STATUS_RUNNING }
+            .sortedBy { it.startedAt }
+        var excess = jobs.size - MAX_RETAINED_JOBS
+        for (job in removable) {
+            if (excess <= 0) break
+            jobs.remove(job.id, job)
+            excess--
+        }
+    }
+
+    private fun findJob(id: String): BackgroundJob? {
+        val key = id.trim()
+        if (key.isEmpty()) return null
+        return jobs[key]
+    }
+
+    private fun formatJobStart(job: BackgroundJob): String {
+        val builder = StringBuilder()
+        builder.append("后台任务已启动\n")
+        builder.append("任务：").append(job.id).append('\n')
+        builder.append("状态：").append(job.statusLabel()).append('\n')
+        job.exitCode?.let { builder.append("退出码：").append(it).append('\n') }
+        job.error?.let { builder.append("错误：").append(it.take(400)).append('\n') }
+        builder.append("命令：").append(job.command.replace('\n', ' ').take(300)).append('\n')
+        builder.append("工作目录：/root\n")
+        builder.append("日志：").append(job.logPath).append('\n')
+        builder.append("查看状态：job(action=status, id=").append(job.id).append(")；")
+        builder.append("读取输出：job(action=logs, id=").append(job.id).append(")")
+        val tail = job.logBuffer.tail(20, 1200)
+        if (tail.isBlank()) {
+            if (job.status == BackgroundJob.STATUS_RUNNING) {
+                builder.append("\n\n任务正在后台运行，暂时没有输出。")
+            }
+        } else {
+            builder.append("\n\n启动输出：\n").append(tail)
+        }
+        return builder.toString()
+    }
+
+    private fun jobStatus(id: String): ToolOutcome {
+        val raw = id.trim()
+        if (raw.isEmpty()) return ToolOutcome("action=status 需要提供任务编号 id。", true)
+        val job = findJob(raw)
+            ?: return ToolOutcome("没有找到后台任务：$raw（用 action=list 查看现有任务）。", true)
+        val now = System.currentTimeMillis()
+        val elapsedSeconds = ((job.finishedAt ?: now) - job.startedAt).coerceAtLeast(0L) / 1000L
+        val builder = StringBuilder()
+        builder.append("任务：").append(job.id).append('\n')
+        builder.append("状态：").append(job.statusLabel()).append('\n')
+        builder.append("退出码：").append(job.exitCode?.toString() ?: "尚未结束").append('\n')
+        job.error?.let { builder.append("错误：").append(it.take(400)).append('\n') }
+        builder.append("命令：").append(job.command.replace('\n', ' ').take(300)).append('\n')
+        builder.append("耗时：").append(elapsedSeconds).append(" 秒\n")
+        builder.append("日志：").append(job.logPath).append('\n')
+        builder.append("输出：累计 ").append(job.logBuffer.total).append(" 字符，内存保留从偏移 ")
+            .append(job.logBuffer.bufferedFrom).append(" 开始\n")
+        val tail = job.logBuffer.tail(40, 2200)
+        builder.append("最近输出：\n")
+        if (tail.isBlank()) builder.append("（暂时没有输出）") else builder.append(tail)
+        return ToolOutcome(builder.toString())
+    }
+
+    private fun jobLogs(id: String, offset: Long, lines: Int): ToolOutcome {
+        val raw = id.trim()
+        if (raw.isEmpty()) return ToolOutcome("action=logs 需要提供任务编号 id。", true)
+        val job = findJob(raw)
+            ?: return ToolOutcome("没有找到后台任务：$raw（用 action=list 查看现有任务）。", true)
+        val maxChars = 6_000
+        val builder = StringBuilder()
+        builder.append("任务：").append(job.id)
+        builder.append("  状态：").append(job.statusLabel())
+        job.exitCode?.let { builder.append("  退出码：").append(it) }
+        builder.append('\n').append("日志：").append(job.logPath).append('\n')
+        if (offset >= 0L) {
+            val slice = job.logBuffer.readSince(offset, maxChars)
+            if (slice.truncated) {
+                builder.append("注意：偏移 ").append(offset).append(" 之前的输出已被内存缓冲淘汰，最早保留偏移为 ")
+                    .append(slice.retainedFrom).append("；完整日志见上方文件路径。\n")
+            }
+            if (slice.text.isEmpty()) {
+                builder.append("从 offset=").append(slice.nextOffset).append(" 开始没有新的输出。")
+                if (job.status == BackgroundJob.STATUS_RUNNING) builder.append("任务仍在运行，稍后再查。")
+            } else {
+                builder.append(slice.text)
+                builder.append("\n\nnext_offset=").append(slice.nextOffset)
+                if (slice.remainingChars > 0L) {
+                    builder.append("；还有 ").append(slice.remainingChars)
+                        .append(" 字符未读，继续用 offset=").append(slice.nextOffset).append(" 读取")
+                } else if (job.status == BackgroundJob.STATUS_RUNNING) {
+                    builder.append("；任务仍在运行，稍后用 offset=").append(slice.nextOffset).append(" 读取新增输出")
+                } else {
+                    builder.append("；任务已结束，没有更多输出")
+                }
+            }
+            return ToolOutcome(builder.toString())
+        }
+        val safeLines = lines.coerceIn(1, 500)
+        val tail = job.logBuffer.tail(safeLines, maxChars)
+        if (job.logBuffer.bufferedFrom > 0L) {
+            builder.append("注意：更早的输出已从内存缓冲淘汰（保留从偏移 ")
+                .append(job.logBuffer.bufferedFrom).append(" 开始），完整日志见上方文件路径。\n")
+        }
+        val next = job.logBuffer.total
+        builder.append("最近输出（next_offset=").append(next).append("）：\n")
+        if (tail.isBlank()) builder.append("（暂时没有输出）") else builder.append(tail)
+        builder.append("\n\n后续增量读取用 offset=").append(next)
+        return ToolOutcome(builder.toString())
+    }
+
+    private fun stopBackgroundJob(id: String): ToolOutcome {
+        val raw = id.trim()
+        if (raw.isEmpty()) return ToolOutcome("action=stop 需要提供任务编号 id。", true)
+        val job = findJob(raw)
+            ?: return ToolOutcome("没有找到后台任务：$raw（用 action=list 查看现有任务）。", true)
+        if (job.status != BackgroundJob.STATUS_RUNNING) {
+            return ToolOutcome("任务 ${job.id} 已经结束（${job.statusLabel()}），不需要停止。\n日志：${job.logPath}")
+        }
+        job.markStopped()
+        runCatching { job.session.close() }
+        return ToolOutcome(
+            "已停止后台任务 ${job.id}。\n命令：" + job.command.replace('\n', ' ').take(200) +
+                "\n日志保留在：" + job.logPath,
+        )
+    }
+
+    private fun listBackgroundJobs(): ToolOutcome {
+        if (jobs.isEmpty()) return ToolOutcome("当前没有后台任务。")
+        val now = System.currentTimeMillis()
+        val builder = StringBuilder("后台任务（").append(jobs.size).append(" 个）：\n")
+        jobs.values.sortedBy { it.startedAt }.forEach { job ->
+            val elapsed = ((job.finishedAt ?: now) - job.startedAt).coerceAtLeast(0L) / 1000L
+            builder.append("- ").append(job.id).append(" · ").append(job.statusLabel())
+            job.exitCode?.let { builder.append(" · 退出码 ").append(it) }
+            builder.append(" · ").append(elapsed).append(" 秒 · ")
+                .append(job.command.replace('\n', ' ').take(120)).append('\n')
+        }
+        builder.append("用 action=status 或 logs 查看某个任务的详情，传 id 指定任务。")
+        return ToolOutcome(builder.toString())
+    }
+
+    override suspend fun checkpointTool(action: String, id: String, note: String): ToolOutcome {
+        return when (action.trim().lowercase(Locale.ROOT)) {
+            "create" -> {
+                val (created, error) = createCheckpointSnapshot(note)
+                if (created == null) {
+                    ToolOutcome(error ?: "创建检查点失败", true)
+                } else {
+                    val active = jobs.values.count { it.status == BackgroundJob.STATUS_RUNNING }
+                    val warning = if (active > 0) "\n提示：当前还有 $active 个后台任务在运行，快照可能只捕捉到中间状态。" else ""
+                    ToolOutcome(
+                        "已创建检查点：${created.id}\n大小：${formatByteSize(created.sizeBytes)}\n" +
+                            "说明：${Checkpoints.sanitizeNote(note).ifBlank { "（无）" }}$warning\n" +
+                            "需要回滚时调用 checkpoint(action=restore, id=${created.id})。",
+                    )
+                }
+            }
+
+            "list" -> listCheckpoints()
+
+            "diff" -> {
+                val key = id.trim()
+                if (!Checkpoints.validId(key)) return ToolOutcome("检查点编号不合法：$key", true)
+                val result = linux.run(Checkpoints.diffCommand(key), 60_000L)
+                val output = result.output.trim()
+                if (result.exitCode != 0 || output.contains(Checkpoints.MISSING_MARKER) || output.contains(Checkpoints.BROKEN_MARKER)) {
+                    val reason = output.lineSequence()
+                        .filterNot { it == Checkpoints.MISSING_MARKER || it == Checkpoints.BROKEN_MARKER }
+                        .joinToString("\n").trim()
+                        .ifEmpty { "退出码 " + result.exitCode }
+                    return ToolOutcome("对比检查点失败：$reason", true)
+                }
+                val diffText = output.lines()
+                    .filterNot { it == Checkpoints.MISSING_MARKER || it == Checkpoints.BROKEN_MARKER }
+                    .joinToString("\n").trim()
+                if (diffText.isEmpty()) {
+                    ToolOutcome("当前工作目录与检查点 $key 完全一致。")
+                } else {
+                    ToolOutcome("检查点 $key 与当前工作目录的差异（快照 → 当前）：\n" + diffText.take(outputLimit))
+                }
+            }
+
+            "restore" -> restoreCheckpoint(id)
+
+            else -> ToolOutcome("action 只能是 create、list、diff、restore。", true)
+        }
+    }
+
+    private suspend fun createCheckpointSnapshot(note: String): Pair<CreatedCheckpoint?, String?> {
+        val created = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        for (attempt in 1..20) {
+            val id = if (attempt == 1) "cp-$stamp" else "cp-$stamp-$attempt"
+            val result = linux.run(Checkpoints.createCommand(id, note, created), 180_000L)
+            val output = result.output.trim()
+            if (output.contains(Checkpoints.EXISTS_MARKER)) continue
+            if (result.exitCode != 0) {
+                val reason = output.lineSequence()
+                    .filterNot { it.contains(Checkpoints.OK_MARKER) || it == Checkpoints.EXISTS_MARKER }
+                    .joinToString("\n").trim()
+                    .ifEmpty { "退出码 " + result.exitCode }
+                return null to "创建检查点失败：$reason"
+            }
+            val markerLine = output.lineSequence().firstOrNull { it.startsWith(Checkpoints.OK_MARKER) }
+            if (markerLine == null) {
+                return null to "创建检查点失败：容器没有返回成功标记\n" + output.take(500)
+            }
+            val size = markerLine.removePrefix(Checkpoints.OK_MARKER).trim().split(' ').lastOrNull()?.toLongOrNull() ?: 0L
+            return CreatedCheckpoint(id, size) to null
+        }
+        return null to "创建检查点失败：短时间内同名快照过多，请稍后再试"
+    }
+
+    private suspend fun listCheckpoints(): ToolOutcome {
+        val result = linux.run(Checkpoints.listCommand(), 30_000L)
+        val output = result.output.trim()
+        if (result.exitCode != 0) {
+            return ToolOutcome("读取检查点列表失败：" + output.ifEmpty { "退出码 " + result.exitCode }.take(600), true)
+        }
+        val items = Checkpoints.parseList(output)
+        if (items.isEmpty()) return ToolOutcome("还没有检查点。需要回滚保护时先调用 checkpoint(action=create)。")
+        val builder = StringBuilder("检查点列表（共 ").append(items.size).append(" 个，最多保留 ")
+            .append(Checkpoints.MAX_KEEP).append(" 个）：\n")
+        items.forEach { item ->
+            builder.append("- ").append(item.id)
+                .append(" · ").append(item.created.ifBlank { "时间未知" })
+                .append(" · ").append(formatByteSize(item.sizeBytes))
+            if (item.note.isNotBlank()) builder.append(" · ").append(item.note)
+            builder.append('\n')
+        }
+        builder.append("对比用 checkpoint(action=diff, id=...)；恢复用 checkpoint(action=restore, id=...)。")
+        return ToolOutcome(builder.toString())
+    }
+
+    private suspend fun restoreCheckpoint(id: String): ToolOutcome {
+        val key = id.trim()
+        if (!Checkpoints.validId(key)) return ToolOutcome("检查点编号不合法：$key", true)
+        val active = jobs.values.count { it.status == BackgroundJob.STATUS_RUNNING }
+        if (active > 0) {
+            return ToolOutcome("还有 $active 个后台任务在运行，先停止它们再恢复检查点，避免文件被同时改写。", true)
+        }
+        val archive = Checkpoints.ROOT + "/" + key + "/workspace.tar.gz"
+        val check = linux.run("if [ -f " + ContainerFiles.quote(archive) + " ]; then echo '__RIOLU_FOUND__'; else echo '__RIOLU_MISSING__'; fi", 10_000L)
+        if (!check.output.contains("__RIOLU_FOUND__")) {
+            return ToolOutcome("检查点不存在或已损坏：$key（用 action=list 查看可用检查点）。", true)
+        }
+        val (safety, safetyError) = createCheckpointSnapshot("恢复 $key 前自动备份")
+        if (safety == null) {
+            return ToolOutcome("恢复已取消：无法先备份当前工作目录。\n" + (safetyError ?: ""), true)
+        }
+        val result = linux.run(Checkpoints.restoreCommand(key), 180_000L)
+        val output = result.output.trim()
+        if (result.exitCode != 0 || !output.contains(Checkpoints.RESTORE_OK_MARKER)) {
+            val reason = output.lineSequence()
+                .filterNot { it == Checkpoints.RESTORE_OK_MARKER || it == Checkpoints.MISSING_MARKER || it == Checkpoints.BROKEN_MARKER }
+                .joinToString("\n").trim()
+                .ifEmpty { "退出码 " + result.exitCode }
+            return ToolOutcome(
+                "恢复检查点 $key 失败：$reason\n当前状态已提前备份到：${safety.id}（可用它再次恢复）",
+                true,
+            )
+        }
+        return ToolOutcome(
+            "已把工作目录 /root 恢复到检查点 $key。\n" +
+                "恢复前的状态自动备份为：${safety.id}\n" +
+                "运行数据目录（.riolu、.riolu-checkpoints、.cache）保持不变。",
+        )
+    }
+
+    override suspend fun todoTool(action: String, items: List<TodoItem>, explanation: String): ToolOutcome {
+        return when (action.trim().lowercase(Locale.ROOT)) {
+            "read" -> {
+                val path = ContainerFiles.quote(TODO_FILE)
+                val result = linux.run(
+                    "if [ -f $path ]; then cat -- $path; else echo '__RIOLU_TODO_EMPTY__'; fi",
+                    30_000L,
+                )
+                if (result.exitCode != 0) {
+                    return ToolOutcome("读取任务清单失败：" + result.output.trim().take(600), true)
+                }
+                val raw = result.output.trim()
+                if (raw.isEmpty() || raw == "__RIOLU_TODO_EMPTY__") {
+                    return ToolOutcome("当前没有任务清单。可以用 action=write 写入清单。")
+                }
+                val (state, error) = TodoList.decode(raw)
+                if (state == null) return ToolOutcome(error ?: "读取任务清单失败", true)
+                ToolOutcome(TodoList.render(state.items, state.explanation))
+            }
+
+            "write" -> {
+                val json = TodoList.encode(items, explanation, System.currentTimeMillis())
+                val commands = "set -e\n" + ContainerFiles.writeCommands(TODO_FILE, json).joinToString("\n")
+                val result = linux.run(commands, 30_000L)
+                if (result.exitCode != 0) {
+                    return ToolOutcome("写入任务清单失败：" + result.output.trim().take(600), true)
+                }
+                if (items.isEmpty()) {
+                    ToolOutcome("任务清单已清空。")
+                } else {
+                    ToolOutcome("任务清单已更新。\n" + TodoList.render(items, explanation))
+                }
+            }
+
+            else -> ToolOutcome("action 只能是 read 或 write。", true)
+        }
+    }
+
+    override suspend fun workspaceTool(action: String, id: String, query: String, limit: Int): ToolOutcome {
+        return when (action.trim().lowercase(Locale.ROOT)) {
+            "status" -> workspaceStatus()
+            "memory" -> {
+                val count = limit.coerceIn(1, 20)
+                val text = query.trim()
+                if (text.isEmpty()) {
+                    memoryTool("recent", "", "", -1L, count, "", 0.0)
+                } else {
+                    memoryTool("search", "", text, -1L, count, "", 0.0)
+                }
+            }
+            "rollback" -> {
+                val requested = id.trim()
+                val key = if (requested.isEmpty()) {
+                    latestCheckpoint()?.id
+                        ?: return ToolOutcome("还没有检查点，无法回滚。需要保护现场时先调用 checkpoint(action=create)。", true)
+                } else {
+                    if (!Checkpoints.validId(requested)) return ToolOutcome("检查点编号不合法：$requested", true)
+                    requested
+                }
+                val outcome = restoreCheckpoint(key)
+                if (outcome.isError) outcome else ToolOutcome("工作区已回滚：\n" + outcome.output)
+            }
+            else -> ToolOutcome("action 只能是 status、memory、rollback。", true)
+        }
+    }
+
+    private suspend fun workspaceStatus(): ToolOutcome {
+        val statCmd = "cd /root || exit 2; " +
+            "files=\$(find . -type f ! -path './.riolu-checkpoints/*' ! -path './.riolu/*' ! -path './.cache/*' 2>/dev/null | wc -l | tr -d ' '); " +
+            "size=\$(du -sk . 2>/dev/null | cut -f1 | tr -d ' '); " +
+            "echo '__RIOLU_WS_STAT__|'\$files'|'\$size; " +
+            "ls -1A . 2>/dev/null | grep -v -E '^\\.(riolu|riolu-checkpoints|cache)\$' | head -20"
+        val stat = linux.run(statCmd, 30_000L)
+        if (stat.exitCode != 0) {
+            return ToolOutcome("读取工作区状态失败：" + stat.output.trim().ifEmpty { "退出码 " + stat.exitCode }.take(600), true)
+        }
+        val statLines = stat.output.lines().map { it.trimEnd('\r') }
+        val markerIndex = statLines.indexOfFirst { it.startsWith("__RIOLU_WS_STAT__|") }
+        if (markerIndex < 0) {
+            return ToolOutcome("读取工作区状态失败：容器没有返回统计信息。", true)
+        }
+        val statParts = statLines[markerIndex].removePrefix("__RIOLU_WS_STAT__|").split('|')
+        val files = statParts.getOrNull(0)?.trim()?.toLongOrNull() ?: 0L
+        val sizeKb = statParts.getOrNull(1)?.trim()?.toLongOrNull() ?: 0L
+        val entries = statLines.drop(markerIndex + 1).map { it.trim() }.filter { it.isNotEmpty() }.take(20)
+
+        val builder = StringBuilder()
+        builder.append("工作区 /root：").append(files).append(" 个文件，占用约 ")
+            .append(formatByteSize(sizeKb * 1024L)).append("（含运行数据目录）\n")
+        builder.append("顶层条目（最多 20 个）：\n")
+        if (entries.isEmpty()) builder.append("（空）\n") else {
+            entries.forEach { builder.append("- ").append(it).append('\n') }
+        }
+
+        val todo = todoTool("read", emptyList(), "")
+        builder.append("任务清单：\n")
+        if (todo.isError) {
+            builder.append(todo.output.take(600)).append('\n')
+        } else if (todo.output.startsWith("当前没有任务清单")) {
+            builder.append("暂无任务清单（可用 todo 工具写入）\n")
+        } else {
+            builder.append(todo.output.take(1500)).append('\n')
+        }
+
+        val list = linux.run(Checkpoints.listCommand(), 30_000L)
+        val checkpoints = if (list.exitCode == 0) Checkpoints.parseList(list.output) else emptyList()
+        if (checkpoints.isEmpty()) {
+            builder.append("检查点：暂无（修改文件前可用 checkpoint(action=create) 创建）\n")
+        } else {
+            builder.append("检查点：共 ").append(checkpoints.size).append(" 个，最近 ")
+                .append(minOf(3, checkpoints.size)).append(" 个：\n")
+            checkpoints.take(3).forEach { item ->
+                builder.append("- ").append(item.id)
+                    .append(" · ").append(item.created.ifBlank { "时间未知" })
+                    .append(" · ").append(formatByteSize(item.sizeBytes))
+                if (item.note.isNotBlank()) builder.append(" · ").append(item.note)
+                builder.append('\n')
+            }
+        }
+
+        val memory = memoryTool("status", "", "", -1L, 5, "", 0.0)
+        builder.append("长期记忆：").append(memory.output.trim().take(400)).append('\n')
+        builder.append("查看具体记忆用 workspace(action=memory, query=...)；回滚用 workspace(action=rollback)。")
+        return ToolOutcome(builder.toString().take(outputLimit))
+    }
+
+    private suspend fun latestCheckpoint(): CheckpointInfo? {
+        val result = linux.run(Checkpoints.listCommand(), 30_000L)
+        if (result.exitCode != 0) return null
+        return Checkpoints.parseList(result.output).firstOrNull()
+    }
+
+    override suspend fun diffFile(
+        path: String,
+        other: String,
+        checkpoint: String,
+        context: Int,
+        offset: Int,
+        maxLines: Int,
+    ): ToolOutcome {
+        val cleaned = path.trim()
+        if (cleaned.isEmpty()) return ToolOutcome("path 不能为空。", true)
+        val newGuest = ContainerFiles.resolveWorkPath(cleaned)
+            ?: return ToolOutcome("路径不合法：$cleaned。请传工作区内的相对路径（相对 /root）。", true)
+        if (newGuest == ContainerFiles.HOME) return ToolOutcome("diff_file 只比较单个文件，不能比较整个 /root。", true)
+        val otherRaw = other.trim()
+        val checkpointRaw = checkpoint.trim()
+        if (otherRaw.isNotEmpty() && checkpointRaw.isNotEmpty()) {
+            return ToolOutcome("other 和 checkpoint 只能选一个。", true)
+        }
+        val ctx = context.coerceIn(0, 10)
+        val start = offset.coerceAtLeast(0)
+        val max = maxLines.coerceIn(20, 400)
+        val relNew = newGuest.removePrefix(ContainerFiles.HOME + "/")
+
+        val oldGuest: String?
+        val checkpointId: String?
+        if (otherRaw.isNotEmpty()) {
+            val resolved = ContainerFiles.resolveWorkPath(otherRaw)
+                ?: return ToolOutcome("other 路径不合法：$otherRaw。请传工作区内的相对路径（相对 /root）。", true)
+            if (resolved == ContainerFiles.HOME) return ToolOutcome("diff_file 只比较单个文件。", true)
+            oldGuest = resolved
+            checkpointId = null
+        } else {
+            oldGuest = null
+            checkpointId = checkpointRaw.ifEmpty {
+                latestCheckpoint()?.id
+                    ?: return ToolOutcome("还没有检查点，无法与历史版本对比。可以传 other 比较两个当前文件，或先创建检查点。", true)
+            }
+            if (!Checkpoints.validId(checkpointId)) return ToolOutcome("检查点编号不合法：$checkpointId", true)
+        }
+
+        val command = if (oldGuest != null) {
+            FileDiff.twoFilesCommand(oldGuest, newGuest, ctx, start, max)
+        } else {
+            FileDiff.checkpointCommand(newGuest, checkpointId!!, ctx, start, max)
+        }
+        val result = linux.run(command, 60_000L)
+        return when (val parsed = FileDiff.parse(result.output)) {
+            is FileDiffResult.Failure -> ToolOutcome("对比文件失败：" + parsed.message, true)
+            is FileDiffResult.Same -> {
+                val title = if (oldGuest != null) {
+                    "「" + oldGuest.removePrefix(ContainerFiles.HOME + "/") + "」与「" + relNew + "」"
+                } else {
+                    "检查点 $checkpointId 的快照与当前文件「$relNew」"
+                }
+                ToolOutcome("$title 完全一致，没有差异。")
+            }
+            is FileDiffResult.Diff -> formatFileDiff(parsed, oldGuest, checkpointId, relNew)
+        }
+    }
+
+    private fun formatFileDiff(
+        diff: FileDiffResult.Diff,
+        oldGuest: String?,
+        checkpointId: String?,
+        relNew: String,
+    ): ToolOutcome {
+        val builder = StringBuilder()
+        if (oldGuest != null) {
+            val relOld = oldGuest.removePrefix(ContainerFiles.HOME + "/")
+            builder.append("文件差异：").append(relOld).append(" → ").append(relNew).append('\n')
+        } else {
+            builder.append("文件差异：检查点 ").append(checkpointId).append(" 的快照 → 当前 ").append(relNew).append('\n')
+        }
+        if (!diff.oldExists) {
+            if (oldGuest != null) builder.append("注意：旧文件不存在，以下差异视为整段新增。\n")
+            else builder.append("注意：检查点快照中不存在该文件，以下差异视为整段新增。\n")
+        }
+        if (!diff.newExists) builder.append("注意：当前文件中不存在该路径，以下差异视为整段删除。\n")
+        builder.append("差异统计：共 ").append(diff.totalLines).append(" 行，新增（+）")
+            .append(diff.added).append(" 行，删除（-）").append(diff.removed).append(" 行\n")
+        if (diff.offset >= diff.totalLines) {
+            builder.append("offset=").append(diff.offset).append(" 超出差异总行数 ")
+                .append(diff.totalLines).append("，没有更多内容。")
+            return ToolOutcome(builder.toString())
+        }
+        if (diff.text.isNotBlank()) {
+            builder.append(diff.text).append('\n').append('\n')
+        } else {
+            builder.append("（这次没有取到差异正文，请减小 max_lines 或稍后重试）\n\n")
+        }
+        val next = diff.offset + diff.shownLines
+        if (next < diff.totalLines) {
+            builder.append("已显示第 ").append(diff.offset + 1).append('-').append(next)
+                .append(" 行（共 ").append(diff.totalLines).append(" 行）。继续读取请传 offset=")
+                .append(next).append("。")
+        } else {
+            builder.append("已显示全部差异。")
+        }
+        val text = builder.toString()
+        return if (text.length > 24_000) {
+            ToolOutcome(text.take(24_000) + "\n…（本次差异输出过长已截断，请减小 context 或 max_lines 后重试）")
+        } else {
+            ToolOutcome(text)
+        }
+    }
+
     private fun resolveSearchProvider(requestedRaw: String, text: String, config: SearchProviderConfig): String {
         val requested = requestedRaw.trim().lowercase(Locale.ROOT).ifEmpty { SearchProviderConfig.PRIMARY_AUTO }
         if (requested != SearchProviderConfig.PRIMARY_AUTO) return requested
@@ -1443,7 +2109,7 @@ class AgentToolHost(
         val candidateLimit = (count * 2).coerceIn(5, 20)
         val attempts = coroutineScope {
             queries.map { item ->
-                async { runCatching { bingSearch(item, candidateLimit) } }
+                async { runCatchingCancellable { bingSearch(item, candidateLimit) } }
             }.awaitAll()
         }
         val lists = attempts.mapNotNull { it.getOrNull() }
@@ -1486,7 +2152,7 @@ class AgentToolHost(
         val attempts = coroutineScope {
             queries.map { item ->
                 async {
-                    runCatching {
+                    runCatchingCancellable {
                         val url = base + "?q=" + encode(item) + "&format=json&language=zh-CN&safesearch=1"
                         val json = fetchPublicTextRetry(url, headers)
                         WebSearchParser.parseSearxngJson(json, candidateLimit)
@@ -1544,6 +2210,7 @@ class AgentToolHost(
                 attempts = 1,
             )
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             return ToolOutcome("Tavily 搜索失败：" + (error.message ?: "未知原因") + "（请检查 API Key、额度或网络）", true)
         }
         val hits = WebSearchOptimizer.rank(text, listOf(WebSearchParser.parseTavilyJson(json, count)), count)
@@ -1583,6 +2250,7 @@ class AgentToolHost(
                 attempts = 1,
             )
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             return ToolOutcome("博查搜索失败：" + (error.message ?: "未知原因") + "（请检查 API Key、额度或网络）", true)
         }
         val hits = WebSearchOptimizer.rank(text, listOf(WebSearchParser.parseBochaJson(json, count)), count)
@@ -1608,6 +2276,7 @@ class AgentToolHost(
                 ),
             )
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             return ToolOutcome(
                 "GitHub 搜索失败：" + (error.message ?: "未知原因") +
                     "。未认证的 GitHub Search API 约每分钟 10 次，请稍后再试；普通仓库访问可改用网页搜索。",
@@ -1632,7 +2301,7 @@ class AgentToolHost(
         topPages: Int,
     ): ToolOutcome {
         val candidateLimit = (count * 2).coerceIn(5, 20)
-        val page = runCatching {
+        val page = runCatchingCancellable {
             fetchPublicTextRetry(
                 url = "https://www.douyin.com/search/" + encode(text),
                 headers = mapOf("User-Agent" to mobileUserAgent, "Accept" to "text/html,application/xhtml+xml"),
@@ -1651,7 +2320,7 @@ class AgentToolHost(
             )
         }
         val fallbackQuery = "site:" + site.ifBlank { "douyin.com" } + " " + text
-        val fallback = runCatching { bingSearch(fallbackQuery, candidateLimit) }.getOrElse { emptyList() }
+        val fallback = runCatchingCancellable { bingSearch(fallbackQuery, candidateLimit) }.getOrElse { emptyList() }
         val hits = WebSearchOptimizer.rank(text, listOf(fallback), count)
         if (hits.isEmpty()) {
             return ToolOutcome(
@@ -1668,7 +2337,7 @@ class AgentToolHost(
     }
 
     private suspend fun bingSearch(query: String, limit: Int): List<WebSearchHit> {
-        val rss = runCatching {
+        val rss = runCatchingCancellable {
             fetchPublicTextRetry(
                 url = "https://www.bing.com/search?q=" + encode(query) + "&format=rss&count=" + limit +
                     "&setmkt=zh-CN&setlang=zh-CN",
@@ -1701,7 +2370,7 @@ class AgentToolHost(
         val excerpts = coroutineScope {
             targets.map { hit ->
                 async {
-                    runCatching {
+                    runCatchingCancellable {
                         val html = fetchPublicTextRetry(
                             url = hit.url,
                             headers = mapOf(
@@ -1752,6 +2421,7 @@ class AgentToolHost(
             try {
                 return fetchPublicText(url, headers, method, body)
             } catch (error: Throwable) {
+                error.rethrowIfCancellation()
                 last = error
                 if (index < total - 1) delay(700L)
             }
@@ -1779,7 +2449,7 @@ class AgentToolHost(
             val location = response.location
             if (response.status in redirectCodes && !location.isNullOrBlank()) {
                 if (hops >= maxRedirects) throw IllegalStateException("重定向次数过多")
-                val next = runCatching { current.resolve(location.trim()) }.getOrNull()
+                val next = runCatchingCancellable { current.resolve(location.trim()) }.getOrNull()
                     ?: throw IllegalStateException("重定向地址无效")
                 if (!isAllowedHttpUri(next)) throw IllegalStateException("重定向目标不在允许范围")
                 if (response.status == 303 || (response.status in 301..302 && currentMethod == "POST")) {
@@ -1822,7 +2492,7 @@ class AgentToolHost(
 
     private fun formatTime(epochSeconds: Long): String {
         if (epochSeconds <= 0L) return "未知"
-        return runCatching {
+        return runCatchingCancellable {
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(epochSeconds * 1000L)) +
                 "（" + epochSeconds + "）"
         }.getOrDefault(epochSeconds.toString())
@@ -1871,7 +2541,7 @@ class AgentToolHost(
                 error = out.ifEmpty { "退出码 " + result.exitCode }.take(400),
             )
         }
-        val bytes = runCatching { Base64.getMimeDecoder().decode(result.output.trim()) }.getOrNull()
+        val bytes = runCatchingCancellable { Base64.getMimeDecoder().decode(result.output.trim()) }.getOrNull()
             ?: return PatchRead(ok = false, exists = false, content = null, error = "文件内容无法解码")
         if (bytes.any { it == 0.toByte() }) {
             return PatchRead(ok = false, exists = false, content = null, error = "文件包含二进制内容，apply_patch 只处理文本")
@@ -1931,7 +2601,93 @@ class AgentToolHost(
 
     private fun sqlLiteral(value: String): String = "'" + value.replace("'", "''") + "'"
 
+    private fun formatByteSize(bytes: Long): String = when {
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    private data class CreatedCheckpoint(val id: String, val sizeBytes: Long)
+
+    /** 一个后台任务：容器会话、累计输出和结束状态都由宿主保存 */
+    private class BackgroundJob(
+        val id: String,
+        val command: String,
+        val logPath: String,
+        val scriptPath: String,
+        val session: LinuxSession,
+        val startedAt: Long,
+    ) {
+        val logBuffer = JobLogBuffer(JOB_BUFFER_CHARS)
+
+        @Volatile
+        var status: String = STATUS_RUNNING
+            private set
+
+        @Volatile
+        var exitCode: Int? = null
+            private set
+
+        @Volatile
+        var error: String? = null
+            private set
+
+        @Volatile
+        var finishedAt: Long? = null
+            private set
+
+        @Synchronized
+        fun append(text: String) {
+            if (text.isEmpty()) return
+            logBuffer.append(text.replace("\r\n", "\n"))
+        }
+
+        @Synchronized
+        fun markExited(code: Int) {
+            if (status != STATUS_RUNNING) return
+            exitCode = code
+            status = if (code == 0) STATUS_COMPLETED else STATUS_FAILED
+            finishedAt = System.currentTimeMillis()
+        }
+
+        @Synchronized
+        fun markFailed(message: String) {
+            if (status != STATUS_RUNNING) return
+            status = STATUS_FAILED
+            error = message
+            exitCode = exitCode ?: -1
+            finishedAt = System.currentTimeMillis()
+        }
+
+        @Synchronized
+        fun markStopped() {
+            if (status != STATUS_RUNNING) return
+            status = STATUS_STOPPED
+            finishedAt = System.currentTimeMillis()
+        }
+
+        fun statusLabel(): String = when (status) {
+            STATUS_RUNNING -> "运行中（running）"
+            STATUS_COMPLETED -> "已完成（completed）"
+            STATUS_FAILED -> "失败（failed）"
+            STATUS_STOPPED -> "已停止（stopped）"
+            else -> status
+        }
+
+        companion object {
+            const val STATUS_RUNNING = "running"
+            const val STATUS_COMPLETED = "completed"
+            const val STATUS_FAILED = "failed"
+            const val STATUS_STOPPED = "stopped"
+        }
+    }
+
     private companion object {
+        const val JOB_DIR = "/root/.riolu/jobs"
+        const val TODO_FILE = "/root/.riolu/todo.json"
+        const val MAX_ACTIVE_JOBS = 6
+        const val MAX_RETAINED_JOBS = 30
+        const val JOB_BUFFER_CHARS = 128 * 1024
         val OPTIONAL_WEB_PROVIDERS = setOf(
             SearchProviderConfig.PRIMARY_SEARXNG,
             SearchProviderConfig.PRIMARY_TAVILY,

@@ -3,6 +3,10 @@ package com.riolu.vpn.data
 import com.riolu.vpn.core.agent.AgentTool
 import com.riolu.vpn.core.agent.AgentTools
 import com.riolu.vpn.core.agent.MemoryAudit
+import com.riolu.vpn.core.agent.TodoList
+import com.riolu.vpn.core.agent.prompt.AgentPrompt
+import com.riolu.vpn.core.agent.prompt.AgentPromptBuilder
+import com.riolu.vpn.core.agent.prompt.AgentPromptContext
 import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.AiModel
 import com.riolu.vpn.core.model.AiTurn
@@ -42,7 +46,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
+import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 领域仓储组合 facade：对外字段/方法签名与拆分前完全一致，UI 零改动。
@@ -75,6 +82,15 @@ class Repository(
 
     /** 可选搜索服务的本机配置，供搜索工具与设置页共用 */
     val searchProviders = SearchProviderStore(appContext)
+
+    /** Agent 用户自定义指令的本机存储，作为动态上下文注入系统提示词 */
+    val agentPromptStore = AgentPromptStore(appContext)
+    val agentCustomInstructions: StateFlow<String> = agentPromptStore.instructions
+
+    private val agentPromptBuilder = AgentPromptBuilder()
+
+    /** 供后续模块运行时追加提示词区块，key 为模块名，空内容表示移除 */
+    private val promptExtensionBlocks = ConcurrentHashMap<String, String>()
 
     /** 工具宿主：工具调用与后台记忆审计共用同一个实例，数据库访问统一串行 */
     private val toolHost = AgentToolHost(linuxEnv, searchProviders, appContext)
@@ -270,6 +286,98 @@ class Repository(
         model: String,
         turn: AiTurn,
     ): Flow<AiChatEvent> = AiChatClient.stream(provider, model, turn)
+
+    fun setAgentCustomInstructions(text: String) {
+        agentPromptStore.save(text)
+        RioluLogger.i("AgentPrompt", "已更新用户自定义指令，长度 " + agentPromptStore.current().length + " 字")
+    }
+
+    /**
+     * 注册或移除扩展模块的提示词区块。
+     *
+     * 后续技能、子代理、MCP 等模块在启用时写入运行上下文，关闭时传 null 或空串移除。
+     */
+    fun setPromptExtensionBlock(id: String, content: String?) {
+        val key = id.trim()
+        if (key.isEmpty()) return
+        if (content.isNullOrBlank()) {
+            promptExtensionBlocks.remove(key)
+        } else {
+            promptExtensionBlocks[key] = content.trim()
+        }
+    }
+
+    /**
+     * 组装本轮对话的系统提示词。
+     *
+     * 固定规则来自内置贡献者；动态上下文读取容器里的工作区规则与任务清单，
+     * 并按用户本轮消息做一次有时限的长期记忆预检索；任何容器读取失败都静默跳过，
+     * 不阻塞正常对话。
+     */
+    suspend fun buildAgentPrompt(model: String, userText: String): AgentPrompt {
+        val toolNames = agentTools.map { it.spec.name }.toSet()
+        val workspaceRules = runCatching { readWorkspaceRulesForPrompt() }.getOrDefault("")
+        val todoSummary = if (toolNames.contains("todo")) {
+            runCatching { readTodoSummaryForPrompt() }.getOrDefault("")
+        } else {
+            ""
+        }
+        val query = userText.trim()
+        val memories = if (query.isNotEmpty() && toolNames.any { it == "memory" || it == "workspace" }) {
+            withTimeoutOrNull(4000L) {
+                runCatching { recallMemoriesForPrompt(query) }.getOrDefault(emptyList())
+            } ?: emptyList()
+        } else {
+            emptyList()
+        }
+        val context = AgentPromptContext(
+            nowMillis = System.currentTimeMillis(),
+            timeZone = TimeZone.getDefault(),
+            model = model,
+            workspacePath = "/root",
+            toolNames = toolNames,
+            userInstructions = agentPromptStore.current(),
+            workspaceInstructions = workspaceRules,
+            todoSummary = todoSummary,
+            memories = memories,
+            extraBlocks = promptExtensionBlocks.toMap(),
+        )
+        return agentPromptBuilder.build(context)
+    }
+
+    private suspend fun readWorkspaceRulesForPrompt(): String {
+        if (!linuxEnv.isReady()) return ""
+        val result = linuxEnv.run(
+            "if [ -f /root/.riolu/AGENTS.md ]; then head -c 6000 /root/.riolu/AGENTS.md; fi",
+            8_000L,
+        )
+        if (result.exitCode != 0) return ""
+        return result.output.trim().take(3000)
+    }
+
+    private suspend fun readTodoSummaryForPrompt(): String {
+        if (!linuxEnv.isReady()) return ""
+        val result = linuxEnv.run(
+            "if [ -f /root/.riolu/todo.json ]; then cat /root/.riolu/todo.json; fi",
+            8_000L,
+        )
+        if (result.exitCode != 0 || result.output.isBlank()) return ""
+        val (state, _) = TodoList.decode(result.output)
+        val items = state?.items.orEmpty()
+        if (items.isEmpty()) return ""
+        return TodoList.render(items, state?.explanation.orEmpty())
+    }
+
+    private suspend fun recallMemoriesForPrompt(query: String): List<String> {
+        if (!linuxEnv.isReady()) return emptyList()
+        val outcome = toolHost.memoryTool("search", "", query.take(500), -1L, 5, "", 0.0)
+        if (outcome.isError) return emptyList()
+        return outcome.output.lines().mapNotNull { line ->
+            val text = line.trim()
+            if (!text.startsWith("•")) return@mapNotNull null
+            text.substringAfter("] ", "").trim().takeIf { it.isNotEmpty() }?.take(260)
+        }.take(5)
+    }
 
     /**
      * 每轮对话完成后，后台让模型审计本轮内容并自动写入高价值记忆。

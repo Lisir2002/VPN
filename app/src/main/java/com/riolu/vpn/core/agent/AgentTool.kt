@@ -144,6 +144,34 @@ interface ToolHost {
         site: String = "",
         fetchTop: Int = 3,
     ): ToolOutcome
+
+    /** 管理容器内后台任务：启动、查看状态、增量读取日志、停止与列出 */
+    suspend fun jobTool(
+        action: String,
+        command: String,
+        id: String,
+        offset: Long,
+        lines: Int,
+    ): ToolOutcome
+
+    /** 工作目录检查点：创建快照、列出、对比与恢复 */
+    suspend fun checkpointTool(action: String, id: String, note: String): ToolOutcome
+
+    /** 任务清单：读取或整表写入持久化清单 */
+    suspend fun todoTool(action: String, items: List<TodoItem>, explanation: String): ToolOutcome
+
+    /** 工作区：查看工作区状态与长期记忆，并回滚到历史检查点 */
+    suspend fun workspaceTool(action: String, id: String, query: String, limit: Int): ToolOutcome
+
+    /** 文件差异：对比检查点快照与当前文件，或对比两个当前文件 */
+    suspend fun diffFile(
+        path: String,
+        other: String,
+        checkpoint: String,
+        context: Int,
+        offset: Int,
+        maxLines: Int,
+    ): ToolOutcome
 }
 
 /**
@@ -180,6 +208,12 @@ object AgentTools {
         webSearch(host),
         webFetch(host),
         searchAndFetch(host),
+        job(host),
+        checkpoint(host),
+        todo(host),
+        workspace(host),
+        diffFile(host),
+        askUser(host),
         contextCompress(),
     )
 
@@ -187,7 +221,9 @@ object AgentTools {
         spec = AiToolSpec(
             name = "list_tools",
             title = "查看容器工具",
-            description = "查看当前 Linux 容器里可用的工具列表（可执行命令），不需要参数。执行命令前可以先调用它确认容器里有哪些工具可用。",
+            description = "查看当前 Linux 容器里装了哪些可执行命令，不需要参数。" +
+                "只在确实需要挑选容器命令时调用一次；同一会话内结果不会变化，不要重复调用，也不要每轮任务前都先调用它。" +
+                "普通任务可直接开始；只想知道某个命令是否存在，在 shell 里执行 command -v 名称即可。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put("properties", JSONObject()),
@@ -996,6 +1032,342 @@ object AgentTools {
                 fetchTop = args.optInt("fetch_top", 3),
             )
         },
+    )
+
+    private fun job(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "job",
+            title = "后台任务",
+            description = "管理容器内长时间运行的命令，不阻塞当前对话。" +
+                "action=start 传 command 启动后台任务并立即返回任务编号；" +
+                "action=status 查看某个任务状态与最近输出；action=list 列出全部任务；" +
+                "action=logs 读取任务输出，传 offset（上次返回的 next_offset）只取新增内容，不传 offset 返回最近若干行；" +
+                "action=stop 结束任务。构建、下载、长测试、启动服务等耗时命令优先用这个工具，短命令仍用 shell。" +
+                "任务在容器内运行，完整输出保存在容器 /root/.riolu/jobs/<任务编号>.log；" +
+                "任务只随当前应用进程存活，应用被杀后任务会停止。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("start").put("status").put("logs").put("stop").put("list"))
+                                .put("description", "要执行的操作：start、status、logs、stop、list"),
+                        )
+                        .put(
+                            "command",
+                            JSONObject().put("type", "string")
+                                .put("description", "action=start 时要执行的 shell 命令"),
+                        )
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "任务编号，status、logs、stop 时必填，例如 job-1"),
+                        )
+                        .put(
+                            "offset",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，action=logs 时上次返回的 next_offset；传了只返回之后的新增输出"),
+                        )
+                        .put(
+                            "lines",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，action=logs 未传 offset 时返回最近多少行，默认 120，范围 1-500"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        approvalCheck = { args -> args.optString("action").trim().lowercase() == "start" },
+        run = { args ->
+            val action = args.optString("action").trim().lowercase()
+            val offset = if (args.has("offset") && !args.isNull("offset")) args.optLong("offset", -1L) else -1L
+            host.jobTool(
+                action = action,
+                command = args.optString("command"),
+                id = args.optString("id").trim(),
+                offset = offset,
+                lines = args.optInt("lines", 120),
+            )
+        },
+    )
+
+    private fun checkpoint(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "checkpoint",
+            title = "工作区快照",
+            description = "给容器工作目录 /root 做检查点和恢复。" +
+                "action=create 创建快照，可传 note 写说明；action=list 列出已有快照；" +
+                "action=diff 传 id 对比快照与当前工作目录；" +
+                "action=restore 传 id 把整个工作目录恢复到该快照，恢复前会自动把当前状态另存为一份安全检查点，" +
+                "后台任务正在运行时拒绝恢复。批量修改或运行有风险的命令前建议先 create，改坏了用 restore。" +
+                "快照覆盖文件增删改和目录变化，不包含 .riolu、.riolu-checkpoints、.cache 运行数据，" +
+                "也不包含容器外或远程系统的状态；最多保留最近 20 个。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("create").put("list").put("diff").put("restore"))
+                                .put("description", "要执行的操作：create、list、diff、restore"),
+                        )
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "检查点编号，diff 和 restore 时必填，例如 cp-20261217-034501"),
+                        )
+                        .put(
+                            "note",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，action=create 时的说明，最多 120 字"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        approvalCheck = { args -> args.optString("action").trim().lowercase() == "restore" },
+        run = { args ->
+            host.checkpointTool(
+                action = args.optString("action").trim().lowercase(),
+                id = args.optString("id").trim(),
+                note = args.optString("note"),
+            )
+        },
+    )
+
+    private fun todo(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "todo",
+            title = "任务清单",
+            description = "维护当前任务的清单，跨轮次和上下文压缩后仍然保留，保存在容器 /root/.riolu/todo.json。" +
+                "action=write 用 items 整表替换清单：每项包含 content 和 status，" +
+                "status 只能是 pending、in_progress、completed、cancelled，同一时间最多一项 in_progress，" +
+                "最多 20 项；action=read 读取当前清单。" +
+                "多步骤任务开始时先写清单，完成一步立刻更新状态，不要攒到最后一起改；" +
+                "上下文被压缩或隔了很久继续任务前，先用 action=read 恢复进度。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("read").put("write"))
+                                .put("description", "要执行的操作：read 读取，write 整表写入"),
+                        )
+                        .put(
+                            "items",
+                            JSONObject().put("type", "array")
+                                .put("description", "action=write 时的完整任务清单")
+                                .put(
+                                    "items",
+                                    JSONObject().put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject()
+                                                .put("content", JSONObject().put("type", "string").put("description", "任务内容，单行，最多 200 字"))
+                                                .put(
+                                                    "status",
+                                                    JSONObject().put("type", "string")
+                                                        .put("enum", JSONArray().put("pending").put("in_progress").put("completed").put("cancelled"))
+                                                        .put("description", "任务状态"),
+                                                ),
+                                        )
+                                        .put("required", JSONArray().put("content").put("status")),
+                                ),
+                        )
+                        .put(
+                            "explanation",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，action=write 时说明本次调整计划的原因"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        run = { args ->
+            val action = args.optString("action").trim().lowercase()
+            when (action) {
+                "read" -> host.todoTool("read", emptyList(), "")
+                "write" -> {
+                    val (items, error) = TodoList.parseItems(args.optJSONArray("items"))
+                    if (items == null) {
+                        ToolOutcome(error ?: "items 不合法", true)
+                    } else {
+                        host.todoTool(
+                            "write",
+                            items,
+                            args.optString("explanation").trim().take(TodoList.MAX_EXPLANATION_CHARS),
+                        )
+                    }
+                }
+                else -> ToolOutcome("action 只能是 read 或 write。", true)
+            }
+        },
+    )
+
+    private fun workspace(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "workspace",
+            title = "工作区",
+            description = "检查工作区状态、长期记忆，并回滚到历史检查点。" +
+                "action=status 查看工作区文件概况、任务清单、最近检查点和记忆库状态；" +
+                "action=memory 查看长期记忆，传 query 做语义检索，不传查看最近记忆，用 limit 控制条数；" +
+                "action=rollback 回滚到检查点，id 省略时回滚到最近一个检查点；" +
+                "回滚前会自动把当前状态另存为安全检查点，后台任务运行时拒绝回滚。" +
+                "开始任务前可用 status 了解现状，不确定以前做过什么用 memory 查，改坏了用 rollback 恢复。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("status").put("memory").put("rollback"))
+                                .put("description", "要执行的操作：status、memory、rollback"),
+                        )
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，action=rollback 时的检查点编号，例如 cp-20261217-034501；省略则用最近一个检查点"),
+                        )
+                        .put(
+                            "query",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，action=memory 时的检索问题或关键词；不传则列出最近记忆"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，action=memory 时返回条数，默认 5，范围 1-20"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        approvalCheck = { args -> args.optString("action").trim().lowercase() == "rollback" },
+        run = { args ->
+            host.workspaceTool(
+                action = args.optString("action").trim().lowercase(),
+                id = args.optString("id").trim(),
+                query = args.optString("query"),
+                limit = args.optInt("limit", 5),
+            )
+        },
+    )
+
+    private fun diffFile(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "diff_file",
+            title = "文件差异",
+            description = "查看文件改了什么，返回标准统一 diff（--- 旧版本 / +++ 新版本 / @@ 行号区段）。" +
+                "path 指定工作区文件；传 checkpoint（省略则用最近检查点）对比该文件在检查点快照与当前内容的差异；" +
+                "传 other 对比工作区内另一个当前文件；other 和 checkpoint 只能选一个。" +
+                "context 控制差异前后保留的上下文行数（默认 3，范围 0-10）；内容较长时用 offset 继续读取后面的行。" +
+                "只读操作，不会修改文件；对比整个工作区可用 checkpoint 的 diff。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "path",
+                            JSONObject().put("type", "string")
+                                .put("description", "要比较的工作区文件，相对 /root，例如 src/Main.kt"),
+                        )
+                        .put(
+                            "other",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，工作区里的另一个当前文件，与 path 对比"),
+                        )
+                        .put(
+                            "checkpoint",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，检查点编号；不传且未传 other 时使用最近一个检查点"),
+                        )
+                        .put(
+                            "context",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，差异前后显示的上下文行数，默认 3，范围 0-10"),
+                        )
+                        .put(
+                            "offset",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，从差异输出的第多少行开始读取，默认 0；用于继续读取被截断的差异"),
+                        )
+                        .put(
+                            "max_lines",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，本次最多返回多少行差异，默认 120，范围 20-400"),
+                        ),
+                )
+                .put("required", JSONArray().put("path")),
+        ),
+        run = { args ->
+            host.diffFile(
+                path = args.optString("path").trim(),
+                other = args.optString("other").trim(),
+                checkpoint = args.optString("checkpoint").trim(),
+                context = args.optInt("context", 3),
+                offset = args.optInt("offset", 0),
+                maxLines = args.optInt("max_lines", 120),
+            )
+        },
+    )
+
+    private fun askUser(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "ask_user",
+            title = "询问用户",
+            description = "当任务存在无法从文件或环境确认、且答案会明显影响下一步的选择时，暂停流程向用户展示结构化问题并等待回答。" +
+                "一次最多 4 个问题；每个问题建议给 2-4 个互斥选项，label 简短、description 写清取舍，有推荐选项时放在第一个；" +
+                "也可以不传 options 让用户自由填写，用户始终可以填写自定义回答。" +
+                "只问真正需要用户决定的事，不要问能从工作区直接查到的事实，也不要用它代替工具审批；收到回答后按回答继续，不要重复确认。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "questions",
+                            JSONObject().put("type", "array")
+                                .put("description", "要问用户的问题，1-4 个")
+                                .put(
+                                    "items",
+                                    JSONObject().put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject()
+                                                .put("question", JSONObject().put("type", "string").put("description", "完整的问题文本，最多 400 字"))
+                                                .put("header", JSONObject().put("type", "string").put("description", "可选，简短标签，最多 20 字"))
+                                                .put(
+                                                    "options",
+                                                    JSONObject().put("type", "array")
+                                                        .put("description", "可选，2-4 个互斥选项；不传则让用户自由填写")
+                                                        .put(
+                                                            "items",
+                                                            JSONObject().put("type", "object")
+                                                                .put(
+                                                                    "properties",
+                                                                    JSONObject()
+                                                                        .put("label", JSONObject().put("type", "string").put("description", "选项短标签，最多 40 字"))
+                                                                        .put("description", JSONObject().put("type", "string").put("description", "选项说明与取舍，最多 160 字")),
+                                                                )
+                                                                .put("required", JSONArray().put("label")),
+                                                        ),
+                                                )
+                                                .put("multiSelect", JSONObject().put("type", "boolean").put("description", "可选，是否允许多选，默认 false")),
+                                        )
+                                        .put("required", JSONArray().put("question")),
+                                ),
+                        ),
+                )
+                .put("required", JSONArray().put("questions")),
+        ),
+        run = { ToolOutcome("ask_user 只能在聊天会话中调用。", true) },
     )
 
     private fun contextCompress() = AgentTool(

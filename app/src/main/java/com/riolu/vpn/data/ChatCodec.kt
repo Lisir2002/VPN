@@ -10,6 +10,7 @@ import com.riolu.vpn.core.model.ChatReply
 import com.riolu.vpn.core.model.ChatReplyKind
 import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.core.model.ChatThinking
+import com.riolu.vpn.core.agent.normalizeLegacyCancellationMessage
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -160,7 +161,7 @@ internal object ChatCodec {
                                     else -> ChatOpState.Done
                                 },
                                 args = item.optString("args"),
-                                output = item.optString("output"),
+                                output = normalizeLegacyCancellationMessage(item.optString("output")),
                                 exitCode = if (item.has("exitCode")) item.optInt("exitCode") else null,
                                 durationMs = item.optLong("durationMs", 0L).coerceAtLeast(0L),
                                 approval = when (item.optString("approval").lowercase()) {

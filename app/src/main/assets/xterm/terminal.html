@@ -16,8 +16,8 @@
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background-color: #0A0B0D;
-      color: #E6E8EC;
+      background-color: var(--term-bg, transparent);
+      color: var(--term-fg, #E6E8EC);
     }
 
     /* 全屏终端容器：xterm 会把自身渲染到这个容器内部 */
@@ -32,10 +32,10 @@
       margin: 0;
       padding: 0;
       overflow: hidden;
-      background-color: #0A0B0D;
+      background-color: var(--term-bg, transparent);
     }
 
-    /* 终端渲染层：深色底、细滚动条、关闭长按菜单的默认高亮 */
+    /* 终端渲染层：底色跟随主题变量、细滚动条、关闭长按菜单的默认高亮 */
     #terminal .xterm {
       padding: 8px 2px 4px 6px;
       box-sizing: border-box;
@@ -43,10 +43,10 @@
     }
 
     .xterm .xterm-viewport {
-      background-color: #0A0B0D !important;
+      background-color: var(--term-bg, transparent) !important;
       -webkit-overflow-scrolling: touch;
       scrollbar-width: thin;
-      scrollbar-color: #2A303A transparent;
+      scrollbar-color: var(--term-scrollbar, #2A303A) transparent;
     }
 
     .xterm .xterm-viewport::-webkit-scrollbar {
@@ -54,7 +54,7 @@
     }
 
     .xterm .xterm-viewport::-webkit-scrollbar-thumb {
-      background: #2A303A;
+      background: var(--term-scrollbar, #2A303A);
       border-radius: 3px;
     }
 
@@ -63,8 +63,8 @@
     }
 
     .xterm .composition-view {
-      background: #0A0B0D;
-      color: #E6E8EC;
+      background: var(--term-bg, transparent);
+      color: var(--term-fg, #E6E8EC);
     }
   </style>
 </head>

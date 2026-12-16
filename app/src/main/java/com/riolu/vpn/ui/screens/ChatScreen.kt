@@ -64,6 +64,7 @@ import com.riolu.vpn.core.model.ChatOp
 import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.core.model.activeAiChat
 import com.riolu.vpn.data.Repository
+import com.riolu.vpn.ui.chat.AskUserDialog
 import com.riolu.vpn.ui.chat.AssistantTimeline
 import com.riolu.vpn.ui.chat.ToolDetailSheet
 import com.riolu.vpn.ui.components.HelpContent
@@ -320,6 +321,13 @@ fun ChatScreen(
             ToolDetailSheet(
                 op = detailOp,
                 onDismiss = { detailOpId = null },
+            )
+        }
+        state.pendingQuestion?.let { questions ->
+            AskUserDialog(
+                questions = questions,
+                onSubmit = { answers -> vm.answerQuestion(answers) },
+                onCancel = { vm.cancelQuestion() },
             )
         }
     }

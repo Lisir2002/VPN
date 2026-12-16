@@ -7,12 +7,31 @@
 (function () {
   'use strict';
 
-  /* ------------------------- 深色主题配色 ------------------------- */
-  var THEME_BACKGROUND = '#0A0B0D';
-  var THEME_FOREGROUND = '#E8EBEF';
-  var THEME_CURSOR = '#F1F3F5';
-  var THEME_CURSOR_ACCENT = '#0A0B0D';
-  var THEME_SELECTION = '#2B3647';
+  /* ------------------------- 默认主题配色 ------------------------- */
+  /* 原生侧就绪后会注入应用当前主题，这里只是页面加载瞬间的兜底 */
+  var DEFAULT_THEME = {
+    background: '#0A0B0D',
+    foreground: '#E8EBEF',
+    cursor: '#F1F3F5',
+    cursorAccent: '#0A0B0D',
+    selectionBackground: '#2B3647',
+    black: '#1B1F27',
+    red: '#E86A6A',
+    green: '#63D68B',
+    yellow: '#E5B454',
+    blue: '#6CA8F1',
+    magenta: '#B88CF0',
+    cyan: '#54C7C3',
+    white: '#D5DAE1',
+    brightBlack: '#69717E',
+    brightRed: '#F58C8C',
+    brightGreen: '#86E6A7',
+    brightYellow: '#F2CB79',
+    brightBlue: '#8DBBF5',
+    brightMagenta: '#CDA8F5',
+    brightCyan: '#7DDAD6',
+    brightWhite: '#F5F7FA'
+  };
 
   /* ------------------------- 终端参数 ------------------------- */
   var DEFAULT_FONT_SIZE = 14;
@@ -196,15 +215,41 @@
     reportSize(size.cols, size.rows);
   }
 
-  /** 把焦点交给 xterm 的隐藏输入框，软键盘才会弹出 */
-  function focusTerminal() {
-    if (!terminal) {
+  /* ------------------------- 主题同步 ------------------------- */
+
+  /**
+   * 应用原生侧下发的主题令牌。
+   * 同时更新 xterm 配色与页面 CSS 变量，避免切换主题后四周仍留着旧底色。
+   */
+  function applyTheme(theme, dark) {
+    if (!theme || typeof theme !== 'object') {
       return;
     }
-    try {
-      terminal.focus();
-    } catch (e) {
-      /* 聚焦失败不影响渲染 */
+    if (terminal) {
+      try {
+        terminal.options.theme = theme;
+      } catch (e) {
+        /* 主题参数异常时保留原配色 */
+      }
+    }
+    var background = theme.background || '#0A0B0D';
+    var foreground = theme.foreground || '#E8EBEF';
+    var root = document.documentElement;
+    root.style.setProperty('--term-bg', background);
+    root.style.setProperty('--term-fg', foreground);
+    root.style.setProperty('--term-scrollbar', theme.brightBlack || '#2A303A');
+    root.style.backgroundColor = background;
+    root.style.colorScheme = dark === false ? 'light' : 'dark';
+    if (document.body) {
+      document.body.style.backgroundColor = background;
+      document.body.style.color = foreground;
+    }
+    if (container) {
+      container.style.backgroundColor = background;
+    }
+    var meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) {
+      meta.setAttribute('content', dark === false ? 'light' : 'dark');
     }
   }
 
@@ -289,10 +334,16 @@
       fitToContainer();
     },
 
-    /** 聚焦终端 */
-    focus: function () {
-      focusTerminal();
-    }
+    /** 应用应用主题：由原生侧注入，切换外观时调用 */
+    setTheme: function (theme, dark) {
+      applyTheme(theme, dark);
+    },
+
+    /**
+     * 保留空实现：输入与软键盘由原生命令输入条负责，
+     * xterm 的隐藏输入框在移动端 WebView 上不会主动唤起输入法。
+     */
+    focus: function () {}
   };
 
   /* 原生侧通过页面内的全局对象调用上述接口 */
@@ -311,18 +362,52 @@
     }
   }
 
-  function bindFocus() {
-    /* 手指点终端时把焦点交给隐藏输入框，Android WebView 才会唤起软键盘 */
-    var focus = function () {
-      focusTerminal();
-    };
-    container.addEventListener('pointerdown', focus, { passive: true });
-    container.addEventListener('touchend', focus, { passive: true });
-    container.addEventListener('click', focus, { passive: true });
-  }
-
   function reportError(message) {
     callBridge('onError', String(message || '未知错误'));
+  }
+
+  /** 页面加载前先用原生侧传入的底/字色铺底，避免亮色主题下先闪一下深色 */
+  function readInitialTheme() {
+    var theme = {};
+    var key;
+    for (key in DEFAULT_THEME) {
+      if (Object.prototype.hasOwnProperty.call(DEFAULT_THEME, key)) {
+        theme[key] = DEFAULT_THEME[key];
+      }
+    }
+    var params = {};
+    String(window.location.search || '').replace(/^\?/, '').split('&').forEach(function (pair) {
+      if (!pair) {
+        return;
+      }
+      var index = pair.indexOf('=');
+      var name = index >= 0 ? pair.slice(0, index) : pair;
+      var value = index >= 0 ? pair.slice(index + 1) : '';
+      try {
+        params[decodeURIComponent(name)] = decodeURIComponent(value);
+      } catch (e) {
+        /* 参数异常时忽略 */
+      }
+    });
+    if (params.bg) {
+      theme.background = params.bg;
+      document.documentElement.style.setProperty('--term-bg', params.bg);
+      document.documentElement.style.backgroundColor = params.bg;
+      if (document.body) {
+        document.body.style.backgroundColor = params.bg;
+      }
+    }
+    if (params.fg) {
+      theme.foreground = params.fg;
+      document.documentElement.style.setProperty('--term-fg', params.fg);
+    }
+    var dark = params.dark !== '0';
+    document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+    var meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) {
+      meta.setAttribute('content', dark ? 'dark' : 'light');
+    }
+    return theme;
   }
 
   function init() {
@@ -337,6 +422,7 @@
     }
 
     try {
+      var initialTheme = readInitialTheme();
       terminal = new Terminal({
       /* 等宽字体栈，保证列宽一致，便于估算行列数 */
       fontFamily: '"JetBrains Mono", "Roboto Mono", "DejaVu Sans Mono", "Menlo", "Noto Sans Mono", "Courier New", monospace',
@@ -349,29 +435,7 @@
       scrollback: 8000,
       convertEol: false,
       allowProposedApi: true,
-      theme: {
-        background: THEME_BACKGROUND,
-        foreground: THEME_FOREGROUND,
-        cursor: THEME_CURSOR,
-        cursorAccent: THEME_CURSOR_ACCENT,
-        selectionBackground: THEME_SELECTION,
-        black: '#1B1F27',
-        red: '#E86A6A',
-        green: '#63D68B',
-        yellow: '#E5B454',
-        blue: '#6CA8F1',
-        magenta: '#B88CF0',
-        cyan: '#54C7C3',
-        white: '#D5DAE1',
-        brightBlack: '#69717E',
-        brightRed: '#F58C8C',
-        brightGreen: '#86E6A7',
-        brightYellow: '#F2CB79',
-        brightBlue: '#8DBBF5',
-        brightMagenta: '#CDA8F5',
-        brightCyan: '#7DDAD6',
-        brightWhite: '#F5F7FA'
-      }
+      theme: initialTheme
     });
 
     terminal.open(container);
@@ -381,7 +445,6 @@
     var size = computeSize();
     applySize(size.cols, size.rows);
     bindResize();
-    bindFocus();
 
     /* 初始化阶段可能已有输出排队，这里统一冲刷一次 */
     flushOutput();
