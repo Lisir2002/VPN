@@ -3,10 +3,10 @@ package com.riolu.vpn.data
 import com.riolu.vpn.core.agent.AgentTool
 import com.riolu.vpn.core.agent.AgentTools
 import com.riolu.vpn.core.agent.MemoryAudit
-import com.riolu.vpn.core.agent.TodoList
 import com.riolu.vpn.core.agent.prompt.AgentPrompt
 import com.riolu.vpn.core.agent.prompt.AgentPromptBuilder
 import com.riolu.vpn.core.agent.prompt.AgentPromptContext
+import com.riolu.vpn.core.agent.prompt.AgentPromptFiles
 import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.AiModel
 import com.riolu.vpn.core.model.AiTurn
@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
 import java.util.TimeZone
@@ -314,17 +315,24 @@ class Repository(
      * 并按用户本轮消息做一次有时限的长期记忆预检索；任何容器读取失败都静默跳过，
      * 不阻塞正常对话。
      */
-    suspend fun buildAgentPrompt(model: String, userText: String): AgentPrompt {
+    suspend fun buildAgentPrompt(model: String, userText: String): AgentPrompt = withContext(Dispatchers.IO) {
         val toolNames = agentTools.map { it.spec.name }.toSet()
-        val workspaceRules = runCatching { readWorkspaceRulesForPrompt() }.getOrDefault("")
-        val todoSummary = if (toolNames.contains("todo")) {
-            runCatching { readTodoSummaryForPrompt() }.getOrDefault("")
+        val ready = linuxEnv.isReady()
+        val workDir = linuxEnv.workDir
+        // 工作区规则与任务清单直接读容器工作目录文件，不启动 proot，避免拖慢首包
+        val workspaceRules = if (ready) {
+            runCatching { AgentPromptFiles.readWorkspaceRules(workDir) }.getOrDefault("")
+        } else {
+            ""
+        }
+        val todoSummary = if (ready && toolNames.contains("todo")) {
+            runCatching { AgentPromptFiles.readTodoSummary(workDir) }.getOrDefault("")
         } else {
             ""
         }
         val query = userText.trim()
         val memories = if (query.isNotEmpty() && toolNames.any { it == "memory" || it == "workspace" }) {
-            withTimeoutOrNull(4000L) {
+            withTimeoutOrNull(1200L) {
                 runCatching { recallMemoriesForPrompt(query) }.getOrDefault(emptyList())
             } ?: emptyList()
         } else {
@@ -342,34 +350,12 @@ class Repository(
             memories = memories,
             extraBlocks = promptExtensionBlocks.toMap(),
         )
-        return agentPromptBuilder.build(context)
-    }
-
-    private suspend fun readWorkspaceRulesForPrompt(): String {
-        if (!linuxEnv.isReady()) return ""
-        val result = linuxEnv.run(
-            "if [ -f /root/.riolu/AGENTS.md ]; then head -c 6000 /root/.riolu/AGENTS.md; fi",
-            8_000L,
-        )
-        if (result.exitCode != 0) return ""
-        return result.output.trim().take(3000)
-    }
-
-    private suspend fun readTodoSummaryForPrompt(): String {
-        if (!linuxEnv.isReady()) return ""
-        val result = linuxEnv.run(
-            "if [ -f /root/.riolu/todo.json ]; then cat /root/.riolu/todo.json; fi",
-            8_000L,
-        )
-        if (result.exitCode != 0 || result.output.isBlank()) return ""
-        val (state, _) = TodoList.decode(result.output)
-        val items = state?.items.orEmpty()
-        if (items.isEmpty()) return ""
-        return TodoList.render(items, state?.explanation.orEmpty())
+        agentPromptBuilder.build(context)
     }
 
     private suspend fun recallMemoriesForPrompt(query: String): List<String> {
-        if (!linuxEnv.isReady()) return emptyList()
+        // 只在记忆库已经初始化时做预检索，不在发消息路径里触发耗时的首次安装
+        if (!linuxEnv.isReady() || !linuxEnv.isProvisioned()) return emptyList()
         val outcome = toolHost.memoryTool("search", "", query.take(500), -1L, 5, "", 0.0)
         if (outcome.isError) return emptyList()
         return outcome.output.lines().mapNotNull { line ->
