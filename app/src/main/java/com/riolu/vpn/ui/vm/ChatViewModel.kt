@@ -304,8 +304,9 @@ class ChatViewModel(
                 return@forEachIndexed
             }
 
+            val args = parseArguments(call.arguments)
             // 需要确认的工具先在时间线上挂起，等用户点头才动手
-            if (tool.needsApproval && tool.spec.name !in trustedTools) {
+            if (tool.requiresApproval(args) && tool.spec.name !in trustedTools) {
                 items[index] = items[index].copy(approval = ChatApproval.Pending)
                 publishOps(opsId, items)
                 val deferred = CompletableDeferred<Boolean>()
@@ -330,7 +331,6 @@ class ChatViewModel(
             }
 
             val started = System.currentTimeMillis()
-            val args = parseArguments(call.arguments)
             val outcome = try {
                 tool.run(args)
             } catch (cancelled: CancellationException) {

@@ -1,8 +1,12 @@
 package com.riolu.vpn.data
 
+import com.riolu.vpn.core.agent.MemoryVector
 import com.riolu.vpn.core.agent.ToolHost
 import com.riolu.vpn.core.agent.ToolOutcome
 import com.riolu.vpn.core.agent.UrlGuard
+import com.riolu.vpn.core.agent.WebSearchHit
+import com.riolu.vpn.core.agent.WebSearchParser
+import com.riolu.vpn.linux.ContainerProvision
 import com.riolu.vpn.linux.LinuxEnv
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -15,6 +19,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.net.InetAddress
+import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
@@ -55,6 +60,9 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
     /** 手动跟随重定向的回应码与次数上限 */
     private val redirectCodes = setOf(301, 302, 303, 307, 308)
     private val maxRedirects = 5
+
+    private val mobileUserAgent =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
     override suspend fun listContainerTools(): ToolOutcome {
         // 固定命令，不拼接任何外部输入：先列 busybox 自带 applet，再补 PATH 里的可执行文件
@@ -246,6 +254,302 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         }
         outcome
     }
+
+    override suspend fun apkTool(action: String, packages: String): ToolOutcome {
+        val verb = action.trim().lowercase()
+        val raw = packages.trim()
+        val tokens = if (raw.isEmpty()) emptyList() else raw.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val validName = Regex("^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+        val command: String
+        val timeout: Long
+        when (verb) {
+            "search" -> {
+                if (tokens.isEmpty()) return ToolOutcome("请在 packages 里填写要搜索的关键词，例如 curl 或 postgresql", true)
+                val bad = tokens.firstOrNull { !validName.matches(it) }
+                if (bad != null) return ToolOutcome("搜索关键词不合法：" + bad, true)
+                command = "apk search -q " + tokens.joinToString(" ")
+                timeout = 60_000L
+            }
+
+            "info" -> {
+                if (tokens.isEmpty()) return ToolOutcome("请在 packages 里填写要查看的包名", true)
+                val bad = tokens.firstOrNull { !validName.matches(it) }
+                if (bad != null) return ToolOutcome("包名不合法：" + bad, true)
+                command = "apk info -a " + tokens.joinToString(" ")
+                timeout = 60_000L
+            }
+
+            "list" -> {
+                command = if (tokens.isEmpty()) {
+                    "apk info -v"
+                } else {
+                    val bad = tokens.firstOrNull { !validName.matches(it) }
+                    if (bad != null) return ToolOutcome("包名不合法：" + bad, true)
+                    "apk info -e " + tokens.joinToString(" ")
+                }
+                timeout = 60_000L
+            }
+
+            "install" -> {
+                if (tokens.isEmpty()) return ToolOutcome("请在 packages 里填写要安装的包名，例如 curl 或 git", true)
+                val bad = tokens.firstOrNull { !validName.matches(it) }
+                if (bad != null) return ToolOutcome("包名不合法：" + bad, true)
+                command = "apk add --no-cache " + tokens.joinToString(" ")
+                timeout = 240_000L
+            }
+
+            "update" -> {
+                command = "apk update"
+                timeout = 120_000L
+            }
+
+            else -> return ToolOutcome("不支持的 action：" + action + "，可用 search / info / list / install / update", true)
+        }
+        val result = linux.run(command, timeout)
+        val body = result.output.trim().ifEmpty { "（没有输出）" }
+        val prefix = if (verb == "install" && result.exitCode == 0) {
+            "安装完成，可以重新执行刚才缺少命令的操作。\n"
+        } else {
+            ""
+        }
+        return ToolOutcome(
+            output = prefix + "退出码 " + result.exitCode + "\n" + body.take(outputLimit),
+            isError = result.exitCode != 0,
+        )
+    }
+
+    override suspend fun memoryTool(
+        action: String,
+        content: String,
+        query: String,
+        id: Long,
+        limit: Int,
+    ): ToolOutcome {
+        val verb = action.trim().lowercase()
+        if (!linux.isReady()) {
+            return ToolOutcome("本地 Linux 环境还没装好，请先在「我的 → Linux 环境」里下载安装。", true)
+        }
+        if (!linux.ensureProvisioned()) {
+            return ToolOutcome(
+                "容器记忆库还没准备好：" + (linux.provisionError() ?: "PostgreSQL 初始化未完成，请检查网络后重试。"),
+                true,
+            )
+        }
+        val count = limit.coerceIn(1, 20)
+        val sql: String
+        var tupleOnly = true
+        when (verb) {
+            "store" -> {
+                val text = content.replace("\u0000", "").trim()
+                if (text.isEmpty()) return ToolOutcome("store 需要提供 content（要记住的内容）", true)
+                if (text.length > 4000) return ToolOutcome("记忆内容过长（${text.length} 字），请压缩到 4000 字以内。", true)
+                sql = "INSERT INTO riolu_memories(content, embedding) VALUES (" +
+                    sqlLiteral(text) + ", '" + MemoryVector.literal(text) + "'::vector) RETURNING id;"
+            }
+
+            "search" -> {
+                val text = query.trim()
+                if (text.isEmpty()) return ToolOutcome("search 需要提供 query（要检索的问题或关键词）", true)
+                val vec = MemoryVector.literal(text)
+                sql = "SELECT id, round((1 - (embedding <=> '" + vec + "'::vector))::numeric, 3), " +
+                    "replace(replace(content, chr(10), ' '), chr(9), ' ') " +
+                    "FROM riolu_memories ORDER BY embedding <=> '" + vec + "'::vector LIMIT " + count + ";"
+            }
+
+            "recent" -> {
+                sql = "SELECT id, round(extract(epoch from created_at))::bigint, " +
+                    "replace(replace(content, chr(10), ' '), chr(9), ' ') " +
+                    "FROM riolu_memories ORDER BY id DESC LIMIT " + count + ";"
+            }
+
+            "delete" -> {
+                if (id <= 0L) return ToolOutcome("delete 需要提供有效的记忆编号 id", true)
+                sql = "DELETE FROM riolu_memories WHERE id = " + id + " RETURNING id;"
+            }
+
+            "status" -> {
+                sql = "SELECT count(*) FROM riolu_memories;"
+                tupleOnly = true
+            }
+
+            else -> return ToolOutcome("不支持的 action：" + action + "，可用 store / search / recent / status / delete", true)
+        }
+        val result = linux.runUnprivileged(ContainerProvision.queryScript(sql, tupleOnly), 60_000L)
+        if (result.exitCode != 0) {
+            val detail = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+            return ToolOutcome("记忆库操作失败：" + detail.take(1200), true)
+        }
+        val rows = result.output.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        return when (verb) {
+            "store" -> {
+                val newId = rows.lastOrNull() ?: return ToolOutcome("写入成功，但没有返回记忆编号", false)
+                ToolOutcome("已存入记忆 #" + newId + "（PostgreSQL 向量库已保存）")
+            }
+
+            "delete" -> {
+                if (rows.isEmpty()) ToolOutcome("没有找到编号为 " + id + " 的记忆，可能已被删除。", true)
+                else ToolOutcome("已删除记忆 #" + id)
+            }
+
+            "status" -> {
+                val total = rows.lastOrNull()?.toLongOrNull() ?: 0L
+                ToolOutcome("容器记忆库已连接：PostgreSQL + pgvector，当前共有 " + total + " 条记忆。")
+            }
+
+            "search" -> {
+                if (rows.isEmpty()) return ToolOutcome("记忆库里没有找到与「" + query.trim() + "」相关的记忆。")
+                val text = rows.map { line ->
+                    val parts = line.split('\t', limit = 3)
+                    if (parts.size >= 3) {
+                        "• [#" + parts[0] + " 相似度 " + parts[1] + "] " + parts[2]
+                    } else {
+                        "• " + line
+                    }
+                }.joinToString("\n")
+                ToolOutcome("找到 " + rows.size + " 条相关记忆：\n" + text.take(outputLimit))
+            }
+
+            else -> {
+                if (rows.isEmpty()) return ToolOutcome("记忆库还是空的，可以先调用 memory 的 store 保存内容。")
+                val text = rows.map { line ->
+                    val parts = line.split('\t', limit = 3)
+                    if (parts.size >= 3) {
+                        val minutes = (parts[1].toLongOrNull() ?: 0L) / 60L
+                        "[#" + parts[0] + " · " + minutes + " 分钟前] " + parts[2]
+                    } else {
+                        line
+                    }
+                }.joinToString("\n")
+                ToolOutcome("最近 " + rows.size + " 条记忆：\n" + text.take(outputLimit))
+            }
+        }
+    }
+
+    override suspend fun webSearch(query: String, engine: String, limit: Int): ToolOutcome {
+        val text = query.trim()
+        if (text.isEmpty()) return ToolOutcome("搜索关键词不能为空", true)
+        if (text.length > 200) return ToolOutcome("搜索关键词过长，请控制在 200 字以内", true)
+        val count = limit.coerceIn(1, 10)
+        val mode = engine.trim().lowercase()
+        return try {
+            when (mode) {
+                "github" -> {
+                    val url = "https://api.github.com/search/repositories?q=" + encode(text) +
+                        "&sort=stars&order=desc&per_page=" + count
+                    val json = fetchPublicText(
+                        url = url,
+                        headers = mapOf(
+                            "Accept" to "application/vnd.github+json",
+                            "User-Agent" to "RioluVPN",
+                        ),
+                    )
+                    val hits = WebSearchParser.parseGitHub(json, count)
+                    formatSearchHits("GitHub 开源搜索", text, hits)
+                }
+
+                "douyin" -> {
+                    val page = fetchPublicText(
+                        url = "https://www.douyin.com/search/" + encode(text),
+                        headers = mapOf("User-Agent" to mobileUserAgent, "Accept" to "text/html,application/xhtml+xml"),
+                    )
+                    val direct = WebSearchParser.parseDouyinHtml(page, count)
+                    if (direct.isNotEmpty()) {
+                        formatSearchHits("抖音搜索", text, direct)
+                    } else {
+                        val fallback = bingSearch("site:douyin.com " + text, count)
+                        if (fallback.isNotEmpty()) {
+                            ToolOutcome(
+                                "抖音网页端需要登录校验，未直接返回结果；以下是必应对抖音内容的站内检索：\n\n" +
+                                    formatHitsBody(fallback),
+                            )
+                        } else {
+                            ToolOutcome(
+                                "抖音网页端当前需要登录/风控校验，没有拿到搜索结果。可以改用 bing 搜索引擎搜索「" +
+                                    text + " 抖音」相关内容。",
+                                true,
+                            )
+                        }
+                    }
+                }
+
+                else -> {
+                    if (mode != "bing") {
+                        return ToolOutcome("不支持的 engine：" + engine + "，可用 bing / douyin / github", true)
+                    }
+                    val hits = bingSearch(text, count)
+                    formatSearchHits("必应搜索", text, hits)
+                }
+            }
+        } catch (error: Throwable) {
+            ToolOutcome("网页搜索失败：" + (error.message ?: "未知原因"), true)
+        }
+    }
+
+    private suspend fun bingSearch(query: String, limit: Int): List<WebSearchHit> {
+        val rss = fetchPublicText(
+            url = "https://www.bing.com/search?q=" + encode(query) + "&format=rss&count=" + limit +
+                "&setmkt=zh-CN&setlang=zh-CN",
+            headers = mapOf(
+                "User-Agent" to mobileUserAgent,
+                "Accept" to "application/rss+xml, application/xml, text/xml, */*",
+            ),
+        )
+        val fromRss = WebSearchParser.parseBingRss(rss, limit)
+        if (fromRss.isNotEmpty()) return fromRss
+        val html = fetchPublicText(
+            url = "https://www.bing.com/search?q=" + encode(query) + "&setlang=zh-hans",
+            headers = mapOf(
+                "User-Agent" to mobileUserAgent,
+                "Accept" to "text/html,application/xhtml+xml",
+            ),
+        )
+        return WebSearchParser.parseBingHtml(html, limit)
+    }
+
+    private fun formatSearchHits(engineLabel: String, query: String, hits: List<WebSearchHit>): ToolOutcome {
+        if (hits.isEmpty()) {
+            return ToolOutcome("在 " + engineLabel + " 没有找到「" + query + "」的相关结果，可以换个关键词再试。")
+        }
+        return ToolOutcome(engineLabel + "「" + query + "」共 " + hits.size + " 条结果：\n\n" + formatHitsBody(hits))
+    }
+
+    private fun formatHitsBody(hits: List<WebSearchHit>): String =
+        hits.mapIndexed { index, hit ->
+            (index + 1).toString() + ". " + hit.title + "\n   " + hit.url +
+                if (hit.snippet.isNotBlank()) "\n   " + hit.snippet else ""
+        }.joinToString("\n\n").take(outputLimit)
+
+    private suspend fun fetchPublicText(url: String, headers: Map<String, String>): String =
+        withContext(Dispatchers.IO) {
+            var current = url.toHttpUrlOrNull() ?: throw IllegalArgumentException("地址不合法")
+            if (!isAllowedTarget(current)) throw IllegalArgumentException("地址不在允许范围")
+            var hops = 0
+            var result: String? = null
+            while (result == null) {
+                val builder = Request.Builder().url(current).get()
+                headers.forEach { (name, value) -> builder.header(name, value) }
+                client.newCall(builder.build()).execute().use { response ->
+                    val location = response.header("Location")
+                    if (response.code in redirectCodes && !location.isNullOrBlank()) {
+                        if (hops >= maxRedirects) throw IllegalStateException("重定向次数过多")
+                        val next = current.resolve(location)
+                            ?: throw IllegalStateException("重定向地址无效")
+                        if (!isAllowedTarget(next)) throw IllegalStateException("重定向目标不在允许范围")
+                        current = next
+                        hops++
+                    } else if (!response.isSuccessful) {
+                        throw IllegalStateException("HTTP " + response.code)
+                    } else {
+                        result = response.peekBody(600_000L).string()
+                    }
+                }
+            }
+            result ?: ""
+        }
+
+    private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    private fun sqlLiteral(value: String): String = "'" + value.replace("'", "''") + "'"
 
     /** 地址必须是 http/https、主机不是本机域名，且所有解析结果都在公网范围 */
     private fun isAllowedTarget(url: HttpUrl): Boolean {

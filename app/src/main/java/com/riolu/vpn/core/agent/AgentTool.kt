@@ -18,8 +18,13 @@ data class AgentTool(
     val spec: AiToolSpec,
     val kind: ChatOpKind = ChatOpKind.Tool,
     val needsApproval: Boolean = false,
+    /** 按参数动态判断是否需要用户确认；为空时沿用 [needsApproval] */
+    val approvalCheck: ((JSONObject) -> Boolean)? = null,
     val run: suspend (JSONObject) -> ToolOutcome,
-)
+) {
+    /** 这次调用是否需要先经过用户确认 */
+    fun requiresApproval(args: JSONObject): Boolean = approvalCheck?.invoke(args) ?: needsApproval
+}
 
 /**
  * 工具执行需要的宿主能力。
@@ -47,16 +52,30 @@ interface ToolHost {
         body: String?,
         headers: Map<String, String>,
     ): ToolOutcome
+
+    /** 在容器里查询或安装 Alpine 软件包 */
+    suspend fun apkTool(action: String, packages: String): ToolOutcome
+
+    /** 读写容器内 PostgreSQL 向量记忆库 */
+    suspend fun memoryTool(
+        action: String,
+        content: String,
+        query: String,
+        id: Long,
+        limit: Int,
+    ): ToolOutcome
+
+    /** 用内置搜索引擎检索网页 */
+    suspend fun webSearch(query: String, engine: String, limit: Int): ToolOutcome
 }
 
 /**
  * 内置工具清单。
  *
- * 给模型五种能力：查看容器工具列表、跑命令、读文件、写文件、发请求。
- * 跑命令能改动设备上的东西，写文件会变更工作目录内容，发请求会向外部地址发送数据，
- * 这三类执行前必须让用户点头；查看工具列表与读取文件不改动任何状态，直接执行。
- * 文件读取支持工作目录内相对路径与容器内绝对路径，写入限定在工作目录内，
- * 发请求只允许访问公网 http/https 地址。
+ * 给模型八种能力：查看容器工具列表、跑命令、读文件、写文件、发请求、
+ * 安装容器软件包、读写容器内的向量记忆库、网页搜索。
+ * 跑命令、写文件、发请求、安装软件包和执行破坏性记忆操作前必须让用户点头；
+ * 查看工具列表、读取文件、搜索软件包、回忆记忆和网页搜索不改动状态，直接执行。
  */
 object AgentTools {
 
@@ -66,6 +85,9 @@ object AgentTools {
         readFile(host),
         writeFile(host),
         http(host),
+        apkTool(host),
+        memory(host),
+        webSearch(host),
     )
 
     private fun listTools(host: ToolHost) = AgentTool(
@@ -181,4 +203,134 @@ object AgentTools {
             )
         },
     )
+
+    private fun apkTool(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "apk_tool",
+            title = "安装容器软件包",
+            description = "在容器的 Alpine Linux 环境里查询或安装命令包。当执行命令提示 not found、" +
+                "缺少工具或需要新的系统组件时，先用 apk_tool 的 search 查包名，再用 install 安装，" +
+                "安装成功后重试原来的命令。action 支持 search / info / list / install / update；" +
+                "packages 填空格分隔的包名或搜索关键词，install 必须填写明确包名。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("description", "search 搜索包、info 查看包信息、list 列出已安装包、install 安装包、update 更新软件源索引"),
+                        )
+                        .put(
+                            "packages",
+                            JSONObject().put("type", "string")
+                                .put("description", "包名或搜索关键词；安装多个包用空格分隔，例如 curl git"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        approvalCheck = { args ->
+            val action = args.optString("action").trim().lowercase()
+            action == "install" || action == "update"
+        },
+        run = { args ->
+            host.apkTool(
+                action = args.optString("action"),
+                packages = args.optString("packages"),
+            )
+        },
+    )
+
+    private fun memory(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "memory",
+            title = "容器记忆库",
+            description = "连接容器内的 PostgreSQL 向量数据库，保存和检索跨对话的长期记忆。" +
+                "遇到用户偏好、重要事实、任务结论时用 store 写入；开始新任务或需要回忆以前内容时用 search 按语义检索；" +
+                "recent 查看最近记忆，status 查看记忆数量，delete 按 id 删除。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("description", "store 保存、search 语义检索、recent 最近记忆、status 状态、delete 删除"),
+                        )
+                        .put(
+                            "content",
+                            JSONObject().put("type", "string")
+                                .put("description", "store 时要保存的记忆内容，一句完整的话"),
+                        )
+                        .put(
+                            "query",
+                            JSONObject().put("type", "string")
+                                .put("description", "search 时的检索问题或关键词"),
+                        )
+                        .put(
+                            "id",
+                            JSONObject().put("type", "integer")
+                                .put("description", "delete 时要删除的记忆编号"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "返回条数，默认 5，范围 1-20"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        approvalCheck = { args -> args.optString("action").trim().lowercase() == "delete" },
+        run = { args ->
+            host.memoryTool(
+                action = args.optString("action"),
+                content = args.optString("content"),
+                query = args.optString("query"),
+                id = args.optLong("id", -1L),
+                limit = args.optInt("limit", 5),
+            )
+        },
+    )
+
+    private fun webSearch(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "web_search",
+            title = "网页搜索",
+            description = "联网搜索网页资料。engine 可选 bing（必应网页搜索，默认）、" +
+                "github（GitHub 开源仓库搜索，适合找代码与项目）、douyin（抖音内容搜索）。" +
+                "返回标题、链接和摘要，适合查最新资料、开源项目和短视频话题。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "query",
+                            JSONObject().put("type", "string")
+                                .put("description", "搜索关键词"),
+                        )
+                        .put(
+                            "engine",
+                            JSONObject().put("type", "string")
+                                .put("description", "搜索引擎：bing、github 或 douyin，默认 bing"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "返回结果条数，默认 5，范围 1-10"),
+                        ),
+                )
+                .put("required", JSONArray().put("query")),
+        ),
+        run = { args ->
+            host.webSearch(
+                query = args.optString("query"),
+                engine = args.optString("engine").ifBlank { "bing" },
+                limit = args.optInt("limit", 5),
+            )
+        },
+    )
+
 }

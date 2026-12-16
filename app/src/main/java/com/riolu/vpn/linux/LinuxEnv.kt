@@ -8,6 +8,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 /**
@@ -28,6 +30,10 @@ class LinuxEnv(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var installJob: Job? = null
+    private val provisionMutex = Mutex()
+
+    @Volatile
+    private var provisionError: String? = null
 
     val state: StateFlow<LinuxEnvState> = store.state
 
@@ -52,22 +58,77 @@ class LinuxEnv(private val context: Context) {
     fun install() {
         if (installJob?.isActive == true) return
         installJob = scope.launch {
-            store.install()
+            if (store.install()) {
+                // 容器装好后立刻预置 PostgreSQL 向量记忆库，不等到第一次调用再下载
+                ensureProvisioned()
+            }
         }
     }
+
+    /** 容器内是否已经预置 PostgreSQL 记忆库 */
+    fun isProvisioned(): Boolean =
+        store.isInstalled() && ContainerProvision.markerFile(store.rootfsDir).exists()
+
+    /** 上一次预置失败的原因，成功后清空 */
+    fun provisionError(): String? = provisionError
 
     /** 取消正在进行的安装，已下载的部分会保留 */
     fun cancelInstall() {
         installJob?.cancel()
     }
 
-    /** 必要时下载并解包环境 */
+    /** 必要时下载并解包环境，并确保 PostgreSQL 记忆库已经预置 */
     suspend fun ensureReady(): Boolean {
-        if (store.isInstalled()) {
+        val ready = if (store.isInstalled()) {
             store.prepareDirs()
-            return true
+            true
+        } else {
+            store.install()
         }
-        return store.install()
+        if (ready) ensureProvisioned()
+        return ready
+    }
+
+    /**
+     * 确保容器里带有 PostgreSQL 与 pgvector 并完成建库。
+     *
+     * 软件包安装需要 root 角色写入 rootfs；数据库初始化与后续查询以普通用户运行，
+     * 数据目录在 rootfs 的 /var/lib/riolu/pgdata，随容器持久保留。
+     */
+    suspend fun ensureProvisioned(): Boolean {
+        if (!store.isInstalled()) {
+            provisionError = "本地 Linux 环境还没装好"
+            return false
+        }
+        if (isProvisioned()) return true
+        return provisionMutex.withLock {
+            if (isProvisioned()) return@withLock true
+            store.prepareDirs()
+            RioluLogger.i("LinuxEnv", "开始预置容器 PostgreSQL 记忆库")
+            val packages = runInternal(
+                command = ContainerProvision.packageScript(context.applicationInfo.uid),
+                timeoutMs = 300_000L,
+                fakeRoot = true,
+            )
+            if (packages.exitCode != 0) {
+                provisionError = "安装 PostgreSQL 组件失败：" + packages.output.trim().take(600)
+                RioluLogger.w("LinuxEnv", "PostgreSQL 组件安装失败：${packages.output.take(800)}")
+                return@withLock false
+            }
+            val database = runInternal(
+                command = ContainerProvision.databaseInitScript(),
+                timeoutMs = 150_000L,
+                fakeRoot = false,
+            )
+            if (database.exitCode != 0 || !ContainerProvision.markerFile(store.rootfsDir).exists()) {
+                provisionError = "初始化 PostgreSQL 记忆库失败：" + database.output.trim().take(600)
+                RioluLogger.w("LinuxEnv", "PostgreSQL 记忆库初始化失败：${database.output.take(800)}")
+                return@withLock false
+            }
+            provisionError = null
+            RioluLogger.i("LinuxEnv", "容器 PostgreSQL 记忆库预置完成")
+            true
+        }
     }
 
     /**
@@ -76,13 +137,26 @@ class LinuxEnv(private val context: Context) {
      * 模型触发的命令不允许退回宿主进程执行：宿主进程用应用自己的 uid 运行，
      * 能读到应用私有数据，隔离服务不可用时宁可失败也不降低隔离级别。
      */
-    suspend fun run(command: String, timeoutMs: Long): RunResult {
+    suspend fun run(command: String, timeoutMs: Long): RunResult =
+        runInternal(command, timeoutMs, fakeRoot = true)
+
+    /** 以容器普通用户身份运行命令：不启用 fake root，供 PostgreSQL 这类拒绝 root 身份的程序使用 */
+    suspend fun runUnprivileged(command: String, timeoutMs: Long): RunResult =
+        runInternal(command, timeoutMs, fakeRoot = false)
+
+    private suspend fun runInternal(command: String, timeoutMs: Long, fakeRoot: Boolean): RunResult {
         if (!store.isInstalled()) {
             return RunResult("本地 Linux 环境还没装好，请先在「我的 → Linux 环境」里下载安装。", 127)
         }
         store.prepareDirs()
-        val session = open(listOf("/bin/sh", "-lc", command), 120, 40, capture = true, allowLocalFallback = false)
-            ?: return RunResult("隔离进程当前不可用，命令未执行（不会退回应用主进程运行）。", 126)
+        val session = open(
+            argv = listOf("/bin/sh", "-lc", command),
+            cols = 120,
+            rows = 40,
+            capture = true,
+            allowLocalFallback = false,
+            fakeRoot = fakeRoot,
+        ) ?: return RunResult("隔离进程当前不可用，命令未执行（不会退回应用主进程运行）。", 126)
         return try {
             session.waitFor(timeoutMs)
         } finally {
@@ -94,6 +168,8 @@ class LinuxEnv(private val context: Context) {
     suspend fun openInteractive(cols: Int, rows: Int): LinuxSession? {
         if (!store.isInstalled()) return null
         store.prepareDirs()
+        // 打开终端时顺便在后台完成记忆库预置
+        scope.launch { runCatching { ensureProvisioned() } }
         return open(listOf("/bin/sh", "-l"), cols, rows, capture = false, allowLocalFallback = true)
     }
 
@@ -104,6 +180,7 @@ class LinuxEnv(private val context: Context) {
         rows: Int,
         capture: Boolean,
         allowLocalFallback: Boolean,
+        fakeRoot: Boolean = true,
     ): LinuxSession? {
         // 宿主进程的工作目录先切到可写目录，guest 里的工作目录由 proot 的 -w 决定
         val hostCwd = store.workDir.absolutePath
@@ -120,7 +197,7 @@ class LinuxEnv(private val context: Context) {
                 writePaths = listOf(store.tmpDir.absolutePath, store.workDir.absolutePath),
             )
             if (allowed) {
-                val (prootArgv, env) = host.buildCommand(argv, bindProc = true)
+                val (prootArgv, env) = host.buildCommand(argv, bindProc = true, fakeRoot = fakeRoot)
                 val remote = client.open(prootArgv, env, hostCwd, cols, rows, capture)
                 if (remote != null) return remote
                 RioluLogger.w("LinuxEnv", "隔离服务未能打开会话，继续尝试可用模式")
