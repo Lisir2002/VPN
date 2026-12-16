@@ -397,7 +397,8 @@ private fun ThinkingBlock(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 44.dp)
+                // 标题行只留够点按的高度，展开后的气泡才能紧贴标题，不留一大段空白
+                .heightIn(min = 36.dp)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -440,10 +441,10 @@ private fun ThinkingBlock(
         }
         if (expanded) {
             if (thinking.text.isNotBlank()) {
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(2.dp))
                 ThinkingContent(text = thinking.text, streaming = streaming)
             } else if (streaming) {
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = "正在思考…",
                     style = thinkingTextStyle(),
@@ -459,11 +460,11 @@ private fun ThinkingBlock(
     }
 }
 
-/** 思考文字的排版：比正文小一号，颜色取次要色再淡一点，和正式回复区分开 */
+/** 思考文字的排版：比正文小两号，颜色取次要色再淡一点，和正式回复区分开 */
 @Composable
 private fun thinkingTextStyle(): TextStyle {
     val base = RioluType.body
-    return base.copy(fontSize = base.fontSize * 0.86f, lineHeight = base.lineHeight * 0.86f)
+    return base.copy(fontSize = base.fontSize * 0.80f, lineHeight = base.lineHeight * 0.80f)
 }
 
 /** 思考文字的颜色：介于次要文字与辅助文字之间，读起来不抢正文 */
