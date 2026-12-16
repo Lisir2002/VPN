@@ -35,7 +35,7 @@ import java.nio.charset.StandardCharsets
  * 终端渲染交给 xterm.js，页面就一个 WebView；
  * 输入输出都经隔离服务里的会话，与模型跑命令用的是同一套。
  */
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
 internal fun TerminalScreen(
     repo: Repository,
@@ -117,8 +117,7 @@ internal fun TerminalScreen(
  * 页面的输入通过 [onInput] 与 [onInputLine] 回到会话，
  * 会话的输出再通过 [write] 注入页面。
  */
-@SuppressLint("SetJavaScriptEnabled")
-private class TerminalBridge {
+internal class TerminalBridge {
 
     var web: WebView? = null
     var session: LinuxSession? = null

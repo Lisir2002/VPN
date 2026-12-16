@@ -62,8 +62,10 @@ static void close_inherited_fds(void) {
 /*
  * 子进程的准备工作：伪终端、控制终端、工作目录、环境变量、系统调用过滤，
  * 最后才 execve 目标程序。任何一步失败都直接退出，不给目标程序运行的机会。
+ *
+ * slave 是伪终端从设备的描述符，由父进程在 fork 之前打开后传下来。
  */
-static void run_child(const char *slave_path, const char *cwd,
+static void run_child(int slave, const char *cwd,
                       char *const argv[], char *const envp[]) {
     /*
      * 换成新会话：断开原来的控制终端，才能把伪终端设成自己的控制终端。
@@ -72,13 +74,6 @@ static void run_child(const char *slave_path, const char *cwd,
      */
     if (setsid() == -1) {
         setpgid(0, 0);
-    }
-
-    /* 从设备必须在会话建好之后再打开 */
-    int slave = open(slave_path, O_RDWR | O_NOCTTY);
-    if (slave < 0) {
-        report_child_failure("无法打开伪终端从设备\n");
-        _exit(127);
     }
 
     /* 把伪终端设成控制终端，终端产生的信号（Ctrl-C 之类）才会送到子进程 */
@@ -230,8 +225,12 @@ Java_com_riolu_vpn_linux_NativeExec_spawn(JNIEnv *env, jobject thiz,
     }
 
     /*
-     * 从端先打开一次，确认伪终端配对正常。
-     * 与其 fork 之后让子进程带着半残的环境退出，不如在这里直接失败。
+     * 从设备在 fork 之前打开：
+     * 一是确认伪终端配对正常，免得子进程带着半残的环境退出；
+     * 二是让从设备从头到尾都有人持有。
+     * 从设备要是被打开过又全部关掉，内核会把主端挂断（hangup），
+     * 之后读主端拿到的是 EIO；子进程还没打开从设备的那一小会儿里，
+     * 应用会把这个状态误判成"终端流结束了"。
      */
     int slave = open(slave_path, O_RDWR | O_NOCTTY);
     if (slave < 0) {
@@ -266,12 +265,11 @@ Java_com_riolu_vpn_linux_NativeExec_spawn(JNIEnv *env, jobject thiz,
          * 否则主端在子进程里也开着，子进程退出后应用读不到结束标记。
          */
         close(master);
-        close(slave);
-        run_child(slave_path, cwd_path, argv, envp);
+        run_child(slave, cwd_path, argv, envp);
         _exit(127);
     }
 
-    /* 父进程只保留主端 */
+    /* 父进程只保留主端：从设备由子进程接着用 */
     close(slave);
     free_string_array(argv);
     free_string_array(envp);
