@@ -34,6 +34,7 @@ import com.riolu.vpn.core.model.ConversationContextSummary
 import com.riolu.vpn.core.model.activeAiChat
 import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.data.Repository
+import com.riolu.vpn.linux.WorkspaceContext
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.AiChatEvent
 import kotlinx.coroutines.CancellationException
@@ -45,6 +46,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.UUID
 
@@ -80,6 +82,9 @@ class ChatViewModel(
 ) : ViewModel() {
 
     private val builtIn: Boolean = repo.isBuiltInConversation(conversationId)
+
+    /** 当前对话所属项目工作区，生成与工具执行始终绑定它，不随界面切换标签而改变 */
+    private val workspaceId: String = repo.conversationWorkspaceId(conversationId)
 
     private val _uiState = MutableStateFlow(
         ChatUiState(messages = repo.conversationMessages(conversationId)),
@@ -193,7 +198,9 @@ class ChatViewModel(
             var stopped = false
             var failure: String? = null
             try {
-                runRounds(active.provider, active.model, history)
+                withContext(WorkspaceContext(workspaceId)) {
+                    runRounds(active.provider, active.model, history)
+                }
             } catch (error: CancellationException) {
                 stopped = true
             } catch (error: Throwable) {
@@ -255,7 +262,7 @@ class ChatViewModel(
         val callHistory = mutableMapOf<String, CallHistory>()
         val lastUserText = initialHistory.lastOrNull { it.role == ChatRole.User }?.text.orEmpty()
         val promptStarted = System.currentTimeMillis()
-        val agentPrompt = runCatching { repo.buildAgentPrompt(model, lastUserText) }.getOrElse { error ->
+        val agentPrompt = runCatching { repo.buildAgentPrompt(model, lastUserText, workspaceId) }.getOrElse { error ->
             RioluLogger.w(TOOL_LOG_TAG, "构建提示词失败，退回内置规则：" + (error.message ?: "未知原因"))
             AgentPromptBuilder().build(
                 AgentPromptContext(
@@ -875,6 +882,7 @@ class ChatViewModel(
                             userText = userText,
                             assistantText = assistantText,
                             recentContext = buildMemoryAuditContext(messages, userId),
+                            workspaceId = workspaceId,
                         )
                     }
                 }

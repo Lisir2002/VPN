@@ -7,6 +7,7 @@ import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.core.model.ConversationContextSummary
 import com.riolu.vpn.core.model.DemoConversation
+import com.riolu.vpn.core.model.WorkspaceDefaults
 import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.SecretStore
@@ -22,7 +23,11 @@ import java.util.UUID
  * 内置演示对话硬编码在 [DemoConversation] 里，始终排在列表最前，不落盘、
  * 不能重命名、置顶、删除或拖动；普通对话删除时会把它的消息一起删掉。
  */
-class ConversationRepository(context: Context, private val store: SecretStore) {
+class ConversationRepository(
+    context: Context,
+    private val store: SecretStore,
+    private val workspaces: WorkspaceRepository,
+) {
 
     /** 旧版本明文保存的对话数据，首次读取时迁移进加密存储并清掉明文 */
     private val legacyListPrefs = context.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
@@ -31,15 +36,40 @@ class ConversationRepository(context: Context, private val store: SecretStore) {
         .filterNot { it.builtIn || it.id == DemoConversation.ID }
     private var stored = loaded
 
-    /** 当前列表：内置演示对话永远在最前，其余按置顶分组与手动顺序排好 */
-    val conversations = MutableStateFlow(withBuiltIn(loaded))
+    /** 当前工作区下的对话列表：默认工作区带内置演示对话，其余按置顶分组与手动顺序排好 */
+    val conversations = MutableStateFlow(visibleOf(loaded))
 
     init {
         val raw = ConversationCodec.decode(readEncrypted(KEY_LIST, legacyListPrefs))
-        if (raw.size != stored.size) {
+        val migrated = raw.any { it.workspaceId != WorkspaceDefaults.DEFAULT_ID } || raw.size != stored.size
+        if (migrated) {
             store.put(KEY_LIST, ConversationCodec.encode(stored))
         }
         migrateLegacyMessages()
+        refreshVisible()
+    }
+
+    /** 切换工作区标签后刷新可见对话列表 */
+    fun onWorkspaceChanged() {
+        refreshVisible()
+    }
+
+    private fun activeWorkspaceId(): String =
+        workspaces.activeWorkspaceId.value.ifBlank { WorkspaceDefaults.DEFAULT_ID }
+
+    private fun visibleOf(list: List<AgentConversation>): List<AgentConversation> {
+        val active = activeWorkspaceId()
+        val visible = list.filter { it.workspaceId == active }
+        val ordered = ConversationCodec.sort(visible)
+        return if (active == WorkspaceDefaults.DEFAULT_ID) {
+            listOf(DemoConversation.conversation) + ordered
+        } else {
+            ordered
+        }
+    }
+
+    private fun refreshVisible() {
+        conversations.value = visibleOf(stored)
     }
 
     /** 先读加密存储；没有时把旧明文迁移过来并清理 */
@@ -63,29 +93,31 @@ class ConversationRepository(context: Context, private val store: SecretStore) {
         legacyMessagePrefs.edit().clear().apply()
     }
 
-    private fun withBuiltIn(list: List<AgentConversation>): List<AgentConversation> =
-        listOf(DemoConversation.conversation) + ConversationCodec.sort(list)
-
     fun isBuiltIn(id: String): Boolean = id == DemoConversation.ID
+
+    fun workspaceIdOf(id: String): String =
+        stored.firstOrNull { it.id == id }?.workspaceId ?: activeWorkspaceId()
 
     fun create(title: String? = null): AgentConversation {
         val name = title?.trim().orEmpty().ifBlank { ConversationCodec.DEFAULT_TITLE }
-        val current = conversations.value
+        val workspaceId = activeWorkspaceId()
+        val order = topOrder(stored.filter { it.workspaceId == workspaceId }, pinned = false)
         val item = AgentConversation(
             id = UUID.randomUUID().toString(),
             title = name,
             updatedAt = System.currentTimeMillis(),
-            order = topOrder(current, pinned = false),
+            order = order,
+            workspaceId = workspaceId,
         )
-        persist(listOf(item) + current)
-        RioluLogger.i(TAG, "新建对话：$name")
+        persist(listOf(item) + stored)
+        RioluLogger.i(TAG, "新建对话：$name（工作区 $workspaceId）")
         return item
     }
 
     fun rename(id: String, title: String) {
         if (isBuiltIn(id)) return
         val name = title.trim().ifBlank { ConversationCodec.DEFAULT_TITLE }
-        val current = conversations.value
+        val current = stored
         if (current.none { it.id == id }) return
         persist(current.map { if (it.id == id) it.copy(title = name) else it })
         RioluLogger.i(TAG, "重命名对话：$name")
@@ -94,10 +126,13 @@ class ConversationRepository(context: Context, private val store: SecretStore) {
     /** 置顶与取消置顶：切到目标分组后放到该组最上面 */
     fun togglePin(id: String) {
         if (isBuiltIn(id)) return
-        val current = conversations.value
+        val current = stored
         val target = current.firstOrNull { it.id == id } ?: return
         val pinned = !target.pinned
-        val order = topOrder(current.filterNot { it.id == id }, pinned)
+        val order = topOrder(
+            current.filter { it.workspaceId == target.workspaceId && it.id != id },
+            pinned,
+        )
         persist(
             current.map {
                 if (it.id == id) it.copy(pinned = pinned, order = order) else it
@@ -108,7 +143,7 @@ class ConversationRepository(context: Context, private val store: SecretStore) {
 
     fun delete(id: String) {
         if (isBuiltIn(id)) return
-        val current = conversations.value
+        val current = stored
         val target = current.firstOrNull { it.id == id } ?: return
         persist(current.filterNot { it.id == id })
         store.remove(messageKey(id))
@@ -121,7 +156,7 @@ class ConversationRepository(context: Context, private val store: SecretStore) {
         if (orderedIds.isEmpty()) return
         val ids = orderedIds.filterNot { it == DemoConversation.ID }
         if (ids.isEmpty()) return
-        persist(ConversationCodec.reorder(conversations.value, ids))
+        persist(ConversationCodec.reorder(stored, ids))
         RioluLogger.i(TAG, "调整对话顺序：${ids.size} 条")
     }
 
@@ -138,7 +173,7 @@ class ConversationRepository(context: Context, private val store: SecretStore) {
         if (isBuiltIn(id)) return
         store.put(messageKey(id), ChatCodec.encode(messages))
         val preview = previewOf(messages)
-        val current = conversations.value
+        val current = stored
         if (current.none { it.id == id }) return
         persist(
             current.map {
@@ -236,10 +271,22 @@ class ConversationRepository(context: Context, private val store: SecretStore) {
         return min - 1L
     }
 
+    /** 删除某个工作区的全部对话与消息，工作区本身被删除时调用 */
+    fun deleteByWorkspace(workspaceId: String) {
+        val removed = stored.filter { it.workspaceId == workspaceId }
+        if (removed.isEmpty()) return
+        removed.forEach { item ->
+            store.remove(messageKey(item.id))
+            store.remove(summaryKey(item.id))
+        }
+        persist(stored.filterNot { it.workspaceId == workspaceId })
+        RioluLogger.i(TAG, "删除工作区对话：${removed.size} 条")
+    }
+
     private fun persist(list: List<AgentConversation>) {
         val users = list.filterNot { it.builtIn || it.id == DemoConversation.ID }
         stored = users
-        conversations.value = withBuiltIn(users)
+        refreshVisible()
         store.put(KEY_LIST, ConversationCodec.encode(users))
     }
 

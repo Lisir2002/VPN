@@ -228,6 +228,7 @@ private object RuntimeContributor : PromptContributor {
         val time = format.format(Date(context.nowMillis))
         return "当前时间：" + time + "（" + context.timeZone.id + "）\n" +
             "运行模型：" + context.model.ifBlank { "未知" } + "\n" +
+            (context.workspaceName.trim().takeIf { it.isNotEmpty() }?.let { "当前项目：" + it + "\n" } ?: "") +
             "工作目录：" + context.workspacePath + "\n" +
             "可用工具：" + context.toolNames.size + " 个"
     }

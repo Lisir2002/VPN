@@ -2,6 +2,7 @@ package com.riolu.vpn.linux
 
 import android.content.Context
 import android.net.ConnectivityManager
+import com.riolu.vpn.core.model.WorkspaceDefaults
 import com.riolu.vpn.log.RioluLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -9,6 +10,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -42,8 +45,24 @@ class LinuxEnv(private val context: Context) {
 
     val state: StateFlow<LinuxEnvState> = store.state
 
-    /** 模型的读写工作目录，也是终端里 /root 对应的目录 */
-    val workDir: File get() = store.workDir
+    /** 当前选中的项目工作区，终端等没有显式指定工作区的入口默认使用它 */
+    @Volatile
+    var activeWorkspaceId: String = WorkspaceDefaults.DEFAULT_ID
+        private set
+
+    fun setActiveWorkspace(workspaceId: String) {
+        activeWorkspaceId = workspaceId.ifBlank { WorkspaceDefaults.DEFAULT_ID }
+    }
+
+    /** 某个项目的工作目录，也是容器里 /root 对应的宿主目录；不传时取当前选中的工作区 */
+    fun workDir(workspaceId: String = activeWorkspaceId): File = store.workspaceRoot(workspaceId)
+
+    /** 兼容旧调用：当前工作区在宿主侧对应的目录 */
+    val workDir: File get() = store.workspaceRoot(activeWorkspaceId)
+
+    /** 读取协程绑定的工作区；后台没有绑定时回落到当前选中的工作区 */
+    private suspend fun currentWorkspaceId(): String =
+        currentCoroutineContext()[WorkspaceContext]?.workspaceId ?: activeWorkspaceId
 
     /** rootfs 的版本号，展示用 */
     fun rootfsVersion(): String = store.rootfsVersion()
@@ -189,7 +208,9 @@ class LinuxEnv(private val context: Context) {
         if (!store.isInstalled()) {
             return RunResult("本地 Linux 环境还没装好，请先在「我的 → Linux 环境」里下载安装。", 127)
         }
+        val workspaceId = currentWorkspaceId()
         store.prepareDirs()
+        store.prepareWorkspaceDirs(workspaceId)
         prepareContainerDns()
         val session = open(
             argv = listOf("/bin/sh", "-lc", command),
@@ -198,6 +219,7 @@ class LinuxEnv(private val context: Context) {
             capture = true,
             allowLocalFallback = false,
             fakeRoot = fakeRoot,
+            workspaceId = workspaceId,
         ) ?: return RunResult("隔离进程当前不可用，命令未执行（不会退回应用主进程运行）。", 126)
         return try {
             session.waitFor(timeoutMs)
@@ -238,7 +260,9 @@ class LinuxEnv(private val context: Context) {
      */
     suspend fun openCommand(command: String, capture: Boolean = false): LinuxSession? {
         if (!store.isInstalled()) return null
+        val workspaceId = currentWorkspaceId()
         store.prepareDirs()
+        store.prepareWorkspaceDirs(workspaceId)
         prepareContainerDns()
         return open(
             argv = listOf("/bin/sh", "-lc", command),
@@ -247,17 +271,19 @@ class LinuxEnv(private val context: Context) {
             capture = capture,
             allowLocalFallback = false,
             fakeRoot = true,
+            workspaceId = workspaceId,
         )
     }
 
     /** 开一个交互会话，供终端页使用；隔离不可用时允许退回宿主进程并标明降级 */
-    suspend fun openInteractive(cols: Int, rows: Int): LinuxSession? {
+    suspend fun openInteractive(cols: Int, rows: Int, workspaceId: String = activeWorkspaceId): LinuxSession? {
         if (!store.isInstalled()) return null
         store.prepareDirs()
+        store.prepareWorkspaceDirs(workspaceId)
         prepareContainerDns()
         // 打开终端时顺便在后台完成记忆库预置
         scope.launch { runCatching { ensureProvisioned() } }
-        return open(listOf("/bin/sh", "-l"), cols, rows, capture = false, allowLocalFallback = true)
+        return open(listOf("/bin/sh", "-l"), cols, rows, capture = false, allowLocalFallback = true, workspaceId = workspaceId)
     }
 
     /** 开一个会话执行命令 */
@@ -268,9 +294,14 @@ class LinuxEnv(private val context: Context) {
         capture: Boolean,
         allowLocalFallback: Boolean,
         fakeRoot: Boolean = true,
+        workspaceId: String? = null,
     ): LinuxSession? {
+        val resolvedWorkspaceId = workspaceId ?: currentWorkspaceId()
         // 宿主进程的工作目录先切到可写目录，guest 里的工作目录由 proot 的 -w 决定
-        val hostCwd = store.workDir.absolutePath
+        val workDir = store.workspaceRoot(resolvedWorkspaceId)
+        val tmpDir = store.workspaceTmp(resolvedWorkspaceId)
+        store.prepareWorkspaceDirs(resolvedWorkspaceId)
+        val hostCwd = workDir.absolutePath
         // 优先跑在隔离进程里，但先确认隔离进程拿得到 rootfs 与运行时库
         if (client.ensureBound()) {
             val nativeDir = context.applicationInfo.nativeLibraryDir
@@ -283,10 +314,10 @@ class LinuxEnv(private val context: Context) {
             }
             val allowed = client.canAccess(
                 readPaths = readPaths,
-                writePaths = listOf(store.tmpDir.absolutePath, store.workDir.absolutePath),
+                writePaths = listOf(tmpDir.absolutePath, workDir.absolutePath),
             )
             if (allowed) {
-                val (prootArgv, env) = host.buildCommand(argv, bindProc = true, fakeRoot = fakeRoot)
+                val (prootArgv, env) = host.buildCommand(argv, bindProc = true, fakeRoot = fakeRoot, workspaceId = resolvedWorkspaceId)
                 val remote = client.open(prootArgv, env, hostCwd, cols, rows, capture)
                 if (remote != null) return remote
                 RioluLogger.w("LinuxEnv", "隔离服务未能打开会话，继续尝试可用模式")
@@ -294,8 +325,8 @@ class LinuxEnv(private val context: Context) {
                 RioluLogger.w(
                     "LinuxEnv",
                     "隔离服务无法访问环境文件：rootfs=" + store.rootfsDir.absolutePath +
-                        "，nativeDir=" + nativeDir + "，tmp=" + store.tmpDir.absolutePath +
-                        "，work=" + store.workDir.absolutePath,
+                        "，nativeDir=" + nativeDir + "，tmp=" + tmpDir.absolutePath +
+                        "，work=" + workDir.absolutePath,
                 )
             }
         } else {
@@ -305,7 +336,7 @@ class LinuxEnv(private val context: Context) {
         // 终端页等用户主动操作的会话才允许降级；宿主进程里只绑 /dev，不暴露宿主 /proc
         val id = "local-" + System.currentTimeMillis()
         val session = LinuxSession(id, local, LinuxSession.MODE_LOCAL, capture)
-        val opened = local.open(id, argv, hostCwd, cols, rows) { event -> session.deliver(event) }
+        val opened = local.open(id, argv, hostCwd, cols, rows, resolvedWorkspaceId) { event -> session.deliver(event) }
         return if (opened) session else null
     }
 
