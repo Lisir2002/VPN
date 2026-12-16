@@ -35,10 +35,31 @@
       background-color: #0A0B0D;
     }
 
-    /* xterm 自带的视口背景是纯黑，这里覆盖为深色主题的背景色 */
+    /* 终端渲染层：深色底、细滚动条、关闭长按菜单的默认高亮 */
+    #terminal .xterm {
+      padding: 8px 2px 4px 6px;
+      box-sizing: border-box;
+      height: 100%;
+    }
+
     .xterm .xterm-viewport {
-      background-color: #0A0B0D;
+      background-color: #0A0B0D !important;
       -webkit-overflow-scrolling: touch;
+      scrollbar-width: thin;
+      scrollbar-color: #2A303A transparent;
+    }
+
+    .xterm .xterm-viewport::-webkit-scrollbar {
+      width: 3px;
+    }
+
+    .xterm .xterm-viewport::-webkit-scrollbar-thumb {
+      background: #2A303A;
+      border-radius: 3px;
+    }
+
+    .xterm .xterm-screen {
+      -webkit-tap-highlight-color: transparent;
     }
 
     .xterm .composition-view {

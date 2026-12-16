@@ -1,6 +1,7 @@
 package com.riolu.vpn.linux
 
 import android.content.Context
+import com.riolu.vpn.log.RioluLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -122,7 +123,17 @@ class LinuxEnv(private val context: Context) {
                 val (prootArgv, env) = host.buildCommand(argv, bindProc = true)
                 val remote = client.open(prootArgv, env, hostCwd, cols, rows, capture)
                 if (remote != null) return remote
+                RioluLogger.w("LinuxEnv", "隔离服务未能打开会话，继续尝试可用模式")
+            } else {
+                RioluLogger.w(
+                    "LinuxEnv",
+                    "隔离服务无法访问环境文件：rootfs=" + store.rootfsDir.absolutePath +
+                        "，nativeDir=" + nativeDir + "，tmp=" + store.tmpDir.absolutePath +
+                        "，work=" + store.workDir.absolutePath,
+                )
             }
+        } else {
+            RioluLogger.w("LinuxEnv", "隔离服务未连接")
         }
         if (!allowLocalFallback) return null
         // 终端页等用户主动操作的会话才允许降级；宿主进程里只绑 /dev，不暴露宿主 /proc

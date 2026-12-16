@@ -1,5 +1,6 @@
 package com.riolu.vpn.ui.vm
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -323,7 +324,11 @@ class ChatViewModel(
             val started = System.currentTimeMillis()
             val args = parseArguments(call.arguments)
             val outcome = runCatching { tool.run(args) }.getOrElse { error ->
+                Log.w(TOOL_LOG_TAG, "工具 " + call.name + " 执行异常", error)
                 ToolOutcome("工具执行失败：" + (error.message ?: "未知原因"), true)
+            }
+            if (outcome.isError) {
+                Log.w(TOOL_LOG_TAG, "工具 " + call.name + " 返回失败：" + outcome.output.take(500))
             }
             items[index] = items[index].copy(
                 state = if (outcome.isError) ChatOpState.Failed else ChatOpState.Done,
@@ -342,6 +347,7 @@ class ChatViewModel(
 
     /** 操作项上显示的那一行摘要 */
     private fun opDetail(tool: AgentTool?, call: AiToolCall): String {
+        if (tool?.spec?.name == "list_tools") return "列出容器内可用工具"
         val args = parseArguments(call.arguments)
         val command = args.optString("command")
         if (command.isNotBlank()) return command
@@ -499,6 +505,8 @@ class ChatViewModel(
     }
 
     companion object {
+        private const val TOOL_LOG_TAG = "RioluAgent"
+
         /** 一轮回答里最多允许模型来回调用工具的次数 */
         private const val MAX_ROUNDS = 8
 

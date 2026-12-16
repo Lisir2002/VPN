@@ -56,6 +56,27 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
     private val redirectCodes = setOf(301, 302, 303, 307, 308)
     private val maxRedirects = 5
 
+    override suspend fun listContainerTools(): ToolOutcome {
+        // 固定命令，不拼接任何外部输入：先列 busybox 自带 applet，再补 PATH 里的可执行文件
+        val command = "{ busybox --list 2>/dev/null; " +
+            "for d in /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin; do " +
+            "[ -d \"\$d\" ] && for f in \"\$d\"/*; do " +
+            "[ -x \"\$f\" ] && [ ! -d \"\$f\" ] && basename \"\$f\"; " +
+            "done; done; } | sort -u"
+        val result = linux.run(command, 20_000L)
+        val names = result.output.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.contains(' ') && !it.startsWith("\"") }
+            .distinct()
+            .sorted()
+        if (names.isEmpty()) {
+            val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+            return ToolOutcome("获取容器工具列表失败：" + reason, true)
+        }
+        val text = "容器内可用工具（" + names.size + " 个）：\n" + names.joinToString("  ")
+        return ToolOutcome(text.take(outputLimit))
+    }
+
     override suspend fun runShell(command: String): ToolOutcome {
         val result = linux.run(command, 120_000L)
         val body = result.output.trim().ifEmpty { "（没有输出）" }
@@ -65,12 +86,59 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         )
     }
 
-    override fun readFile(path: String): ToolOutcome {
-        val file = resolve(path) ?: return ToolOutcome("路径不合法：" + path, true)
-        if (!file.exists()) return ToolOutcome("文件不存在：" + path, true)
-        if (file.isDirectory) return ToolOutcome("这是一个目录，不能直接读取：" + path, true)
-        val text = runCatching { file.readText() }.getOrElse { return ToolOutcome("读取失败：" + path, true) }
-        return ToolOutcome(text.take(outputLimit))
+    override suspend fun readFile(path: String): ToolOutcome {
+        val cleaned = path.trim()
+        if (cleaned.isEmpty()) return ToolOutcome("路径不能为空", true)
+        val local = resolve(cleaned)
+        if (local != null) {
+            if (!local.exists()) return ToolOutcome("文件不存在：" + cleaned, true)
+            if (local.isDirectory) return ToolOutcome("这是一个目录，不能直接读取：" + cleaned, true)
+            val text = runCatching { readTextLimited(local) }
+                .getOrElse { return ToolOutcome("读取失败：" + cleaned + "（" + (it.message ?: "未知原因") + "）", true) }
+            return ToolOutcome(text.take(outputLimit))
+        }
+        // 沙箱里的绝对路径（/etc/os-release、/proc/cpuinfo 等）交给隔离环境读取，
+        // 与终端看到的是同一个 rootfs，也不会碰到应用私有目录。
+        if (cleaned.startsWith("/")) return readInGuest(cleaned)
+        val root = linux.workDir.canonicalFile
+        return when {
+            cleaned == "." || cleaned == "./" || cleaned == root.path || File(root, cleaned).canonicalFile == root ->
+                ToolOutcome("这是一个目录，不能直接读取：" + cleaned, true)
+
+            cleaned.contains("..") ->
+                ToolOutcome("路径不合法：" + cleaned + "。工作目录内的文件请传相对路径，沙箱系统文件请传以 / 开头的绝对路径。", true)
+
+            else -> ToolOutcome("路径不合法：" + cleaned, true)
+        }
+    }
+
+    /** 在隔离环境里读取沙箱文件，路径按单引号转义，避免被 shell 当成命令 */
+    private suspend fun readInGuest(path: String): ToolOutcome {
+        if (path.any { it == '\u0000' || it == '\n' || it == '\r' }) {
+            return ToolOutcome("路径包含非法字符：" + path, true)
+        }
+        val quoted = "'" + path.replace("'", "'\\''") + "'"
+        val result = linux.run("cat -- " + quoted + " 2>&1", 15_000L)
+        if (result.exitCode != 0) {
+            val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+            return ToolOutcome("读取失败：" + path + "\n" + reason.take(600), true)
+        }
+        return ToolOutcome(result.output.take(outputLimit))
+    }
+
+    /** 最多读 32KB，避免模型要求读取大文件时把内存撑爆 */
+    private fun readTextLimited(file: File): String {
+        val maxBytes = 32 * 1024
+        val buffer = ByteArray(maxBytes)
+        var total = 0
+        file.inputStream().use { input ->
+            while (total < maxBytes) {
+                val read = input.read(buffer, total, maxBytes - total)
+                if (read <= 0) break
+                total += read
+            }
+        }
+        return String(buffer, 0, total, Charsets.UTF_8)
     }
 
     override fun writeFile(path: String, content: String): ToolOutcome {

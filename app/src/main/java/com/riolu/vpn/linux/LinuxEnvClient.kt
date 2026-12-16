@@ -7,6 +7,7 @@ import android.content.ServiceConnection
 import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
+import com.riolu.vpn.log.RioluLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -20,9 +21,12 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class LinuxEnvClient(private val context: Context) : SessionTransport {
 
+    @Volatile
     private var binder: IBinder? = null
     private var connected = CompletableDeferred<IBinder>()
+    @Volatile
     private var binding = false
+    private val lock = Any()
     private val counter = AtomicLong(0L)
     private val sessions = ConcurrentHashMap<String, LinuxSession>()
 
@@ -61,29 +65,42 @@ class LinuxEnvClient(private val context: Context) : SessionTransport {
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            // 服务进程被回收后旧 binder 已失效，下一次调用需要重新绑定
             binder = null
+            binding = false
         }
     }
 
     /** 绑定隔离服务；返回 false 表示连不上 */
     suspend fun ensureBound(timeoutMs: Long = 3_000L): Boolean {
-        binder?.let { return true }
-        connected = CompletableDeferred()
-        if (!binding) {
-            binding = true
-            val intent = Intent(context, LinuxEnvService::class.java)
-            val ok = runCatching {
-                context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
-            }.getOrDefault(false)
-            if (!ok) {
-                binding = false
-                return false
+        binder?.takeIf { it.isBinderAlive }?.let { return true }
+        val waiter: CompletableDeferred<IBinder>
+        synchronized(lock) {
+            binder = null
+            if (!binding) {
+                connected = CompletableDeferred()
+                binding = true
+                val intent = Intent(context, LinuxEnvService::class.java)
+                val ok = runCatching {
+                    context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+                }.getOrDefault(false)
+                if (!ok) {
+                    binding = false
+                    RioluLogger.w("LinuxEnvClient", "绑定隔离服务失败：系统拒绝 bindService")
+                    return false
+                }
             }
+            waiter = connected
         }
-        val service = withTimeoutOrNull(timeoutMs) { connected.await() }
+        val service = withTimeoutOrNull(timeoutMs) { waiter.await() }
         if (service == null) {
-            runCatching { context.unbindService(connection) }
-            binding = false
+            synchronized(lock) {
+                if (binding) {
+                    runCatching { context.unbindService(connection) }
+                    binding = false
+                }
+            }
+            RioluLogger.w("LinuxEnvClient", "绑定隔离服务超时")
             return false
         }
         binder = service
@@ -109,6 +126,7 @@ class LinuxEnvClient(private val context: Context) : SessionTransport {
             reply.setDataPosition(0)
             reply.readInt() == 1
         } catch (error: Throwable) {
+            RioluLogger.w("LinuxEnvClient", "隔离服务探测异常", error)
             false
         } finally {
             data.recycle()
