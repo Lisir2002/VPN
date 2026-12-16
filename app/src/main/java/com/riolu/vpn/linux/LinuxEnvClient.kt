@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicLong
  * 绑定隔离进程里的 [LinuxEnvService]，把命令送进去、把输出收回来。
  * 会话本身跑在隔离进程里，主进程只拿到输入输出。
  */
-class LinuxEnvClient(private val context: Context) {
+class LinuxEnvClient(private val context: Context) : SessionTransport {
 
     private var binder: IBinder? = null
     private var connected = CompletableDeferred<IBinder>()
@@ -125,7 +125,7 @@ class LinuxEnvClient(private val context: Context) {
     }
 
     /** 往会话里写输入 */
-    fun write(id: String, data: ByteArray) {
+    override fun write(id: String, data: ByteArray) {
         val service = binder ?: return
         val parcel = Parcel.obtain()
         try {
@@ -140,7 +140,7 @@ class LinuxEnvClient(private val context: Context) {
     }
 
     /** 改终端尺寸 */
-    fun resize(id: String, cols: Int, rows: Int) {
+    override fun resize(id: String, cols: Int, rows: Int) {
         val service = binder ?: return
         val parcel = Parcel.obtain()
         try {
@@ -156,7 +156,7 @@ class LinuxEnvClient(private val context: Context) {
     }
 
     /** 关掉会话 */
-    fun close(id: String) {
+    override fun close(id: String) {
         val service = binder ?: return
         val parcel = Parcel.obtain()
         try {

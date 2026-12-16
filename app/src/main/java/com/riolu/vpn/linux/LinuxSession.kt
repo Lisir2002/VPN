@@ -26,7 +26,9 @@ sealed interface LinuxEvent {
  */
 class LinuxSession internal constructor(
     val id: String,
-    private val client: LinuxEnvClient,
+    private val transport: SessionTransport,
+    /** 这个会话跑在哪里：隔离进程还是宿主进程 */
+    val mode: String = MODE_ISOLATED,
 ) {
 
     private val _events = MutableSharedFlow<LinuxEvent>(extraBufferCapacity = 512)
@@ -37,17 +39,17 @@ class LinuxSession internal constructor(
 
     /** 往会话里写一段输入 */
     fun write(data: ByteArray) {
-        client.write(id, data)
+        transport.write(id, data)
     }
 
     /** 改终端尺寸 */
     fun resize(cols: Int, rows: Int) {
-        client.resize(id, cols, rows)
+        transport.resize(id, cols, rows)
     }
 
     /** 关掉会话 */
     fun close() {
-        client.close(id)
+        transport.close(id)
     }
 
     /** 内部：把服务推来的事件分发出去 */
@@ -80,9 +82,17 @@ class LinuxSession internal constructor(
     suspend fun waitFor(timeoutMs: Long): RunResult {
         val code = withTimeoutOrNull(timeoutMs) { finished.await() }
         if (code == null) {
-            client.close(id)
+            transport.close(id)
         }
         val text = synchronized(collected) { collected.toString() }
         return RunResult(text, code ?: -1)
+    }
+
+    companion object {
+        /** 跑在隔离进程里的会话 */
+        const val MODE_ISOLATED = "isolated"
+
+        /** 退回宿主进程执行的会话 */
+        const val MODE_LOCAL = "local"
     }
 }

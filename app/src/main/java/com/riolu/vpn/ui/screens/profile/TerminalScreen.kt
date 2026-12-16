@@ -44,6 +44,7 @@ internal fun TerminalScreen(
     val t = LocalTokens.current
     val bridge = remember { TerminalBridge() }
     var status by remember { mutableStateOf("正在连接本地环境…") }
+    var mode by remember { mutableStateOf("") }
     var session by remember { mutableStateOf<LinuxSession?>(null) }
 
     LaunchedEffect(Unit) {
@@ -59,6 +60,7 @@ internal fun TerminalScreen(
         }
         session = opened
         bridge.session = opened
+        mode = if (opened.mode == LinuxSession.MODE_ISOLATED) "隔离进程" else "宿主进程（隔离降级）"
         status = ""
         opened.events.collect { event ->
             when (event) {
@@ -74,7 +76,7 @@ internal fun TerminalScreen(
             .fillMaxSize()
             .background(Color(0xFF0A0B0D)),
     ) {
-        RioluTopBar(title = "终端", onBack = onBack)
+        RioluTopBar(title = "终端", subtitle = mode.ifBlank { null }, onBack = onBack)
         if (status.isNotEmpty()) {
             Text(
                 text = status,

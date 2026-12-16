@@ -8,13 +8,15 @@ import java.io.File
  * 本地 Linux 环境的门面。
  *
  * 对外只给两件事：把环境准备好，以及在里面开一个会话。
- * 进程本身跑在隔离服务里，这里只负责组装命令与调度。
+ * 正常情况下进程跑在隔离服务里；隔离服务连不上时退回宿主进程执行，
+ * 功能不缺但隔离降级，界面上会标出当前模式。
  */
 class LinuxEnv(private val context: Context) {
 
     private val store = LinuxEnvStore(context)
     private val client = LinuxEnvClient(context)
     private val host = LinuxEnvHost(context, store)
+    private val local = LocalSessionHost(context, store)
 
     val state: StateFlow<LinuxEnvState> = store.state
 
@@ -40,7 +42,7 @@ class LinuxEnv(private val context: Context) {
         }
         store.prepareDirs()
         val session = open(listOf("/bin/sh", "-lc", command), "/root", 120, 40)
-            ?: return RunResult("无法启动本地环境：隔离服务没有连上。", 126)
+            ?: return RunResult("无法启动本地环境：既连不上隔离服务，也起不了本地进程。", 126)
         return session.waitFor(timeoutMs)
     }
 
@@ -52,10 +54,23 @@ class LinuxEnv(private val context: Context) {
     }
 
     /** 开一个会话执行命令 */
-    private suspend fun open(argv: List<String>, cwd: String, cols: Int, rows: Int): LinuxSession? {
-        if (!client.ensureBound()) return null
-        val (prootArgv, env) = host.buildCommand(argv)
-        return client.open(prootArgv, env, cwd, cols, rows)
+    private suspend fun open(
+        argv: List<String>,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+    ): LinuxSession? {
+        // 优先跑在隔离进程里
+        if (client.ensureBound()) {
+            val (prootArgv, env) = host.buildCommand(argv)
+            val remote = client.open(prootArgv, env, cwd, cols, rows)
+            if (remote != null) return remote
+        }
+        // 连不上隔离服务就退回宿主进程执行，功能不缺，隔离降级
+        val id = "local-" + System.currentTimeMillis()
+        val session = LinuxSession(id, local, LinuxSession.MODE_LOCAL)
+        val opened = local.open(id, argv, cwd, cols, rows) { event -> session.deliver(event) }
+        return if (opened) session else null
     }
 
     /** 关闭隔离服务 */
