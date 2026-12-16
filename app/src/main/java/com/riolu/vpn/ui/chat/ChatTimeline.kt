@@ -37,15 +37,16 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.riolu.vpn.core.model.ChatBlock
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatOp
@@ -442,23 +443,40 @@ private fun ThinkingBlock(
                 Spacer(modifier = Modifier.height(4.dp))
                 ThinkingContent(text = thinking.text, streaming = streaming)
             } else if (streaming) {
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = "正在思考…",
-                    style = RioluType.captionLarge,
-                    color = t.textTertiary,
-                    modifier = Modifier.padding(bottom = 6.dp),
+                    style = thinkingTextStyle(),
+                    color = thinkingTextColor(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(t.bgFill)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                 )
             }
         }
     }
 }
 
+/** 思考文字的排版：比正文小一号，颜色取次要色再淡一点，和正式回复区分开 */
+@Composable
+private fun thinkingTextStyle(): TextStyle {
+    val base = RioluType.body
+    return base.copy(fontSize = base.fontSize * 0.92f, lineHeight = base.lineHeight * 0.92f)
+}
+
+/** 思考文字的颜色：介于次要文字与辅助文字之间，读起来不抢正文 */
+@Composable
+private fun thinkingTextColor(): Color =
+    lerp(LocalTokens.current.textSecondary, LocalTokens.current.textTertiary, 0.7f)
+
 /** 思考正文：高度最多 7 行，可滚动；流式时自动跟随底部，上滑后 5 秒无操作恢复跟随 */
 @Composable
 private fun ThinkingContent(text: String, streaming: Boolean) {
     val t = LocalTokens.current
     val density = LocalDensity.current
-    val style = RioluType.body.copy(lineHeight = 24.sp)
+    val style = thinkingTextStyle()
     val maxHeight = with(density) { style.lineHeight.toDp() } * 7
     val scroll = rememberScrollState()
     var follow by remember { mutableStateOf(streaming) }
@@ -496,14 +514,23 @@ private fun ThinkingContent(text: String, streaming: Boolean) {
         }
     }
 
+    // 思考正文单独一层浅底，和正式回复在视觉上分开
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(max = maxHeight)
-            .then(observeTouch)
-            .verticalScroll(scroll),
+            .clip(RoundedCornerShape(12.dp))
+            .background(t.bgFill)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
-        Text(text = text, style = style, color = t.textSecondary)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxHeight)
+                .then(observeTouch)
+                .verticalScroll(scroll),
+        ) {
+            Text(text = text, style = style, color = thinkingTextColor())
+        }
     }
 }
 
@@ -669,7 +696,22 @@ private fun FinalSegment(
     val t = LocalTokens.current
     val thinking = segment.thinking
     val thinkStreaming = streaming && segment.reply == null
+    val hasReply = segment.reply != null
     val replyText = segment.reply?.text.orEmpty()
+
+    // 思考结束（正文开始输出）与生成完成时都自动收起一次思考过程：
+    // 之前手动展开过也收回，想看再点开，不把一个摊开的思考块留在正式回复上面
+    var hadReply by remember { mutableStateOf(hasReply) }
+    var wasStreaming by remember { mutableStateOf(streaming) }
+    LaunchedEffect(hasReply, streaming) {
+        val replyStarted = hasReply && !hadReply
+        val finished = wasStreaming && !streaming && hasReply
+        if (replyStarted || finished) {
+            toggles["think_" + segment.id] = false
+        }
+        hadReply = hasReply
+        wasStreaming = streaming
+    }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         if (thinking != null && (thinking.text.isNotBlank() || thinkStreaming)) {
