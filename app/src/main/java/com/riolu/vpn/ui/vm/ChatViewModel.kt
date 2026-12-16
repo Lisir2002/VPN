@@ -515,6 +515,41 @@ class ChatViewModel(
             val focus = args.optString("focus").trim()
             return if (focus.isNotEmpty()) "压缩上下文 · " + focus else "压缩更早的对话上下文"
         }
+        when (tool?.spec?.name) {
+            "job" -> {
+                val action = args.optString("action").trim()
+                val id = args.optString("id").trim()
+                return when (action) {
+                    "start" -> args.optString("command").trim().ifEmpty { "启动后台任务" }
+                    "status" -> "查看任务状态" + if (id.isNotEmpty()) " · $id" else ""
+                    "logs" -> "查看任务日志" + if (id.isNotEmpty()) " · $id" else ""
+                    "stop" -> "停止后台任务" + if (id.isNotEmpty()) " · $id" else ""
+                    "list" -> "列出后台任务"
+                    else -> "后台任务"
+                }
+            }
+            "checkpoint" -> {
+                val action = args.optString("action").trim()
+                val id = args.optString("id").trim()
+                val note = args.optString("note").trim()
+                return when (action) {
+                    "create" -> "创建工作区检查点" + if (note.isNotEmpty()) " · $note" else ""
+                    "list" -> "列出工作区检查点"
+                    "diff" -> "对比检查点" + if (id.isNotEmpty()) " · $id" else ""
+                    "restore" -> "恢复检查点" + if (id.isNotEmpty()) " · $id" else ""
+                    else -> "工作区检查点"
+                }
+            }
+            "todo" -> {
+                val action = args.optString("action").trim()
+                val explanation = args.optString("explanation").trim()
+                return if (action == "write") {
+                    "更新任务清单" + if (explanation.isNotEmpty()) " · $explanation" else ""
+                } else {
+                    "读取任务清单"
+                }
+            }
+        }
         val command = args.optString("command")
         if (command.isNotBlank()) return command
         val path = args.optString("path")

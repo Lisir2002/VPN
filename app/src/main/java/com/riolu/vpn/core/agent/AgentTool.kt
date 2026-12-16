@@ -144,6 +144,21 @@ interface ToolHost {
         site: String = "",
         fetchTop: Int = 3,
     ): ToolOutcome
+
+    /** 管理容器内后台任务：启动、查看状态、增量读取日志、停止与列出 */
+    suspend fun jobTool(
+        action: String,
+        command: String,
+        id: String,
+        offset: Long,
+        lines: Int,
+    ): ToolOutcome
+
+    /** 工作目录检查点：创建快照、列出、对比与恢复 */
+    suspend fun checkpointTool(action: String, id: String, note: String): ToolOutcome
+
+    /** 任务清单：读取或整表写入持久化清单 */
+    suspend fun todoTool(action: String, items: List<TodoItem>, explanation: String): ToolOutcome
 }
 
 /**
@@ -180,6 +195,9 @@ object AgentTools {
         webSearch(host),
         webFetch(host),
         searchAndFetch(host),
+        job(host),
+        checkpoint(host),
+        todo(host),
         contextCompress(),
     )
 
@@ -995,6 +1013,181 @@ object AgentTools {
                 site = args.optString("site"),
                 fetchTop = args.optInt("fetch_top", 3),
             )
+        },
+    )
+
+    private fun job(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "job",
+            title = "后台任务",
+            description = "管理容器内长时间运行的命令，不阻塞当前对话。" +
+                "action=start 传 command 启动后台任务并立即返回任务编号；" +
+                "action=status 查看某个任务状态与最近输出；action=list 列出全部任务；" +
+                "action=logs 读取任务输出，传 offset（上次返回的 next_offset）只取新增内容，不传 offset 返回最近若干行；" +
+                "action=stop 结束任务。构建、下载、长测试、启动服务等耗时命令优先用这个工具，短命令仍用 shell。" +
+                "任务在容器内运行，完整输出保存在容器 /root/.riolu/jobs/<任务编号>.log；" +
+                "任务只随当前应用进程存活，应用被杀后任务会停止。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("start").put("status").put("logs").put("stop").put("list"))
+                                .put("description", "要执行的操作：start、status、logs、stop、list"),
+                        )
+                        .put(
+                            "command",
+                            JSONObject().put("type", "string")
+                                .put("description", "action=start 时要执行的 shell 命令"),
+                        )
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "任务编号，status、logs、stop 时必填，例如 job-1"),
+                        )
+                        .put(
+                            "offset",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，action=logs 时上次返回的 next_offset；传了只返回之后的新增输出"),
+                        )
+                        .put(
+                            "lines",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，action=logs 未传 offset 时返回最近多少行，默认 120，范围 1-500"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        approvalCheck = { args -> args.optString("action").trim().lowercase() == "start" },
+        run = { args ->
+            val action = args.optString("action").trim().lowercase()
+            val offset = if (args.has("offset") && !args.isNull("offset")) args.optLong("offset", -1L) else -1L
+            host.jobTool(
+                action = action,
+                command = args.optString("command"),
+                id = args.optString("id").trim(),
+                offset = offset,
+                lines = args.optInt("lines", 120),
+            )
+        },
+    )
+
+    private fun checkpoint(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "checkpoint",
+            title = "工作区快照",
+            description = "给容器工作目录 /root 做检查点和恢复。" +
+                "action=create 创建快照，可传 note 写说明；action=list 列出已有快照；" +
+                "action=diff 传 id 对比快照与当前工作目录；" +
+                "action=restore 传 id 把整个工作目录恢复到该快照，恢复前会自动把当前状态另存为一份安全检查点，" +
+                "后台任务正在运行时拒绝恢复。批量修改或运行有风险的命令前建议先 create，改坏了用 restore。" +
+                "快照覆盖文件增删改和目录变化，不包含 .riolu、.riolu-checkpoints、.cache 运行数据，" +
+                "也不包含容器外或远程系统的状态；最多保留最近 20 个。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("create").put("list").put("diff").put("restore"))
+                                .put("description", "要执行的操作：create、list、diff、restore"),
+                        )
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "检查点编号，diff 和 restore 时必填，例如 cp-20261217-034501"),
+                        )
+                        .put(
+                            "note",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，action=create 时的说明，最多 120 字"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        approvalCheck = { args -> args.optString("action").trim().lowercase() == "restore" },
+        run = { args ->
+            host.checkpointTool(
+                action = args.optString("action").trim().lowercase(),
+                id = args.optString("id").trim(),
+                note = args.optString("note"),
+            )
+        },
+    )
+
+    private fun todo(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "todo",
+            title = "任务清单",
+            description = "维护当前任务的清单，跨轮次和上下文压缩后仍然保留，保存在容器 /root/.riolu/todo.json。" +
+                "action=write 用 items 整表替换清单：每项包含 content 和 status，" +
+                "status 只能是 pending、in_progress、completed、cancelled，同一时间最多一项 in_progress，" +
+                "最多 20 项；action=read 读取当前清单。" +
+                "多步骤任务开始时先写清单，完成一步立刻更新状态，不要攒到最后一起改；" +
+                "上下文被压缩或隔了很久继续任务前，先用 action=read 恢复进度。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("read").put("write"))
+                                .put("description", "要执行的操作：read 读取，write 整表写入"),
+                        )
+                        .put(
+                            "items",
+                            JSONObject().put("type", "array")
+                                .put("description", "action=write 时的完整任务清单")
+                                .put(
+                                    "items",
+                                    JSONObject().put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject()
+                                                .put("content", JSONObject().put("type", "string").put("description", "任务内容，单行，最多 200 字"))
+                                                .put(
+                                                    "status",
+                                                    JSONObject().put("type", "string")
+                                                        .put("enum", JSONArray().put("pending").put("in_progress").put("completed").put("cancelled"))
+                                                        .put("description", "任务状态"),
+                                                ),
+                                        )
+                                        .put("required", JSONArray().put("content").put("status")),
+                                ),
+                        )
+                        .put(
+                            "explanation",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，action=write 时说明本次调整计划的原因"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        run = { args ->
+            val action = args.optString("action").trim().lowercase()
+            when (action) {
+                "read" -> host.todoTool("read", emptyList(), "")
+                "write" -> {
+                    val (items, error) = TodoList.parseItems(args.optJSONArray("items"))
+                    if (items == null) {
+                        ToolOutcome(error ?: "items 不合法", true)
+                    } else {
+                        host.todoTool(
+                            "write",
+                            items,
+                            args.optString("explanation").trim().take(TodoList.MAX_EXPLANATION_CHARS),
+                        )
+                    }
+                }
+                else -> ToolOutcome("action 只能是 read 或 write。", true)
+            }
         },
     )
 

@@ -108,6 +108,9 @@ class ContainerToolsTest {
             override suspend fun webSearch(query: String, engine: String, limit: Int, site: String, fetchTop: Int) = ToolOutcome("")
             override suspend fun webFetch(url: String, query: String, offset: Int, maxChars: Int) = ToolOutcome("")
             override suspend fun searchAndFetch(query: String, engine: String, limit: Int, site: String, fetchTop: Int) = ToolOutcome("")
+            override suspend fun jobTool(action: String, command: String, id: String, offset: Long, lines: Int) = ToolOutcome("")
+            override suspend fun checkpointTool(action: String, id: String, note: String) = ToolOutcome("")
+            override suspend fun todoTool(action: String, items: List<TodoItem>, explanation: String) = ToolOutcome("")
         }
         val tools = AgentTools.registry(host).associateBy { it.spec.name }
         val fileTools = listOf(
@@ -162,6 +165,26 @@ class ContainerToolsTest {
             assertTrue("search_and_fetch 缺少参数 $key", searchFetchProps.has(key))
         }
         assertFalse(searchFetch.requiresApproval(JSONObject()))
+        val job = tools["job"]!!
+        val jobProps = job.spec.parameters.getJSONObject("properties")
+        listOf("action", "command", "id", "offset", "lines").forEach { key ->
+            assertTrue("job 缺少参数 $key", jobProps.has(key))
+        }
+        assertTrue("job start 需要审批", job.requiresApproval(JSONObject("{\"action\":\"start\"}")))
+        assertFalse("job logs 不应需要审批", job.requiresApproval(JSONObject("{\"action\":\"logs\"}")))
+        val checkpoint = tools["checkpoint"]!!
+        val checkpointProps = checkpoint.spec.parameters.getJSONObject("properties")
+        listOf("action", "id", "note").forEach { key ->
+            assertTrue("checkpoint 缺少参数 $key", checkpointProps.has(key))
+        }
+        assertTrue("checkpoint restore 需要审批", checkpoint.requiresApproval(JSONObject("{\"action\":\"restore\"}")))
+        assertFalse("checkpoint create 不应需要审批", checkpoint.requiresApproval(JSONObject("{\"action\":\"create\"}")))
+        val todo = tools["todo"]!!
+        val todoProps = todo.spec.parameters.getJSONObject("properties")
+        listOf("action", "items", "explanation").forEach { key ->
+            assertTrue("todo 缺少参数 $key", todoProps.has(key))
+        }
+        assertFalse("todo 不应需要审批", todo.requiresApproval(JSONObject("{\"action\":\"write\"}")))
     }
 
     @Test
