@@ -29,6 +29,8 @@ import com.riolu.vpn.ui.components.RioluInfoRow
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
+import com.riolu.vpn.ui.theme.dangerColor
+import com.riolu.vpn.ui.theme.successColor
 
 /**
  * Linux 环境页。
