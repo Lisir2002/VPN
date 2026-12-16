@@ -159,6 +159,19 @@ interface ToolHost {
 
     /** 任务清单：读取或整表写入持久化清单 */
     suspend fun todoTool(action: String, items: List<TodoItem>, explanation: String): ToolOutcome
+
+    /** 工作区：查看工作区状态与长期记忆，并回滚到历史检查点 */
+    suspend fun workspaceTool(action: String, id: String, query: String, limit: Int): ToolOutcome
+
+    /** 文件差异：对比检查点快照与当前文件，或对比两个当前文件 */
+    suspend fun diffFile(
+        path: String,
+        other: String,
+        checkpoint: String,
+        context: Int,
+        offset: Int,
+        maxLines: Int,
+    ): ToolOutcome
 }
 
 /**
@@ -198,6 +211,9 @@ object AgentTools {
         job(host),
         checkpoint(host),
         todo(host),
+        workspace(host),
+        diffFile(host),
+        askUser(host),
         contextCompress(),
     )
 
@@ -1189,6 +1205,167 @@ object AgentTools {
                 else -> ToolOutcome("action 只能是 read 或 write。", true)
             }
         },
+    )
+
+    private fun workspace(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "workspace",
+            title = "工作区",
+            description = "检查工作区状态、长期记忆，并回滚到历史检查点。" +
+                "action=status 查看工作区文件概况、任务清单、最近检查点和记忆库状态；" +
+                "action=memory 查看长期记忆，传 query 做语义检索，不传查看最近记忆，用 limit 控制条数；" +
+                "action=rollback 回滚到检查点，id 省略时回滚到最近一个检查点；" +
+                "回滚前会自动把当前状态另存为安全检查点，后台任务运行时拒绝回滚。" +
+                "开始任务前可用 status 了解现状，不确定以前做过什么用 memory 查，改坏了用 rollback 恢复。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("status").put("memory").put("rollback"))
+                                .put("description", "要执行的操作：status、memory、rollback"),
+                        )
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，action=rollback 时的检查点编号，例如 cp-20261217-034501；省略则用最近一个检查点"),
+                        )
+                        .put(
+                            "query",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，action=memory 时的检索问题或关键词；不传则列出最近记忆"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，action=memory 时返回条数，默认 5，范围 1-20"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        approvalCheck = { args -> args.optString("action").trim().lowercase() == "rollback" },
+        run = { args ->
+            host.workspaceTool(
+                action = args.optString("action").trim().lowercase(),
+                id = args.optString("id").trim(),
+                query = args.optString("query"),
+                limit = args.optInt("limit", 5),
+            )
+        },
+    )
+
+    private fun diffFile(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "diff_file",
+            title = "文件差异",
+            description = "查看文件改了什么，返回标准统一 diff（--- 旧版本 / +++ 新版本 / @@ 行号区段）。" +
+                "path 指定工作区文件；传 checkpoint（省略则用最近检查点）对比该文件在检查点快照与当前内容的差异；" +
+                "传 other 对比工作区内另一个当前文件；other 和 checkpoint 只能选一个。" +
+                "context 控制差异前后保留的上下文行数（默认 3，范围 0-10）；内容较长时用 offset 继续读取后面的行。" +
+                "只读操作，不会修改文件；对比整个工作区可用 checkpoint 的 diff。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "path",
+                            JSONObject().put("type", "string")
+                                .put("description", "要比较的工作区文件，相对 /root，例如 src/Main.kt"),
+                        )
+                        .put(
+                            "other",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，工作区里的另一个当前文件，与 path 对比"),
+                        )
+                        .put(
+                            "checkpoint",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，检查点编号；不传且未传 other 时使用最近一个检查点"),
+                        )
+                        .put(
+                            "context",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，差异前后显示的上下文行数，默认 3，范围 0-10"),
+                        )
+                        .put(
+                            "offset",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，从差异输出的第多少行开始读取，默认 0；用于继续读取被截断的差异"),
+                        )
+                        .put(
+                            "max_lines",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，本次最多返回多少行差异，默认 120，范围 20-400"),
+                        ),
+                )
+                .put("required", JSONArray().put("path")),
+        ),
+        run = { args ->
+            host.diffFile(
+                path = args.optString("path").trim(),
+                other = args.optString("other").trim(),
+                checkpoint = args.optString("checkpoint").trim(),
+                context = args.optInt("context", 3),
+                offset = args.optInt("offset", 0),
+                maxLines = args.optInt("max_lines", 120),
+            )
+        },
+    )
+
+    private fun askUser(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "ask_user",
+            title = "询问用户",
+            description = "当任务存在无法从文件或环境确认、且答案会明显影响下一步的选择时，暂停流程向用户展示结构化问题并等待回答。" +
+                "一次最多 4 个问题；每个问题建议给 2-4 个互斥选项，label 简短、description 写清取舍，有推荐选项时放在第一个；" +
+                "也可以不传 options 让用户自由填写，用户始终可以填写自定义回答。" +
+                "只问真正需要用户决定的事，不要问能从工作区直接查到的事实，也不要用它代替工具审批；收到回答后按回答继续，不要重复确认。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "questions",
+                            JSONObject().put("type", "array")
+                                .put("description", "要问用户的问题，1-4 个")
+                                .put(
+                                    "items",
+                                    JSONObject().put("type", "object")
+                                        .put(
+                                            "properties",
+                                            JSONObject()
+                                                .put("question", JSONObject().put("type", "string").put("description", "完整的问题文本，最多 400 字"))
+                                                .put("header", JSONObject().put("type", "string").put("description", "可选，简短标签，最多 20 字"))
+                                                .put(
+                                                    "options",
+                                                    JSONObject().put("type", "array")
+                                                        .put("description", "可选，2-4 个互斥选项；不传则让用户自由填写")
+                                                        .put(
+                                                            "items",
+                                                            JSONObject().put("type", "object")
+                                                                .put(
+                                                                    "properties",
+                                                                    JSONObject()
+                                                                        .put("label", JSONObject().put("type", "string").put("description", "选项短标签，最多 40 字"))
+                                                                        .put("description", JSONObject().put("type", "string").put("description", "选项说明与取舍，最多 160 字")),
+                                                                )
+                                                                .put("required", JSONArray().put("label")),
+                                                        ),
+                                                )
+                                                .put("multiSelect", JSONObject().put("type", "boolean").put("description", "可选，是否允许多选，默认 false")),
+                                        )
+                                        .put("required", JSONArray().put("question")),
+                                ),
+                        ),
+                )
+                .put("required", JSONArray().put("questions")),
+        ),
+        run = { ToolOutcome("ask_user 只能在聊天会话中调用。", true) },
     )
 
     private fun contextCompress() = AgentTool(

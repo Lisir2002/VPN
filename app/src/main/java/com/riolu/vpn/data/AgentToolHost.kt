@@ -9,6 +9,8 @@ import android.webkit.MimeTypeMap
 import com.riolu.vpn.core.agent.CheckpointInfo
 import com.riolu.vpn.core.agent.Checkpoints
 import com.riolu.vpn.core.agent.ContainerFiles
+import com.riolu.vpn.core.agent.FileDiff
+import com.riolu.vpn.core.agent.FileDiffResult
 import com.riolu.vpn.core.agent.JobLogBuffer
 import com.riolu.vpn.core.agent.TodoItem
 import com.riolu.vpn.core.agent.TodoList
@@ -1850,6 +1852,206 @@ class AgentToolHost(
             }
 
             else -> ToolOutcome("action 只能是 read 或 write。", true)
+        }
+    }
+
+    override suspend fun workspaceTool(action: String, id: String, query: String, limit: Int): ToolOutcome {
+        return when (action.trim().lowercase(Locale.ROOT)) {
+            "status" -> workspaceStatus()
+            "memory" -> {
+                val count = limit.coerceIn(1, 20)
+                val text = query.trim()
+                if (text.isEmpty()) {
+                    memoryTool("recent", "", "", -1L, count, "", 0.0)
+                } else {
+                    memoryTool("search", "", text, -1L, count, "", 0.0)
+                }
+            }
+            "rollback" -> {
+                val requested = id.trim()
+                val key = if (requested.isEmpty()) {
+                    latestCheckpoint()?.id
+                        ?: return ToolOutcome("还没有检查点，无法回滚。需要保护现场时先调用 checkpoint(action=create)。", true)
+                } else {
+                    if (!Checkpoints.validId(requested)) return ToolOutcome("检查点编号不合法：$requested", true)
+                    requested
+                }
+                val outcome = restoreCheckpoint(key)
+                if (outcome.isError) outcome else ToolOutcome("工作区已回滚：\n" + outcome.output)
+            }
+            else -> ToolOutcome("action 只能是 status、memory、rollback。", true)
+        }
+    }
+
+    private suspend fun workspaceStatus(): ToolOutcome {
+        val statCmd = "cd /root || exit 2; " +
+            "files=\$(find . -type f ! -path './.riolu-checkpoints/*' ! -path './.riolu/*' ! -path './.cache/*' 2>/dev/null | wc -l | tr -d ' '); " +
+            "size=\$(du -sk . 2>/dev/null | cut -f1 | tr -d ' '); " +
+            "echo '__RIOLU_WS_STAT__|'\$files'|'\$size; " +
+            "ls -1A . 2>/dev/null | grep -v -E '^\\.(riolu|riolu-checkpoints|cache)\$' | head -20"
+        val stat = linux.run(statCmd, 30_000L)
+        if (stat.exitCode != 0) {
+            return ToolOutcome("读取工作区状态失败：" + stat.output.trim().ifEmpty { "退出码 " + stat.exitCode }.take(600), true)
+        }
+        val statLines = stat.output.lines().map { it.trimEnd('\r') }
+        val markerIndex = statLines.indexOfFirst { it.startsWith("__RIOLU_WS_STAT__|") }
+        if (markerIndex < 0) {
+            return ToolOutcome("读取工作区状态失败：容器没有返回统计信息。", true)
+        }
+        val statParts = statLines[markerIndex].removePrefix("__RIOLU_WS_STAT__|").split('|')
+        val files = statParts.getOrNull(0)?.trim()?.toLongOrNull() ?: 0L
+        val sizeKb = statParts.getOrNull(1)?.trim()?.toLongOrNull() ?: 0L
+        val entries = statLines.drop(markerIndex + 1).map { it.trim() }.filter { it.isNotEmpty() }.take(20)
+
+        val builder = StringBuilder()
+        builder.append("工作区 /root：").append(files).append(" 个文件，占用约 ")
+            .append(formatByteSize(sizeKb * 1024L)).append("（含运行数据目录）\n")
+        builder.append("顶层条目（最多 20 个）：\n")
+        if (entries.isEmpty()) builder.append("（空）\n") else {
+            entries.forEach { builder.append("- ").append(it).append('\n') }
+        }
+
+        val todo = todoTool("read", emptyList(), "")
+        builder.append("任务清单：\n")
+        if (todo.isError) {
+            builder.append(todo.output.take(600)).append('\n')
+        } else if (todo.output.startsWith("当前没有任务清单")) {
+            builder.append("暂无任务清单（可用 todo 工具写入）\n")
+        } else {
+            builder.append(todo.output.take(1500)).append('\n')
+        }
+
+        val list = linux.run(Checkpoints.listCommand(), 30_000L)
+        val checkpoints = if (list.exitCode == 0) Checkpoints.parseList(list.output) else emptyList()
+        if (checkpoints.isEmpty()) {
+            builder.append("检查点：暂无（修改文件前可用 checkpoint(action=create) 创建）\n")
+        } else {
+            builder.append("检查点：共 ").append(checkpoints.size).append(" 个，最近 ")
+                .append(minOf(3, checkpoints.size)).append(" 个：\n")
+            checkpoints.take(3).forEach { item ->
+                builder.append("- ").append(item.id)
+                    .append(" · ").append(item.created.ifBlank { "时间未知" })
+                    .append(" · ").append(formatByteSize(item.sizeBytes))
+                if (item.note.isNotBlank()) builder.append(" · ").append(item.note)
+                builder.append('\n')
+            }
+        }
+
+        val memory = memoryTool("status", "", "", -1L, 5, "", 0.0)
+        builder.append("长期记忆：").append(memory.output.trim().take(400)).append('\n')
+        builder.append("查看具体记忆用 workspace(action=memory, query=...)；回滚用 workspace(action=rollback)。")
+        return ToolOutcome(builder.toString().take(outputLimit))
+    }
+
+    private suspend fun latestCheckpoint(): CheckpointInfo? {
+        val result = linux.run(Checkpoints.listCommand(), 30_000L)
+        if (result.exitCode != 0) return null
+        return Checkpoints.parseList(result.output).firstOrNull()
+    }
+
+    override suspend fun diffFile(
+        path: String,
+        other: String,
+        checkpoint: String,
+        context: Int,
+        offset: Int,
+        maxLines: Int,
+    ): ToolOutcome {
+        val cleaned = path.trim()
+        if (cleaned.isEmpty()) return ToolOutcome("path 不能为空。", true)
+        val newGuest = ContainerFiles.resolveWorkPath(cleaned)
+            ?: return ToolOutcome("路径不合法：$cleaned。请传工作区内的相对路径（相对 /root）。", true)
+        if (newGuest == ContainerFiles.HOME) return ToolOutcome("diff_file 只比较单个文件，不能比较整个 /root。", true)
+        val otherRaw = other.trim()
+        val checkpointRaw = checkpoint.trim()
+        if (otherRaw.isNotEmpty() && checkpointRaw.isNotEmpty()) {
+            return ToolOutcome("other 和 checkpoint 只能选一个。", true)
+        }
+        val ctx = context.coerceIn(0, 10)
+        val start = offset.coerceAtLeast(0)
+        val max = maxLines.coerceIn(20, 400)
+        val relNew = newGuest.removePrefix(ContainerFiles.HOME + "/")
+
+        val oldGuest: String?
+        val checkpointId: String?
+        if (otherRaw.isNotEmpty()) {
+            val resolved = ContainerFiles.resolveWorkPath(otherRaw)
+                ?: return ToolOutcome("other 路径不合法：$otherRaw。请传工作区内的相对路径（相对 /root）。", true)
+            if (resolved == ContainerFiles.HOME) return ToolOutcome("diff_file 只比较单个文件。", true)
+            oldGuest = resolved
+            checkpointId = null
+        } else {
+            oldGuest = null
+            checkpointId = checkpointRaw.ifEmpty {
+                latestCheckpoint()?.id
+                    ?: return ToolOutcome("还没有检查点，无法与历史版本对比。可以传 other 比较两个当前文件，或先创建检查点。", true)
+            }
+            if (!Checkpoints.validId(checkpointId)) return ToolOutcome("检查点编号不合法：$checkpointId", true)
+        }
+
+        val command = if (oldGuest != null) {
+            FileDiff.twoFilesCommand(oldGuest, newGuest, ctx, start, max)
+        } else {
+            FileDiff.checkpointCommand(newGuest, checkpointId!!, ctx, start, max)
+        }
+        val result = linux.run(command, 60_000L)
+        return when (val parsed = FileDiff.parse(result.output)) {
+            is FileDiffResult.Failure -> ToolOutcome("对比文件失败：" + parsed.message, true)
+            is FileDiffResult.Same -> {
+                val title = if (oldGuest != null) {
+                    "「" + oldGuest.removePrefix(ContainerFiles.HOME + "/") + "」与「" + relNew + "」"
+                } else {
+                    "检查点 $checkpointId 的快照与当前文件「$relNew」"
+                }
+                ToolOutcome("$title 完全一致，没有差异。")
+            }
+            is FileDiffResult.Diff -> formatFileDiff(parsed, oldGuest, checkpointId, relNew)
+        }
+    }
+
+    private fun formatFileDiff(
+        diff: FileDiffResult.Diff,
+        oldGuest: String?,
+        checkpointId: String?,
+        relNew: String,
+    ): ToolOutcome {
+        val builder = StringBuilder()
+        if (oldGuest != null) {
+            val relOld = oldGuest.removePrefix(ContainerFiles.HOME + "/")
+            builder.append("文件差异：").append(relOld).append(" → ").append(relNew).append('\n')
+        } else {
+            builder.append("文件差异：检查点 ").append(checkpointId).append(" 的快照 → 当前 ").append(relNew).append('\n')
+        }
+        if (!diff.oldExists) {
+            if (oldGuest != null) builder.append("注意：旧文件不存在，以下差异视为整段新增。\n")
+            else builder.append("注意：检查点快照中不存在该文件，以下差异视为整段新增。\n")
+        }
+        if (!diff.newExists) builder.append("注意：当前文件中不存在该路径，以下差异视为整段删除。\n")
+        builder.append("差异统计：共 ").append(diff.totalLines).append(" 行，新增（+）")
+            .append(diff.added).append(" 行，删除（-）").append(diff.removed).append(" 行\n")
+        if (diff.offset >= diff.totalLines) {
+            builder.append("offset=").append(diff.offset).append(" 超出差异总行数 ")
+                .append(diff.totalLines).append("，没有更多内容。")
+            return ToolOutcome(builder.toString())
+        }
+        if (diff.text.isNotBlank()) {
+            builder.append(diff.text).append('\n').append('\n')
+        } else {
+            builder.append("（这次没有取到差异正文，请减小 max_lines 或稍后重试）\n\n")
+        }
+        val next = diff.offset + diff.shownLines
+        if (next < diff.totalLines) {
+            builder.append("已显示第 ").append(diff.offset + 1).append('-').append(next)
+                .append(" 行（共 ").append(diff.totalLines).append(" 行）。继续读取请传 offset=")
+                .append(next).append("。")
+        } else {
+            builder.append("已显示全部差异。")
+        }
+        val text = builder.toString()
+        return if (text.length > 24_000) {
+            ToolOutcome(text.take(24_000) + "\n…（本次差异输出过长已截断，请减小 context 或 max_lines 后重试）")
+        } else {
+            ToolOutcome(text)
         }
     }
 

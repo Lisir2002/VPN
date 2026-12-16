@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.riolu.vpn.core.agent.AgentTool
+import com.riolu.vpn.core.agent.AskQuestion
+import com.riolu.vpn.core.agent.AskUser
 import com.riolu.vpn.core.agent.ContextCompressionEngine
 import com.riolu.vpn.core.agent.ContextCompressionPlan
 import com.riolu.vpn.core.agent.ToolOutcome
@@ -49,6 +51,8 @@ data class ChatUiState(
     val messages: List<ChatMessage> = emptyList(),
     val generating: Boolean = false,
     val error: String? = null,
+    /** 模型正在等用户回答的一组问题；为 null 时不显示提问弹窗 */
+    val pendingQuestion: List<AskQuestion>? = null,
 )
 
 /**
@@ -96,6 +100,9 @@ class ChatViewModel(
 
     /** 正在等确认的工具名 */
     private var pendingToolName: String? = null
+
+    /** 等待用户回答的一次提问，结果为每个问题的答案下标映射，null 表示取消 */
+    private var pendingQuestion: CompletableDeferred<Map<Int, String>?>? = null
 
     /** 本次会话（当前对话页）里已经放行的工具，跨多轮消息持续有效，离开对话页后随之释放 */
     private val trustedTools = mutableSetOf<String>()
@@ -209,6 +216,22 @@ class ChatViewModel(
             trustedTools += toolName
         }
         deferred.complete(allow)
+    }
+
+    /** 用户提交了问题的回答，按问题下标传回答案 */
+    fun answerQuestion(answers: Map<Int, String>) {
+        val deferred = pendingQuestion ?: return
+        pendingQuestion = null
+        _uiState.value = _uiState.value.copy(pendingQuestion = null)
+        deferred.complete(answers)
+    }
+
+    /** 用户关闭了问题弹窗，不提供答案 */
+    fun cancelQuestion() {
+        val deferred = pendingQuestion ?: return
+        pendingQuestion = null
+        _uiState.value = _uiState.value.copy(pendingQuestion = null)
+        deferred.complete(null)
     }
 
     /**
@@ -431,6 +454,48 @@ class ChatViewModel(
             }
 
             val args = parseArguments(call.arguments)
+            // 向用户提问需要弹出交互界面并等待回答，由聊天状态机直接处理
+            if (call.name == ASK_USER_TOOL) {
+                val started = System.currentTimeMillis()
+                val (questions, error) = AskUser.parseQuestions(args.optJSONArray("questions"))
+                val outcome: ToolOutcome
+                if (questions == null) {
+                    outcome = ToolOutcome(error ?: "questions 不合法", true)
+                } else {
+                    items[index] = items[index].copy(state = ChatOpState.Running)
+                    publishOps(opsId, items)
+                    val deferred = CompletableDeferred<Map<Int, String>?>()
+                    pendingQuestion = deferred
+                    _uiState.value = _uiState.value.copy(pendingQuestion = questions)
+                    val answers = try {
+                        deferred.await()
+                    } finally {
+                        if (pendingQuestion === deferred) pendingQuestion = null
+                        if (_uiState.value.pendingQuestion != null) {
+                            _uiState.value = _uiState.value.copy(pendingQuestion = null)
+                        }
+                    }
+                    outcome = if (answers == null) {
+                        ToolOutcome(
+                            "用户取消了回答，没有提供答案。请说明需要用户确认什么，或先暂停等待用户回复。",
+                            true,
+                        )
+                    } else {
+                        ToolOutcome(AskUser.formatAnswers(questions, answers))
+                    }
+                }
+                if (outcome.isError) {
+                    Log.w(TOOL_LOG_TAG, "ask_user 返回失败：" + outcome.output.take(500))
+                }
+                items[index] = items[index].copy(
+                    state = if (outcome.isError) ChatOpState.Failed else ChatOpState.Done,
+                    output = outcome.output,
+                    durationMs = System.currentTimeMillis() - started,
+                )
+                publishOps(opsId, items)
+                results += AiToolResult(call.id, call.name, outcome.output, outcome.isError)
+                return@forEachIndexed
+            }
             // 上下文压缩需要读写当前会话的摘要，由聊天状态机直接执行
             if (call.name == CONTEXT_COMPRESS_TOOL) {
                 val started = System.currentTimeMillis()
@@ -549,6 +614,31 @@ class ChatViewModel(
                     "读取任务清单"
                 }
             }
+            "workspace" -> {
+                val action = args.optString("action").trim()
+                val id = args.optString("id").trim()
+                val query = args.optString("query").trim()
+                return when (action) {
+                    "status" -> "检查工作区状态与记忆"
+                    "memory" -> "查看长期记忆" + if (query.isNotEmpty()) " · $query" else ""
+                    "rollback" -> "回滚工作区" + if (id.isNotEmpty()) " · $id" else " · 最近检查点"
+                    else -> "工作区"
+                }
+            }
+            "diff_file" -> {
+                val path = args.optString("path").trim()
+                val other = args.optString("other").trim()
+                val cp = args.optString("checkpoint").trim()
+                return when {
+                    other.isNotEmpty() -> "比较文件 $path ↔ $other"
+                    cp.isNotEmpty() -> "查看文件差异 · $path（$cp）"
+                    else -> "查看文件差异 · $path"
+                }
+            }
+            "ask_user" -> {
+                val first = args.optJSONArray("questions")?.optJSONObject(0)?.optString("question")?.trim().orEmpty()
+                return if (first.isEmpty()) "向用户提问" else "向用户提问 · " + first.take(40)
+            }
         }
         val command = args.optString("command")
         if (command.isNotBlank()) return command
@@ -650,6 +740,13 @@ class ChatViewModel(
         }
         pendingApproval = null
         pendingToolName = null
+        pendingQuestion?.let { deferred ->
+            if (!deferred.isCompleted) deferred.complete(null)
+        }
+        pendingQuestion = null
+        if (_uiState.value.pendingQuestion != null) {
+            _uiState.value = _uiState.value.copy(pendingQuestion = null)
+        }
         finalizeSegment()
         val id = liveMessageId
         if (id != null) {
@@ -788,6 +885,7 @@ class ChatViewModel(
     companion object {
         private const val TOOL_LOG_TAG = "RioluAgent"
         private const val CONTEXT_COMPRESS_TOOL = "context_compress"
+        private const val ASK_USER_TOOL = "ask_user"
 
         /** 一轮回答里最多允许模型来回调用工具的次数，超过后给出提示并保留过程 */
         private const val MAX_ROUNDS = 24
