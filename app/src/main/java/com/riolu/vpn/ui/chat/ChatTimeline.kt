@@ -451,7 +451,7 @@ private fun ThinkingBlock(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
-                        .background(t.bgFill)
+                        .background(t.bgFill.copy(alpha = 0.6f))
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                 )
             }
@@ -463,7 +463,7 @@ private fun ThinkingBlock(
 @Composable
 private fun thinkingTextStyle(): TextStyle {
     val base = RioluType.body
-    return base.copy(fontSize = base.fontSize * 0.92f, lineHeight = base.lineHeight * 0.92f)
+    return base.copy(fontSize = base.fontSize * 0.86f, lineHeight = base.lineHeight * 0.86f)
 }
 
 /** 思考文字的颜色：介于次要文字与辅助文字之间，读起来不抢正文 */
@@ -514,12 +514,12 @@ private fun ThinkingContent(text: String, streaming: Boolean) {
         }
     }
 
-    // 思考正文单独一层浅底，和正式回复在视觉上分开
+    // 思考正文单独一层很淡的底，和正式回复在视觉上分开又不抢版面
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(t.bgFill)
+            .background(t.bgFill.copy(alpha = 0.6f))
             .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
         Box(
