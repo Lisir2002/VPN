@@ -32,6 +32,8 @@ sealed interface AiChatEvent {
     data class Thinking(val delta: String) : AiChatEvent
     data class Text(val delta: String) : AiChatEvent
     data class ToolCall(val call: AiToolCall) : AiChatEvent
+    /** Responses 协议返回的推理条目原文，后续请求要按原结构回传 */
+    data class ReasoningItem(val raw: String) : AiChatEvent
     data object Done : AiChatEvent
     data class Error(val message: String) : AiChatEvent
 }
@@ -311,6 +313,7 @@ object AiChatClient {
             val isUser = message.role == ChatRole.User
             input.put(
                 JSONObject().apply {
+                    put("type", "message")
                     put("role", if (isUser) "user" else "assistant")
                     put(
                         "content",
@@ -326,7 +329,16 @@ object AiChatClient {
         }
         turn.toolRounds().forEach { round ->
             val text = round.text.trim()
-            if (round.thinking.isNotBlank() && isMimoModel(model)) {
+            val rawReasoning = round.reasoningItemJson.trim()
+            val parsedReasoning = if (rawReasoning.isNotEmpty()) {
+                runCatching { JSONObject(rawReasoning) }.getOrNull()
+            } else {
+                null
+            }
+            if (parsedReasoning != null && parsedReasoning.optString("type") == "reasoning") {
+                // 优先原样回传模型返回的推理条目，保留 id、内容结构和状态字段
+                input.put(parsedReasoning)
+            } else if (round.thinking.isNotBlank() && isMimoModel(model)) {
                 input.put(
                     JSONObject().apply {
                         put("type", "reasoning")
@@ -346,6 +358,7 @@ object AiChatClient {
             if (text.isNotEmpty()) {
                 input.put(
                     JSONObject().apply {
+                        put("type", "message")
                         put("role", "assistant")
                         put(
                             "content",
@@ -781,12 +794,17 @@ object AiChatClient {
 
             "response.output_item.added" -> {
                 val item = root.optJSONObject("item") ?: return false
-                if (item.optString("type") != "function_call") return false
-                val key = item.optString("id")
-                val callId = item.optString("call_id").ifBlank { key }
-                if (key.isNotEmpty()) calls.open(key, callId)
-                val name = item.optString("name")
-                if (name.isNotEmpty()) calls.appendName(key, name)
+                when (item.optString("type")) {
+                    "function_call" -> {
+                        val key = item.optString("id")
+                        val callId = item.optString("call_id")
+                        if (key.isNotEmpty()) calls.open(key, callId.ifBlank { key })
+                        val name = item.optString("name")
+                        if (name.isNotEmpty()) calls.appendName(key, name)
+                    }
+
+                    "reasoning" -> emit(AiChatEvent.ReasoningItem(item.toString()))
+                }
             }
 
             "response.function_call_arguments.delta" -> {
@@ -795,19 +813,66 @@ object AiChatClient {
                 if (id.isNotEmpty() && delta.isNotEmpty()) calls.appendArgs(id, delta)
             }
 
-            "response.output_item.done" -> {
-                val item = root.optJSONObject("item") ?: return false
-                if (item.optString("type") != "function_call") return false
-                val key = item.optString("id")
-                val callId = item.optString("call_id").ifBlank { key }
-                if (key.isNotEmpty()) calls.open(key, callId)
-                val arguments = item.optString("arguments")
-                if (key.isNotEmpty() && arguments.isNotEmpty()) calls.setArgs(key, arguments)
-                val call = calls.take(key)
-                if (call != null) emit(AiChatEvent.ToolCall(call))
+            "response.function_call_arguments.done" -> {
+                val id = root.optString("item_id")
+                val name = root.optString("name")
+                val arguments = root.optString("arguments")
+                if (id.isNotEmpty()) {
+                    if (name.isNotEmpty()) calls.appendName(id, name)
+                    if (arguments.isNotEmpty()) calls.setArgs(id, arguments)
+                }
             }
 
-            "response.completed" -> return true
+            "response.output_item.done" -> {
+                val item = root.optJSONObject("item") ?: return false
+                when (item.optString("type")) {
+                    "reasoning" -> emit(AiChatEvent.ReasoningItem(item.toString()))
+                    "function_call" -> {
+                        val key = item.optString("id")
+                        val callId = item.optString("call_id")
+                        if (key.isNotEmpty()) {
+                            // 完成事件没有 call_id 时保留此前已记录的调用 ID，不能退回条目 ID
+                            if (callId.isNotEmpty()) calls.open(key, callId)
+                            else calls.ensure(key)
+                            val name = item.optString("name")
+                            if (name.isNotEmpty()) calls.appendName(key, name)
+                            val arguments = item.optString("arguments")
+                            if (arguments.isNotEmpty()) calls.setArgs(key, arguments)
+                        }
+                    }
+                }
+            }
+
+            "response.completed" -> {
+                val output = root.optJSONObject("response")?.optJSONArray("output")
+                if (output != null) {
+                    val emittedIds = mutableSetOf<String>()
+                    for (i in 0 until output.length()) {
+                        val item = output.optJSONObject(i) ?: continue
+                        when (item.optString("type")) {
+                            "reasoning" -> emit(AiChatEvent.ReasoningItem(item.toString()))
+                            "function_call" -> {
+                                val key = item.optString("id")
+                                val name = item.optString("name")
+                                if (name.isEmpty()) continue
+                                val callId = item.optString("call_id").ifBlank { key }
+                                if (callId.isEmpty() || !emittedIds.add(callId)) continue
+                                emit(
+                                    AiChatEvent.ToolCall(
+                                        AiToolCall(
+                                            id = callId,
+                                            name = name,
+                                            arguments = item.optString("arguments"),
+                                        ),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    calls.clear()
+                }
+                return true
+            }
             "response.failed", "response.incomplete", "error" -> {
                 val message = root.optJSONObject("response")
                     ?.optJSONObject("error")
@@ -950,6 +1015,7 @@ object AiChatClient {
                         val item = output.optJSONObject(i) ?: continue
                         when (item.optString("type")) {
                             "reasoning" -> {
+                                emit(AiChatEvent.ReasoningItem(item.toString()))
                                 val summary = item.optJSONArray("summary")
                                 if (summary != null) {
                                     for (j in 0 until summary.length()) {
@@ -1108,9 +1174,19 @@ object AiChatClient {
                 MutableCall()
             }
 
+        fun ensure(key: String) {
+            builder(key)
+        }
+
         fun open(key: String, id: String) {
             val item = builder(key)
-            if (id.isNotEmpty()) item.id = id
+            // 已经拿到真实调用 ID 后，不再被条目 ID 或后续缺失字段覆盖
+            if (id.isNotEmpty() && (item.id.isEmpty() || item.id == key)) item.id = id
+        }
+
+        fun clear() {
+            order.clear()
+            items.clear()
         }
 
         fun appendName(key: String, name: String) {

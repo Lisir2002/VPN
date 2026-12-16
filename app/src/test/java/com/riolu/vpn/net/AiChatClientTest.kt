@@ -214,4 +214,105 @@ class AiChatClientTest {
         val first = body.getJSONArray("messages").getJSONObject(0)
         assertEquals("user", first.getString("role"))
     }
+
+    @Test
+    fun Responses完成事件缺少调用ID时不会覆盖已有call_id() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "event: response.output_item.added\n" +
+                        "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_item_2\",\"type\":\"function_call\",\"call_id\":\"call_real_2\",\"name\":\"write_file\",\"arguments\":\"\"}}\n\n" +
+                        "event: response.function_call_arguments.delta\n" +
+                        "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_item_2\",\"delta\":\"{\\\"path\\\":\\\"a.html\\\"}\"}\n\n" +
+                        "event: response.output_item.done\n" +
+                        "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_item_2\",\"type\":\"function_call\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.html\\\"}\"}}\n\n" +
+                        "event: response.completed\n" +
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\"}}\n\n",
+                ),
+        )
+        server.start()
+        try {
+            val provider = AiProvider(
+                id = "mimo2",
+                name = "MiMo",
+                apiKey = "test-key",
+                baseUrl = server.url("/v1").toString().trimEnd('/'),
+                responseApi = true,
+            )
+            val events = AiChatClient.stream(
+                provider,
+                "mimo-v2.6-flash",
+                AiTurn(history = listOf(userMessage("写页面")), systemPrompt = "规则"),
+            ).toList()
+            val call = events.filterIsInstance<AiChatEvent.ToolCall>().single().call
+            assertEquals("call_real_2", call.id)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun Responses完成事件输出是工具调用与推理原文的权威来源() = runBlocking {
+        val server = MockWebServer()
+        val reasoningJson = "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"思考\"}],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"想一下\"}]}"
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "event: response.output_item.added\n" +
+                        "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_item_3\",\"type\":\"function_call\",\"call_id\":\"call_real_3\",\"name\":\"write_file\",\"arguments\":\"\"}}\n\n" +
+                        "event: response.function_call_arguments.delta\n" +
+                        "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_item_3\",\"delta\":\"{}\"}\n\n" +
+                        "event: response.completed\n" +
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_3\",\"status\":\"completed\",\"output\":[" +
+                        reasoningJson + "," +
+                        "{\"id\":\"fc_item_3\",\"type\":\"function_call\",\"call_id\":\"call_real_3\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"b.html\\\",\\\"content\\\":\\\"Hi\\\"}\"}]}}\n\n",
+                ),
+        )
+        server.start()
+        try {
+            val provider = AiProvider(
+                id = "mimo3",
+                name = "MiMo",
+                apiKey = "test-key",
+                baseUrl = server.url("/v1").toString().trimEnd('/'),
+                responseApi = true,
+            )
+            val events = AiChatClient.stream(
+                provider,
+                "mimo-v2.6-flash",
+                AiTurn(history = listOf(userMessage("写页面")), systemPrompt = "规则"),
+            ).toList()
+            val calls = events.filterIsInstance<AiChatEvent.ToolCall>()
+            assertEquals(1, calls.size)
+            assertEquals("call_real_3", calls.single().call.id)
+            assertEquals("{\"path\":\"b.html\",\"content\":\"Hi\"}", calls.single().call.arguments)
+            val reasoning = events.filterIsInstance<AiChatEvent.ReasoningItem>().last()
+            assertEquals("rs_1", JSONObject(reasoning.raw).getString("id"))
+
+            val turn = AiTurn(
+                history = listOf(userMessage("写页面")),
+                systemPrompt = "规则",
+                rounds = listOf(
+                    AiToolRound(
+                        thinking = "想一下",
+                        calls = listOf(calls.single().call),
+                        results = listOf(AiToolResult(calls.single().call.id, "write_file", "已写入")),
+                        reasoningItemJson = reasoning.raw,
+                    ),
+                ),
+            )
+            val body = AiChatClient.buildResponsesBody("mimo-v2.6-flash", turn)
+            val input = body.getJSONArray("input")
+            val itemReasoning = (0 until input.length())
+                .map { input.getJSONObject(it) }
+                .firstOrNull { it.optString("type") == "reasoning" }
+            assertTrue(itemReasoning != null)
+            assertEquals("rs_1", itemReasoning!!.getString("id"))
+        } finally {
+            server.shutdown()
+        }
+    }
 }

@@ -37,6 +37,8 @@ data class AiToolRound(
     val results: List<AiToolResult> = emptyList(),
     /** 本轮模型返回的思考内容，思考模型多轮工具调用时需原样回传，保持推理连续 */
     val thinking: String = "",
+    /** Responses 协议返回的推理条目原文（JSON 字符串），多轮请求时优先原样回传 */
+    val reasoningItemJson: String = "",
 )
 
 /**
