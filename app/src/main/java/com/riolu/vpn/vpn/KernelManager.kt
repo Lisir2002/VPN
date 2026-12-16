@@ -4,18 +4,11 @@ import android.content.Context
 import com.riolu.vpn.log.RioluLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.Call
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
-import java.net.ConnectException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 
 /** 内核部署状态：缺失 / 已就绪 / 校验损坏 */
@@ -46,16 +39,8 @@ object KernelManager {
 
     private const val TAG = "KernelManager"
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
-
     @Volatile
     private var loaded = false
-
-    @Volatile
-    private var downloadCall: Call? = null
 
     /** 暂停 / 继续 / 取消共用的闸门；暂停保留半截文件，取消才清理 */
     private val gate = DownloadGate()
@@ -130,8 +115,8 @@ object KernelManager {
      * 下载指定版本的内核并部署到内部目录。
      * 压缩包与解压后的文件各校验一次；中途取消会清理临时文件。
      *
-     * 下载会先探测线路，挑最先应答的一条；中途断线自动换下一条，
-     * 并接着已下载的部分续传，全部线路都失败才报错。
+     * 下载走 [ChunkedDownload]：线路抢答式选择，支持分段的线路分块并行取回再拼装，
+     * 断线自动换下一条并接着已下载的部分续传，全部线路都失败才报错。
      *
      * 已加载的内核文件无法在进程内替换，更新后需要重启应用才会生效。
      */
@@ -151,22 +136,22 @@ object KernelManager {
 
         val result = runCatching {
             onStage(KernelStage.Connecting)
-            val sources = GithubMirror.ordered(KernelManifest.candidates(pkg.url))
-            var lastError: Throwable = IOException("没有可用的下载线路")
-            var fetched = false
-
-            for (url in sources) {
-                val attempt = runCatching { fetch(url, tmp, pkg, onStage, onProgress) }
-                if (attempt.isSuccess) {
-                    fetched = true
-                    break
-                }
-                val error = attempt.exceptionOrNull() ?: IOException("下载中断")
-                lastError = error
-                if (gate.isCancelled) throw error
-                RioluLogger.w(TAG, "线路失败：${GithubMirror.label(url)}，${error.message}")
-            }
-            if (!fetched) throw friendlyError(lastError, sources.size)
+            var started = false
+            ChunkedDownload.fetch(
+                rawUrl = pkg.url,
+                target = tmp,
+                expectedSize = pkg.gzipSize,
+                gate = gate,
+                onProgress = { chunk ->
+                    if (!started) {
+                        started = true
+                        onStage(KernelStage.Downloading)
+                    }
+                    onProgress(
+                        KernelProgress(chunk.bytes, chunk.total, chunk.speedBps, chunk.source),
+                    )
+                },
+            )
 
             if (tmp.length() != pkg.gzipSize) {
                 throw IOException("下载不完整：${tmp.length()} / ${pkg.gzipSize} 字节")
@@ -204,7 +189,6 @@ object KernelManager {
             RioluLogger.i(TAG, "内核部署完成：${pkg.tag}，${kernel.length()} 字节")
         }
 
-        downloadCall = null
         result.onFailure {
             runCatching { tmp.delete() }
             runCatching { staging.delete() }
@@ -217,72 +201,6 @@ object KernelManager {
         result
     }
 
-    /** 从一条线路取回压缩包；已有的半截文件能续传就续传 */
-    private fun fetch(
-        url: String,
-        tmp: File,
-        pkg: KernelPackage,
-        onStage: (KernelStage) -> Unit,
-        onProgress: (KernelProgress) -> Unit,
-    ) {
-        gate.awaitResume()
-        val resumeFrom = if (tmp.exists()) tmp.length() else 0L
-        val builder = Request.Builder().url(url)
-        if (resumeFrom > 0) builder.header("Range", "bytes=$resumeFrom-")
-
-        val call = client.newCall(builder.get().build())
-        downloadCall = call
-        call.execute().use { response ->
-            if (!response.isSuccessful) throw IOException("服务器返回 HTTP ${response.code}")
-            val body = response.body ?: throw IOException("服务器没有返回内容")
-            // 代理可能忽略续传请求：只要不是 206 就从头重写，避免把两段内容拼在一起
-            val append = resumeFrom > 0 && response.code == 206
-            val start = if (append) resumeFrom else 0L
-            val declared = body.contentLength()
-            val total = if (declared > 0) start + declared else pkg.gzipSize
-            val source = GithubMirror.label(url)
-
-            onStage(KernelStage.Downloading)
-            var bytes = start
-            var lastTick = System.currentTimeMillis()
-            var lastBytes = start
-            FileOutputStream(tmp, append).use { out ->
-                body.byteStream().use { input ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        bytes += n
-                        // 暂停时在这里等，继续后从下一块接着读
-                        gate.awaitResume()
-                        val now = System.currentTimeMillis()
-                        if (now - lastTick >= 200L) {
-                            val speed = (bytes - lastBytes) * 1000 / (now - lastTick).coerceAtLeast(1)
-                            onProgress(KernelProgress(bytes, total, speed, source))
-                            lastTick = now
-                            lastBytes = bytes
-                        }
-                    }
-                }
-            }
-            onProgress(KernelProgress(bytes, total, 0, source))
-        }
-    }
-
-    /** 把底层网络异常换成能直接看懂的一句话 */
-    private fun friendlyError(error: Throwable, routes: Int): IOException {
-        val network = error is SocketTimeoutException ||
-            error is ConnectException ||
-            error is UnknownHostException
-        val reason = when {
-            network -> "网络连不上"
-            error.message?.contains("不一致") == true -> "下载内容与清单不一致"
-            else -> error.message ?: "未知错误"
-        }
-        return IOException("已试过 $routes 条线路都没成功（${reason}），请换网络或稍后重试")
-    }
-
     /** 暂停：保留连接与已下载的部分，等用户点继续 */
     fun pauseDownload() = gate.pause()
 
@@ -292,8 +210,6 @@ object KernelManager {
     /** 取消正在进行的下载：断开连接并清掉半截文件 */
     fun cancelDownload() {
         gate.cancel()
-        downloadCall?.runCatching { cancel() }
-        downloadCall = null
     }
 
     private fun sha256(file: File): String? = runCatching {

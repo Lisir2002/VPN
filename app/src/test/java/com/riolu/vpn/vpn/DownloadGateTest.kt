@@ -1,5 +1,7 @@
 package com.riolu.vpn.vpn
 
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -51,6 +53,17 @@ class DownloadGateTest {
         assertTrue(thrown.await(2, TimeUnit.SECONDS))
         assertTrue(cancelled.get())
         assertThrows(DownloadCancelledException::class.java) { gate.awaitResume() }
+    }
+
+    @Test
+    fun 取消后登记的连接立刻断开() {
+        val gate = DownloadGate()
+        val call = OkHttpClient().newCall(
+            Request.Builder().url("https://example.com/").build(),
+        )
+        gate.cancel()
+        gate.track(call)
+        assertTrue(call.isCanceled())
     }
 
     @Test

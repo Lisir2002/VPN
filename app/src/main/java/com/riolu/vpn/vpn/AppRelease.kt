@@ -43,7 +43,35 @@ data class AppRelease(
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("Full Changelog") }
 
+    /** 存成 JSON：随安装包记下版本信息，下次启动离线也能找回已下载的安装包 */
+    fun toJson(): String = JSONObject()
+        .put("tag", tag)
+        .put("name", name)
+        .put("body", body)
+        .put("publishedAt", publishedAt)
+        .put("prerelease", prerelease)
+        .put("apkUrl", apkUrl)
+        .put("apkSize", apkSize)
+        .put("apkDigest", apkDigest.orEmpty())
+        .toString()
+
     companion object {
+
+        /** 从随安装包记下的版本信息还原；字段不全时返回 null */
+        fun fromJson(text: String): AppRelease? = runCatching {
+            val json = JSONObject(text)
+            val tag = json.getString("tag")
+            AppRelease(
+                tag = tag,
+                name = json.optString("name").ifBlank { tag },
+                body = json.optString("body"),
+                publishedAt = json.optLong("publishedAt"),
+                prerelease = json.optBoolean("prerelease", tag.contains("-rc")),
+                apkUrl = json.getString("apkUrl"),
+                apkSize = json.optLong("apkSize"),
+                apkDigest = json.optString("apkDigest").takeIf { it.isNotBlank() },
+            )
+        }.getOrNull()
 
         /**
          * 解析发版清单。

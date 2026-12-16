@@ -417,7 +417,7 @@ private val UpdateHelp = HelpContent(
     sections = listOf(
         HelpSection(
             heading = "下载",
-            body = "更新包从仓库发布页下载，会自动挑选能连通的线路，断线后换线路接着下；下载中可以先暂停，准备好了再接着下。",
+            body = "更新包从仓库发布页下载，会自动挑最快的线路并分块并行取回，断线后换线路接着下；下好没装的话下次进来还能直接安装，装完会自动清理安装包；下载中可以先暂停，准备好了再接着下。",
         ),
         HelpSection(
             heading = "覆盖安装",

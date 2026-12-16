@@ -5,17 +5,14 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import com.riolu.vpn.log.RioluLogger
+import com.riolu.vpn.vpn.ChunkedDownload
 import com.riolu.vpn.vpn.DownloadGate
-import com.riolu.vpn.vpn.GithubMirror
-import com.riolu.vpn.vpn.KernelManifest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -23,7 +20,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
 /** 字体资源包在设备上的状态 */
@@ -68,11 +64,6 @@ object FontStore {
 
     /** 每个字体包各自的暂停闸门；暂停一个包不影响另一个包下载 */
     private val gates = ConcurrentHashMap<String, DownloadGate>()
-
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
 
     fun dir(context: Context, pack: FontPack): File = File(File(context.filesDir, "fonts"), pack.id)
 
@@ -121,7 +112,7 @@ object FontStore {
         val zip = File(File(appContext.cacheDir, "fonts"), "${pack.id}.zip")
         val result = runCatching {
             zip.parentFile?.mkdirs()
-            download(appContext, pack, zip, gate)
+            download(pack, zip, gate)
             verify(zip, pack)
             extract(zip, dir(appContext, pack), pack)
             zip.delete()
@@ -182,91 +173,33 @@ object FontStore {
         publish(pack, FontPackState.Missing)
     }
 
+    /** 下载资源包：分块并行、断线换线续传，进度直接推给界面 */
     private suspend fun download(
-        context: Context,
         pack: FontPack,
         target: File,
         gate: DownloadGate,
     ) {
-        val sources = GithubMirror.ordered(KernelManifest.candidates(pack.url))
-        var lastError: Throwable = IOException("没有可用的下载线路")
-        for (url in sources) {
-            val attempt = runCatching { fetch(pack, url, target, gate) }
-            if (attempt.isSuccess) return
-            lastError = attempt.exceptionOrNull() ?: IOException("下载中断")
-            if (gate.isCancelled) throw lastError
-            RioluLogger.w(TAG, "线路失败：${GithubMirror.label(url)}，${lastError.message}")
-        }
-        throw IOException("已试过 ${sources.size} 条线路都没成功，请换网络或稍后重试")
-    }
-
-    /** 下到一半的续传：本地已有多少就从哪接着要，服务端不支持分段时从头来 */
-    private suspend fun fetch(
-        pack: FontPack,
-        url: String,
-        target: File,
-        gate: DownloadGate,
-    ): Unit = withContext(Dispatchers.IO) {
-        gate.awaitResume()
-        if (target.exists() && target.length() > pack.sizeBytes) target.delete()
-        val have = if (target.exists()) target.length() else 0L
-        if (have == pack.sizeBytes) return@withContext
-
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", "RioluVPN-Fonts")
-            .apply { if (have > 0L) header("Range", "bytes=$have-") }
-            .build()
-
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-            val append = have > 0L && response.code == 206
-            var written = if (append) have else 0L
-            if (!append) target.delete()
-
-            val sink = FileOutputStream(target, append)
-            val buffer = ByteArray(64 * 1024)
-            var lastReport = 0L
-            var windowBytes = written
-            var windowStart = System.currentTimeMillis()
-            val body = response.body ?: throw IOException("线路没有返回内容")
-            body.byteStream().use { input ->
-                sink.use { out ->
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        out.write(buffer, 0, read)
-                        written += read
-                        // 暂停时在这里等，继续后从下一块接着读
-                        gate.awaitResume()
-                        val now = System.currentTimeMillis()
-                        if (now - lastReport >= 300L) {
-                            lastReport = now
-                            if (!gate.isPaused) {
-                                val elapsed = (now - windowStart).coerceAtLeast(1L)
-                                val speed = (written - windowBytes) * 1000L / elapsed
-                                publish(
-                                    pack,
-                                    FontPackState.Downloading(
-                                        bytes = written,
-                                        total = pack.sizeBytes,
-                                        speedBps = speed,
-                                        source = GithubMirror.label(url),
-                                    ),
-                                )
-                                windowBytes = written
-                                windowStart = now
-                            }
-                        }
-                    }
+        ChunkedDownload.fetch(
+            rawUrl = pack.url,
+            target = target,
+            expectedSize = pack.sizeBytes,
+            gate = gate,
+            onProgress = { progress ->
+                if (!gate.isPaused) {
+                    publish(
+                        pack,
+                        FontPackState.Downloading(
+                            bytes = progress.bytes,
+                            total = progress.total,
+                            speedBps = progress.speedBps,
+                            source = progress.source,
+                        ),
+                    )
                 }
-            }
-        }
-
-        if (target.length() != pack.sizeBytes) {
-            throw IOException("下载不完整：${target.length()} / ${pack.sizeBytes} 字节")
-        }
+            },
+        )
     }
+
 
     private fun verify(zip: File, pack: FontPack) {
         if (zip.length() != pack.sizeBytes) {
