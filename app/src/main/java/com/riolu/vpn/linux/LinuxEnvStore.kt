@@ -1,7 +1,11 @@
 package com.riolu.vpn.linux
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -10,18 +14,52 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.FilterInputStream
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
+import javax.net.ssl.SSLException
+
+/** 安装进行到哪一阶段 */
+enum class LinuxEnvPhase(val label: String) {
+    Connecting("连接下载源"),
+    Downloading("正在下载"),
+    Verifying("正在校验"),
+    Extracting("正在解包"),
+}
 
 /** 本地 Linux 环境的状态 */
 sealed interface LinuxEnvState {
-    /** 还没装 rootfs */
+    /** 还没装 rootfs，也没有残留的下载 */
     data object Absent : LinuxEnvState
 
-    /** 正在下载或解包 */
-    data class Installing(val progress: Int, val message: String) : LinuxEnvState
+    /** 下载到一半取消了，已下载的部分留着下次接着下 */
+    data class Paused(val progress: Int, val downloaded: Long, val total: Long) : LinuxEnvState
+
+    /** 正在下载、校验或解包 */
+    data class Installing(
+        val phase: LinuxEnvPhase,
+        val progress: Int,
+        val message: String,
+        val downloaded: Long = 0L,
+        val total: Long = 0L,
+        val speedBps: Long = 0L,
+        val source: String = "",
+        val attempt: Int = 1,
+        val attemptMax: Int = 1,
+    ) : LinuxEnvState
 
     /** 可以用了 */
     data object Ready : LinuxEnvState
@@ -36,26 +74,34 @@ data class LinuxEnvAsset(
     val sha256: String,
 )
 
+/** 下载来源：名称 + 地址，内容都用同一份 SHA-256 校验 */
+data class LinuxEnvSource(
+    val name: String,
+    val url: String,
+)
+
 /** 环境清单：rootfs 的来源与校验，以及随包运行时的校验值 */
 data class LinuxEnvManifest(
     val rootfsVersion: String,
     val rootfsUrl: String,
     val rootfsSha256: String,
     val rootfsSize: Long,
+    val sources: List<LinuxEnvSource>,
     val runtime: Map<String, LinuxEnvAsset>,
 )
 
 /**
  * 环境文件的落盘管理。
  *
- * rootfs 不随包分发，运行时从 Alpine 官方镜像下载并校验；
+ * rootfs 不随包分发，运行时从 Alpine 镜像下载并校验；
+ * 下载支持断点续传与换源，校验通过后先解包到暂存目录再整体替换，
  * 解包后的目录要让隔离进程能读到，所以目录权限与普通应用数据不同。
  */
 class LinuxEnvStore(private val context: Context) {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(600, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
     val envDir: File = File(context.filesDir, "env")
@@ -64,13 +110,23 @@ class LinuxEnvStore(private val context: Context) {
     val libDir: File = File(envDir, "lib")
     val tmpDir: File = File(envDir, "tmp")
     private val markerFile: File = File(envDir, "rootfs.json")
-    private val archiveFile: File = File(envDir, "rootfs.tar.gz")
+    private val partFile: File = File(envDir, "rootfs.tar.gz.part")
+    private val legacyArchive: File = File(envDir, "rootfs.tar.gz")
+    private val stagingDir: File = File(envDir, "rootfs.staging")
+    private val backupDir: File = File(envDir, "rootfs.old")
 
     private val _state = MutableStateFlow<LinuxEnvState>(LinuxEnvState.Absent)
     val state: StateFlow<LinuxEnvState> = _state.asStateFlow()
 
+    private val manifestCache: LinuxEnvManifest? by lazy { loadManifest() }
+
+    init {
+        migrateLegacyArchive()
+        _state.value = initialState()
+    }
+
     /** 读随包清单 */
-    fun manifest(): LinuxEnvManifest? = runCatching {
+    private fun loadManifest(): LinuxEnvManifest? = runCatching {
         val text = context.assets.open("linux-env.json").use { it.readBytes().toString(Charsets.UTF_8) }
         val root = JSONObject(text)
         val rootfs = root.getJSONObject("rootfs")
@@ -83,21 +139,40 @@ class LinuxEnvStore(private val context: Context) {
                 sha256 = item.optString("sha256"),
             )
         }
+        val sources = mutableListOf<LinuxEnvSource>()
+        rootfs.optJSONArray("mirrors")?.let { mirrors ->
+            for (index in 0 until mirrors.length()) {
+                val item = mirrors.optJSONObject(index) ?: continue
+                val url = item.optString("url")
+                if (url.isNotEmpty()) {
+                    sources.add(LinuxEnvSource(item.optString("name", "镜像"), url))
+                }
+            }
+        }
+        val primaryUrl = rootfs.getString("url")
+        if (sources.none { it.url == primaryUrl }) {
+            sources.add(LinuxEnvSource("官方源", primaryUrl))
+        }
         LinuxEnvManifest(
             rootfsVersion = rootfs.optString("version"),
-            rootfsUrl = rootfs.getString("url"),
+            rootfsUrl = primaryUrl,
             rootfsSha256 = rootfs.getString("sha256"),
             rootfsSize = rootfs.optLong("size", 0L),
+            sources = sources,
             runtime = files,
         )
     }.getOrNull()
 
-    /**
-     * 准备目录。
-     *
-     * 隔离进程与应用进程不是同一个 uid，目录要能被它穿过去：
-     * filesDir 放开「可穿越」，env 目录可读，work 与 tmp 可写。
-     */
+    /** 随包清单，读不到返回 null */
+    fun manifest(): LinuxEnvManifest? = manifestCache
+
+    /** rootfs 版本号，展示用 */
+    fun rootfsVersion(): String = manifest()?.rootfsVersion ?: "—"
+
+    /** rootfs 压缩包大小，展示用 */
+    fun rootfsSizeBytes(): Long = manifest()?.rootfsSize ?: 0L
+
+    /** 环境目录：隔离进程与应用进程不是同一个 uid，目录要能被它穿过去 */
     fun prepareDirs(): Boolean = runCatching {
         context.filesDir.setExecutable(true, false)
         envDir.mkdirs()
@@ -137,7 +212,12 @@ class LinuxEnvStore(private val context: Context) {
         manifest.runtime.keys.forEach { name ->
             val source = File(nativeDir, name)
             val target = File(libDir, name)
-            if (!source.exists() || target.exists()) return@forEach
+            if (!source.exists()) return@forEach
+            if (target.exists() && target.length() == source.length()) {
+                target.setReadable(true, false)
+                target.setExecutable(true, false)
+                return@forEach
+            }
             runCatching {
                 source.copyTo(target, overwrite = true)
                 target.setReadable(true, false)
@@ -146,79 +226,441 @@ class LinuxEnvStore(private val context: Context) {
         }
     }
 
+    /** 老版本把压缩包直接落在 rootfs.tar.gz，升级后接着用它 */
+    private fun migrateLegacyArchive() {
+        if (legacyArchive.exists() && !partFile.exists() && legacyArchive.length() > 0) {
+            runCatching { legacyArchive.renameTo(partFile) }
+        }
+    }
+
     /** rootfs 是否已经装好 */
     fun isInstalled(): Boolean {
-        if (!rootfsDir.exists()) return false
+        val manifest = manifest() ?: return false
+        if (!File(rootfsDir, "bin/busybox").exists()) return false
         val marker = runCatching {
             JSONObject(markerFile.readText())
         }.getOrNull() ?: return false
-        val manifest = manifest() ?: return false
-        return marker.optString("sha256") == manifest.rootfsSha256
+        if (marker.optString("sha256") != manifest.rootfsSha256) return false
+        if (marker.optInt("layout", 0) < ROOTFS_LAYOUT) {
+            if (!repairLegacyRootfs(manifest)) return false
+        }
+        return true
+    }
+
+    /**
+     * 修补旧版解包留下的环境目录。
+     *
+     * 旧版没有放开目录的穿越权限，还把相对符号链接写成了宿主绝对路径，
+     * 隔离进程里起不来；这里就地修正目录权限与符号链接，补上新的布局标记。
+     */
+    private fun repairLegacyRootfs(manifest: LinuxEnvManifest): Boolean = runCatching {
+        if (!rootfsDir.isDirectory) return@runCatching false
+        val rootPath = rootfsDir.absolutePath
+        val prefix = rootPath + File.separator
+        Files.walkFileTree(
+            rootfsDir.toPath(),
+            object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    val file = dir.toFile()
+                    file.setReadable(true, false)
+                    file.setExecutable(true, false)
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (attrs.isSymbolicLink) {
+                        val target = runCatching { Files.readSymbolicLink(file).toString() }.getOrNull()
+                        if (target != null && target.startsWith(prefix)) {
+                            val guestPath = "/" + target.removePrefix(prefix)
+                            runCatching {
+                                Files.delete(file)
+                                Files.createSymbolicLink(file, Paths.get(guestPath))
+                            }
+                        }
+                    } else {
+                        val target = file.toFile()
+                        val executable = target.canExecute()
+                        target.setReadable(true, false)
+                        if (executable) {
+                            target.setExecutable(true, false)
+                        }
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
+        markerFile.writeText(
+            JSONObject().apply {
+                put("version", manifest.rootfsVersion)
+                put("sha256", manifest.rootfsSha256)
+                put("layout", ROOTFS_LAYOUT)
+            }.toString(),
+        )
+        true
+    }.getOrDefault(false)
+
+    /** 根据磁盘上的现状算状态：已装好 / 有未下完的部分 / 什么都没有 */
+    private fun initialState(): LinuxEnvState {
+        if (isInstalled()) return LinuxEnvState.Ready
+        return pausedState()
+    }
+
+    /** 把当前已下载的部分写成暂停状态 */
+    private fun pausedState(): LinuxEnvState {
+        val partial = if (partFile.exists()) partFile.length() else 0L
+        if (partial <= 0L) return LinuxEnvState.Absent
+        val total = manifest()?.rootfsSize ?: 0L
+        if (total > 0L && partial > total) {
+            partFile.delete()
+            return LinuxEnvState.Absent
+        }
+        val percent = if (total > 0L) ((partial * 100) / total).toInt().coerceIn(0, 99) else 0
+        return LinuxEnvState.Paused(percent, partial, total)
+    }
+
+    /** 重新读一遍磁盘状态，安装进行中不动状态 */
+    fun refreshState() {
+        if (_state.value is LinuxEnvState.Installing) return
+        _state.value = initialState()
     }
 
     /**
      * 下载并解包 rootfs。
      *
-     * 下载完先校验 SHA-256 再解包，避免损坏的包把环境写坏。
+     * 先下到 .part 文件，支持断点续传与多镜像轮换；
+     * 下完先校验 SHA-256，通过后解包到暂存目录，成功后再替换正式目录，
+     * 失败或取消都不会把已有的环境写坏。
      */
-    suspend fun install(progress: (Int, String) -> Unit): Boolean = withContext(Dispatchers.IO) {
+    suspend fun install(): Boolean = withContext(Dispatchers.IO) {
+        if (isInstalled()) {
+            runCatching { prepareDirs() }
+            _state.value = LinuxEnvState.Ready
+            return@withContext true
+        }
         val manifest = manifest()
         if (manifest == null) {
-            _state.value = LinuxEnvState.Failed("环境清单缺失")
+            _state.value = LinuxEnvState.Failed("环境清单缺失，请重新安装应用")
             return@withContext false
         }
         if (!prepareDirs()) return@withContext false
-        _state.value = LinuxEnvState.Installing(0, "正在下载 Linux 环境")
-        val ok = runCatching {
-            val request = Request.Builder().url(manifest.rootfsUrl).build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) error("下载失败（HTTP " + response.code + "）")
-                val body = response.body ?: error("下载内容为空")
-                val total = body.contentLength().takeIf { it > 0 } ?: manifest.rootfsSize
-                FileOutputStream(archiveFile).use { output ->
-                    body.source().use { source ->
+        migrateLegacyArchive()
+        stagingDir.deleteRecursively()
+        backupDir.deleteRecursively()
+        val sources = manifest.sources.ifEmpty { listOf(LinuxEnvSource("官方源", manifest.rootfsUrl)) }
+        val maxAttempts = sources.size.coerceAtLeast(1)
+        var lastError = "下载失败，请检查网络后重试"
+
+        try {
+            var attempt = 1
+            while (attempt <= maxAttempts) {
+                val source = sources[(attempt - 1) % sources.size]
+                val existing = if (partFile.exists()) partFile.length() else 0L
+                val total = manifest.rootfsSize
+                val alreadyComplete = total > 0L && existing == total
+                if (!alreadyComplete) {
+                    val startProgress = if (total > 0L) {
+                        (5 + (existing * 75 / total).toInt()).coerceIn(5, 80)
+                    } else {
+                        5
+                    }
+                    _state.value = LinuxEnvState.Installing(
+                        phase = LinuxEnvPhase.Connecting,
+                        progress = startProgress,
+                        message = "正在连接 " + source.name,
+                        downloaded = existing,
+                        total = total,
+                        source = source.name,
+                        attempt = attempt,
+                        attemptMax = maxAttempts,
+                    )
+                }
+                try {
+                    if (!alreadyComplete) {
+                        downloadFrom(source, manifest, attempt, maxAttempts)
+                    }
+                    val downloadedTotal = if (partFile.exists()) partFile.length() else 0L
+                    if (total > 0L && downloadedTotal != total) {
+                        throw DownloadError("下载不完整，请检查网络后重试")
+                    }
+                    _state.value = LinuxEnvState.Installing(
+                        phase = LinuxEnvPhase.Verifying,
+                        progress = 82,
+                        message = "正在校验文件完整性",
+                        downloaded = downloadedTotal,
+                        total = if (total > 0L) total else downloadedTotal,
+                        source = source.name,
+                        attempt = attempt,
+                        attemptMax = maxAttempts,
+                    )
+                    val digest = sha256(partFile)
+                    if (digest != manifest.rootfsSha256) {
+                        partFile.delete()
+                        throw DownloadError("文件校验不通过，请重试")
+                    }
+                    extract(manifest)
+                    return@withContext true
+                } catch (cancel: CancellationException) {
+                    _state.value = pausedState()
+                    throw cancel
+                } catch (error: DownloadError) {
+                    currentCoroutineContext().ensureActive()
+                    lastError = error.message ?: "下载失败，请重试"
+                    attempt += 1
+                } catch (error: IOException) {
+                    currentCoroutineContext().ensureActive()
+                    lastError = friendlyNetworkError(error)
+                    attempt += 1
+                } catch (error: ExtractionError) {
+                    _state.value = LinuxEnvState.Failed("解包失败：" + (error.message ?: "未知原因"))
+                    return@withContext false
+                }
+            }
+            _state.value = LinuxEnvState.Failed(lastError)
+            false
+        } catch (cancel: CancellationException) {
+            _state.value = pausedState()
+            throw cancel
+        } catch (error: Throwable) {
+            _state.value = LinuxEnvState.Failed("环境安装失败：" + (error.message ?: "未知原因"))
+            false
+        }
+    }
+
+    /** 从某个来源下载到 .part 文件，支持从已有长度续传 */
+    private suspend fun downloadFrom(
+        source: LinuxEnvSource,
+        manifest: LinuxEnvManifest,
+        attempt: Int,
+        maxAttempts: Int,
+    ) {
+        currentCoroutineContext().ensureActive()
+        val manifestTotal = manifest.rootfsSize
+        val existing = if (partFile.exists()) partFile.length() else 0L
+        val wantResume = existing > 0L && (manifestTotal <= 0L || existing < manifestTotal)
+        val builder = Request.Builder()
+            .url(source.url)
+            .header("User-Agent", "RioluVPN")
+            .header("Accept-Encoding", "identity")
+        if (wantResume) {
+            builder.header("Range", "bytes=" + existing + "-")
+        }
+        val call = client.newCall(builder.build())
+        val job = currentCoroutineContext()[Job]
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { call.cancel() }
+            }
+        }
+        try {
+            call.execute().use { response ->
+                val code = response.code
+                val append: Boolean
+                when {
+                    code == 206 && wantResume -> append = true
+                    code == 200 -> {
+                        if (partFile.exists()) partFile.delete()
+                        append = false
+                    }
+
+                    code == 416 && wantResume -> {
+                        if (manifestTotal > 0L && existing == manifestTotal) {
+                            return
+                        }
+                        partFile.delete()
+                        throw DownloadError("下载进度失效，请重试")
+                    }
+
+                    code == 416 -> {
+                        partFile.delete()
+                        throw DownloadError("下载源返回异常，请重试")
+                    }
+
+                    code in 200..299 -> {
+                        if (partFile.exists()) partFile.delete()
+                        append = false
+                    }
+
+                    code == 403 || code == 404 -> {
+                        throw DownloadError("下载源不可用（HTTP " + code + "），正在切换线路")
+                    }
+
+                    code == 429 || code >= 500 -> {
+                        throw DownloadError("下载源繁忙（HTTP " + code + "），正在切换线路")
+                    }
+
+                    else -> throw DownloadError("下载失败（HTTP " + code + "）")
+                }
+                val body = response.body ?: throw DownloadError("下载内容为空")
+                val remaining = body.contentLength()
+                val total = when {
+                    manifestTotal > 0L -> manifestTotal
+                    remaining > 0L -> (if (append) existing else 0L) + remaining
+                    else -> 0L
+                }
+                val startOffset = if (append) existing else 0L
+                var downloaded = startOffset
+                val startedAt = System.currentTimeMillis()
+                var lastPublish = 0L
+                FileOutputStream(partFile, append).use { output ->
+                    body.source().use { input ->
                         val buffer = ByteArray(64 * 1024)
-                        var written = 0L
                         while (true) {
-                            val read = source.read(buffer)
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
                             if (read <= 0) break
                             output.write(buffer, 0, read)
-                            written += read
-                            if (total > 0) {
-                                val percent = ((written * 100) / total).toInt().coerceIn(0, 99)
-                                _state.value = LinuxEnvState.Installing(percent, "正在下载 Linux 环境")
+                            downloaded += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastPublish >= 100L) {
+                                lastPublish = now
+                                val elapsed = (now - startedAt).coerceAtLeast(1L)
+                                val speed = ((downloaded - startOffset) * 1000L) / elapsed
+                                val progress = if (total > 0L) {
+                                    (5 + (downloaded * 75 / total).toInt()).coerceIn(5, 80)
+                                } else {
+                                    5
+                                }
+                                _state.value = LinuxEnvState.Installing(
+                                    phase = LinuxEnvPhase.Downloading,
+                                    progress = progress,
+                                    message = "正在下载 Linux 环境",
+                                    downloaded = downloaded,
+                                    total = total,
+                                    speedBps = speed,
+                                    source = source.name,
+                                    attempt = attempt,
+                                    attemptMax = maxAttempts,
+                                )
                             }
                         }
                     }
                 }
+                val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                val speed = ((downloaded - startOffset) * 1000L) / elapsed
+                val progress = if (total > 0L) {
+                    (5 + (downloaded * 75 / total).toInt()).coerceIn(5, 80)
+                } else {
+                    5
+                }
+                _state.value = LinuxEnvState.Installing(
+                    phase = LinuxEnvPhase.Downloading,
+                    progress = progress,
+                    message = "正在下载 Linux 环境",
+                    downloaded = downloaded,
+                    total = total,
+                    speedBps = speed,
+                    source = source.name,
+                    attempt = attempt,
+                    attemptMax = maxAttempts,
+                )
             }
-            val digest = sha256(archiveFile)
-            if (digest != manifest.rootfsSha256) {
-                error("校验不通过，下载的文件已损坏")
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    /** 校验通过后解包到暂存目录，再整体替换正式目录 */
+    private suspend fun extract(manifest: LinuxEnvManifest) {
+        val archiveLength = partFile.length().coerceAtLeast(1L)
+        stagingDir.deleteRecursively()
+        if (!stagingDir.mkdirs() && !stagingDir.isDirectory) {
+            throw ExtractionError("无法创建解包目录")
+        }
+        var consumed = 0L
+        var lastPublish = 0L
+        try {
+            val source = object : FilterInputStream(FileInputStream(partFile)) {
+                override fun read(): Int {
+                    val value = super.read()
+                    if (value >= 0) {
+                        advance(1L)
+                    }
+                    return value
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val count = super.read(buffer, offset, length)
+                    if (count > 0) {
+                        advance(count.toLong())
+                    }
+                    return count
+                }
+
+                private fun advance(delta: Long) {
+                    consumed += delta
+                    val now = System.currentTimeMillis()
+                    if (now - lastPublish >= 100L) {
+                        lastPublish = now
+                        val progress = (84 + (consumed * 15 / archiveLength).toInt()).coerceIn(84, 99)
+                        _state.value = LinuxEnvState.Installing(
+                            phase = LinuxEnvPhase.Extracting,
+                            progress = progress,
+                            message = "正在解包 Linux 环境",
+                            downloaded = consumed.coerceAtMost(archiveLength),
+                            total = archiveLength,
+                        )
+                    }
+                }
             }
-            _state.value = LinuxEnvState.Installing(99, "正在解包 Linux 环境")
-            rootfsDir.deleteRecursively()
-            rootfsDir.mkdirs()
-            GZIPInputStream(archiveFile.inputStream().buffered()).use { gzip ->
-                TarReader.extract(gzip, rootfsDir)
+            var count = 0
+            GZIPInputStream(source, 64 * 1024).use { gzip ->
+                count = TarReader.extract(gzip, stagingDir)
             }
-            archiveFile.delete()
+            if (count <= 0) {
+                throw IOException("压缩包里没有文件")
+            }
+        } catch (cancel: CancellationException) {
+            stagingDir.deleteRecursively()
+            throw cancel
+        } catch (error: ExtractionError) {
+            stagingDir.deleteRecursively()
+            throw error
+        } catch (error: Throwable) {
+            stagingDir.deleteRecursively()
+            throw ExtractionError(error.message ?: "压缩包无法解开")
+        }
+
+        // 顶层目录也要允许隔离进程穿过
+        stagingDir.setReadable(true, false)
+        stagingDir.setExecutable(true, false)
+        backupDir.deleteRecursively()
+        val hadOld = rootfsDir.exists()
+        if (hadOld && !rootfsDir.renameTo(backupDir)) {
+            stagingDir.deleteRecursively()
+            throw ExtractionError("无法替换旧的环境目录")
+        }
+        if (!stagingDir.renameTo(rootfsDir)) {
+            if (hadOld) {
+                backupDir.renameTo(rootfsDir)
+            }
+            stagingDir.deleteRecursively()
+            throw ExtractionError("无法启用解包目录")
+        }
+        backupDir.deleteRecursively()
+        rootfsDir.setReadable(true, false)
+        rootfsDir.setExecutable(true, false)
+        runCatching {
             markerFile.writeText(
                 JSONObject().apply {
                     put("version", manifest.rootfsVersion)
                     put("sha256", manifest.rootfsSha256)
+                    put("layout", ROOTFS_LAYOUT)
                 }.toString(),
             )
-            true
-        }.getOrElse { error ->
-            _state.value = LinuxEnvState.Failed("环境安装失败：" + (error.message ?: "未知原因"))
-            false
+        }.getOrElse {
+            throw ExtractionError("无法写入环境标记")
         }
-        if (ok) {
-            progress(100, "Linux 环境已就绪")
-            _state.value = LinuxEnvState.Ready
-        }
-        ok
+        partFile.delete()
+        _state.value = LinuxEnvState.Ready
+    }
+
+    /** 把网络异常翻成用户能看懂的原因 */
+    private fun friendlyNetworkError(error: IOException): String = when (error) {
+        is UnknownHostException -> "无法连接下载源，请检查网络"
+        is SocketTimeoutException -> "下载超时，请检查网络后重试"
+        is ConnectException -> "连接下载源失败，请检查网络后重试"
+        is SSLException -> "安全连接失败，请检查系统时间与网络代理"
+        else -> "网络中断，请检查网络后重试"
     }
 
     /** 文件的 SHA-256 */
@@ -233,5 +675,16 @@ class LinuxEnvStore(private val context: Context) {
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** 下载失败：换个来源或下一步重试，不算致命错误 */
+    private class DownloadError(message: String) : Exception(message)
+
+    /** 解包失败：不再换源重试，直接告诉用户 */
+    private class ExtractionError(message: String) : Exception(message)
+
+    private companion object {
+        /** rootfs 目录布局版本：符号链接与目录权限的修正方案 */
+        const val ROOTFS_LAYOUT = 2
     }
 }

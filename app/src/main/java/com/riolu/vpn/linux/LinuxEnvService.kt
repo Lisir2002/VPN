@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
+import java.io.File
 
 /**
  * 隔离进程里的 Linux 环境服务。
@@ -38,6 +39,11 @@ class LinuxEnvService : Service() {
 
                     LinuxEnvBinder.CODE_CLOSE -> {
                         handleClose(data)
+                        true
+                    }
+
+                    LinuxEnvBinder.CODE_PROBE -> {
+                        handleProbe(data, reply)
                         true
                     }
 
@@ -77,10 +83,14 @@ class LinuxEnvService : Service() {
         val callback = data.readStrongBinder() ?: return
         if (id.isEmpty() || argv.isEmpty()) return
         val envp = env.entries.map { (key, value) -> key + "=" + value }.toTypedArray()
-        val started = runCatching {
+        val started = try {
             NativeExec.spawn(argv.toTypedArray(), envp, cwd, cols, rows)
-        }.getOrNull() ?: run {
-            send(callback, id, LinuxEnvBinder.EVENT_FAILURE, "启动失败")
+        } catch (error: Throwable) {
+            send(callback, id, LinuxEnvBinder.EVENT_FAILURE, "启动失败：" + (error.message ?: "未知原因"))
+            return
+        }
+        if (started == null || started.size < 2) {
+            send(callback, id, LinuxEnvBinder.EVENT_FAILURE, "启动失败：无法创建本地进程")
             return
         }
         val running = Running(id, started[0], started[1], callback)
@@ -99,6 +109,15 @@ class LinuxEnvService : Service() {
             if (written <= 0) break
             offset += written
         }
+    }
+
+    /** 检查指定路径在当前进程身份下能不能读写 */
+    private fun handleProbe(data: Parcel, reply: Parcel?) {
+        val readPaths = data.createStringArray() ?: emptyArray()
+        val writePaths = data.createStringArray() ?: emptyArray()
+        val readable = readPaths.all { File(it).canRead() }
+        val writable = writePaths.all { File(it).canWrite() }
+        reply?.writeInt(if (readable && writable) 1 else 0)
     }
 
     /** 改终端尺寸 */

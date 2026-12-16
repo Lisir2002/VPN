@@ -101,6 +101,8 @@ static void put_jump(struct filter_builder *builder, unsigned short code, unsign
  * clone 的处理。
  *
  * 第一个参数就是标志位，带了 CLONE_NEW* 才拒绝，其余放行。
+ * 系统调用号取自 <sys/syscall.h>，编译到 arm64 上就是 aarch64 的编号：
+ * clone 是 220；x86_64 的 56 在 aarch64 上是 openat，按 56 过滤会把打开文件全拦掉。
  * 规则布局（相对块首）：
  *   0 载入系统调用号
  *   1 不是 clone 就跳过整块
@@ -124,10 +126,12 @@ static void build_clone_rule(struct filter_builder *builder) {
  * clone3 的处理。
  *
  * clone3 的第一个参数是指向 clone_args 的指针，命名空间标志在结构体的第一个字段里，
- * 直接拿指针去比标志位会误判成"带命名空间"，把正常的线程创建也一起挡掉。
+ * 直接拿指针去比标志位会误判成"带命名空间"，把正常的线程创建也一起挡掉，
  * 所以要先把结构体里的标志位读出来再比。
  *
- * read_args 为假时用另一种写法：让 clone3 直接返回 ENOSYS，
+ * read_args 为真时用的是读用户内存的写法，内核的经典 BPF 校验不一定认：
+ * 实测多数内核会直接拒绝整张规则表（EINVAL）。
+ * 这时退回另一种写法，让 clone3 返回 ENOSYS，
  * 调用方会改用 clone，clone 那边照样检查标志位。
  *
  * 规则布局（相对块首）：

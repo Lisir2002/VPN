@@ -65,7 +65,7 @@ class LinuxEnvClient(private val context: Context) : SessionTransport {
     }
 
     /** 绑定隔离服务；返回 false 表示连不上 */
-    suspend fun ensureBound(timeoutMs: Long = 5_000L): Boolean {
+    suspend fun ensureBound(timeoutMs: Long = 3_000L): Boolean {
         binder?.let { return true }
         connected = CompletableDeferred()
         if (!binding) {
@@ -89,6 +89,32 @@ class LinuxEnvClient(private val context: Context) : SessionTransport {
         return true
     }
 
+    /**
+     * 问一下隔离进程能不能读到 rootfs 与运行时库、能不能写工作目录。
+     *
+     * 隔离进程是另一个 uid，拿不到权限时直接退回宿主进程执行，
+     * 免得一路把失败的 proot 启动当成终端里的报错。
+     */
+    fun canAccess(readPaths: List<String>, writePaths: List<String>): Boolean {
+        val service = binder ?: return false
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeStringArray(readPaths.toTypedArray())
+            data.writeStringArray(writePaths.toTypedArray())
+            if (!service.transact(LinuxEnvBinder.CODE_PROBE, data, reply, 0)) {
+                return false
+            }
+            reply.setDataPosition(0)
+            reply.readInt() == 1
+        } catch (error: Throwable) {
+            false
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+    }
+
     /** 开一个会话执行命令 */
     fun open(
         argv: List<String>,
@@ -96,10 +122,16 @@ class LinuxEnvClient(private val context: Context) : SessionTransport {
         cwd: String,
         cols: Int,
         rows: Int,
+        capture: Boolean,
     ): LinuxSession? {
         val service = binder ?: return null
         val id = "s" + System.currentTimeMillis() + "_" + counter.incrementAndGet()
-        val session = LinuxSession(id, this)
+        val session = LinuxSession(
+            id = id,
+            transport = this,
+            mode = LinuxSession.MODE_ISOLATED,
+            capture = capture,
+        )
         sessions[id] = session
         val data = Parcel.obtain()
         try {
