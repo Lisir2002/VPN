@@ -26,8 +26,8 @@ android {
         applicationId = "com.riolu.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 45
-        versionName = "0.0.1-rc45"
+        versionCode = 46
+        versionName = "0.0.1-rc46"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -92,6 +92,12 @@ android {
 
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        jniLibs {
+            // 本地 Linux 环境的运行时（proot 与 loader）要被直接执行，
+            // 必须落到设备上的原生库目录，所以这里保留传统打包方式
+            useLegacyPackaging = true
+            keepDebugSymbols += setOf("**/libproot.so", "**/libproot-loader.so")
+        }
     }
 }
 

@@ -5,8 +5,18 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.riolu.vpn.core.agent.AgentTool
+import com.riolu.vpn.core.agent.ToolOutcome
+import com.riolu.vpn.core.model.AiProvider
+import com.riolu.vpn.core.model.AiToolCall
+import com.riolu.vpn.core.model.AiToolResult
+import com.riolu.vpn.core.model.AiTurn
+import com.riolu.vpn.core.model.ChatApproval
 import com.riolu.vpn.core.model.ChatBlock
 import com.riolu.vpn.core.model.ChatMessage
+import com.riolu.vpn.core.model.ChatOp
+import com.riolu.vpn.core.model.ChatOpKind
+import com.riolu.vpn.core.model.ChatOpState
 import com.riolu.vpn.core.model.ChatReply
 import com.riolu.vpn.core.model.ChatReplyKind
 import com.riolu.vpn.core.model.ChatRole
@@ -16,6 +26,7 @@ import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.net.AiChatEvent
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +34,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.util.UUID
 
 /** 聊天页状态：消息列表、是否正在生成、最近一次错误 */
@@ -35,7 +47,10 @@ data class ChatUiState(
 /**
  * 聊天页 ViewModel。
  *
- * 负责把流式事件增量写进一条助手消息：思考先展开着流，正文一到就把思考收起并开始流式输出正文；
+ * 一轮回答可能变成多轮：模型请求工具就执行工具，把结果回填后再问一次模型，
+ * 直到模型给出最终答复。工具要先经过用户确认才执行。
+ *
+ * 流式事件增量写进一条助手消息：思考先展开着流，正文一到就把思考收起并开始流式输出正文；
  * 增量先攒在本地字符串里，每 48ms 最多刷新一次界面，避免每个 token 都触发整页重组。
  * 生成结束后消息落盘并更新对话列表里的预览与时间；内置演示对话只读，不发请求也不落盘。
  */
@@ -54,16 +69,27 @@ class ChatViewModel(
     private var job: Job? = null
     private var ticker: Job? = null
     private var liveMessageId: String? = null
-    private var liveSegmentId: String? = null
     private var liveCreatedAt = 0L
     private var liveModel = ""
+    private val liveBlocks = mutableListOf<ChatBlock>()
+    private var currentSegmentId: String? = null
+    private var liveThinking: StringBuilder? = null
+    private var liveReply: StringBuilder? = null
+    private var liveReplyKind = ChatReplyKind.Intermediate
     private var liveThinkingStart = 0L
     private var liveThinkingDone = 0L
     private var liveProcessStart = 0L
     private var liveReplyStart = 0L
-    private var liveThinking: StringBuilder? = null
-    private var liveReply: StringBuilder? = null
     private var dirty = false
+
+    /** 等待用户表态的一次工具调用 */
+    private var pendingApproval: CompletableDeferred<Boolean>? = null
+
+    /** 正在等确认的工具名 */
+    private var pendingToolName: String? = null
+
+    /** 本次会话里已经放行的工具 */
+    private val trustedTools = mutableSetOf<String>()
 
     /** 清掉上一次的错误横幅 */
     fun dismissError() {
@@ -93,38 +119,30 @@ class ChatViewModel(
             text = text,
         )
         val assistantId = UUID.randomUUID().toString()
-        val segmentId = UUID.randomUUID().toString()
-        val placeholder = ChatMessage(
-            id = assistantId,
-            role = ChatRole.Assistant,
-            createdAt = now,
-            model = active.model,
-            blocks = listOf(
-                ChatBlock.Segment(
-                    id = segmentId,
-                    thinking = ChatThinking(text = "", durationMs = 0L),
-                    reply = null,
-                ),
-            ),
-        )
         val base = _uiState.value.messages + userMessage
         val history = buildHistory(base)
-        _uiState.value = _uiState.value.copy(
-            messages = base + placeholder,
-            generating = true,
-            error = null,
-        )
+
         liveMessageId = assistantId
-        liveSegmentId = segmentId
         liveCreatedAt = now
         liveModel = active.model
+        liveBlocks.clear()
+        currentSegmentId = null
         liveThinking = StringBuilder()
         liveReply = StringBuilder()
+        liveReplyKind = ChatReplyKind.Intermediate
         liveThinkingStart = now
         liveThinkingDone = 0L
         liveProcessStart = now
         liveReplyStart = 0L
         dirty = false
+        trustedTools.clear()
+
+        _uiState.value = _uiState.value.copy(
+            messages = base,
+            generating = true,
+            error = null,
+        )
+        publishLive()
 
         ticker = viewModelScope.launch {
             while (isActive) {
@@ -139,30 +157,7 @@ class ChatViewModel(
             var stopped = false
             var failure: String? = null
             try {
-                repo.streamAiChat(active.provider, active.model, history).collect { event ->
-                    when (event) {
-                        is AiChatEvent.Thinking -> {
-                            if (event.delta.isNotEmpty()) {
-                                liveThinking?.append(event.delta)
-                                dirty = true
-                            }
-                        }
-
-                        is AiChatEvent.Text -> {
-                            if (liveThinkingDone == 0L) {
-                                liveThinkingDone = (System.currentTimeMillis() - liveThinkingStart).coerceAtLeast(1L)
-                                liveReplyStart = System.currentTimeMillis()
-                            }
-                            if (event.delta.isNotEmpty()) {
-                                liveReply?.append(event.delta)
-                                dirty = true
-                            }
-                        }
-
-                        AiChatEvent.Done -> dirty = true
-                        is AiChatEvent.Error -> failure = event.message
-                    }
-                }
+                runRounds(active.provider, active.model, history)
             } catch (error: CancellationException) {
                 stopped = true
             } catch (error: Throwable) {
@@ -179,16 +174,219 @@ class ChatViewModel(
         job?.cancel()
     }
 
-    private fun publishLive() {
-        val id = liveMessageId ?: return
-        val segmentId = liveSegmentId ?: return
-        val thinkText = liveThinking?.toString().orEmpty()
+    /**
+     * 用户对一次工具调用表态。
+     *
+     * [allow] 为假表示拒绝，这次调用会记成失败并把原因回给模型；
+     * [trustForSession] 为真表示这类工具本次会话内不再询问。
+     */
+    fun respondApproval(allow: Boolean, trustForSession: Boolean) {
+        val deferred = pendingApproval ?: return
+        val toolName = pendingToolName
+        pendingApproval = null
+        pendingToolName = null
+        if (allow && trustForSession && toolName != null) {
+            trustedTools += toolName
+        }
+        deferred.complete(allow)
+    }
+
+    /**
+     * 一轮轮的对话。
+     *
+     * 模型请求工具就执行工具，把结果按协议回填后再问一次；
+     * 轮数到上限就收尾，避免模型绕圈。
+     */
+    private suspend fun runRounds(provider: AiProvider, model: String, history: List<ChatMessage>) {
+        var toolCalls: List<AiToolCall> = emptyList()
+        var toolResults: List<AiToolResult> = emptyList()
+        var round = 0
+        while (round < MAX_ROUNDS) {
+            round++
+            currentSegmentId = UUID.randomUUID().toString()
+            liveThinking = StringBuilder()
+            liveReply = StringBuilder()
+            liveReplyKind = ChatReplyKind.Intermediate
+            liveThinkingDone = 0L
+            liveReplyStart = 0L
+            dirty = true
+
+            val calls = mutableListOf<AiToolCall>()
+            val turn = AiTurn(
+                history = history,
+                tools = repo.agentTools.map { it.spec },
+                toolCalls = toolCalls,
+                toolResults = toolResults,
+            )
+            repo.streamAiChat(provider, model, turn).collect { event ->
+                when (event) {
+                    is AiChatEvent.Thinking -> {
+                        liveThinking?.append(event.delta)
+                        dirty = true
+                    }
+
+                    is AiChatEvent.Text -> {
+                        if (liveThinkingDone == 0L) {
+                            liveThinkingDone = (System.currentTimeMillis() - liveThinkingStart).coerceAtLeast(1L)
+                            liveReplyStart = System.currentTimeMillis()
+                        }
+                        liveReply?.append(event.delta)
+                        dirty = true
+                    }
+
+                    is AiChatEvent.ToolCall -> calls += event.call
+
+                    AiChatEvent.Done -> Unit
+
+                    is AiChatEvent.Error -> throw IllegalStateException(event.message)
+                }
+            }
+
+            if (calls.isEmpty()) {
+                // 没有工具调用，这一轮就是最终答复
+                liveReplyKind = ChatReplyKind.Final
+                finalizeSegment()
+                return
+            }
+
+            finalizeSegment()
+            val results = runTools(calls)
+            toolCalls = calls
+            toolResults = results
+        }
+    }
+
+    /**
+     * 执行模型请求的工具。
+     *
+     * 需要确认的工具先在时间线上挂起，等用户点头才动手；
+     * 拒绝时把原因回给模型，让它自己换条路。
+     */
+    private suspend fun runTools(calls: List<AiToolCall>): List<AiToolResult> {
+        val opsId = UUID.randomUUID().toString()
+        val items = calls.map { call ->
+            val tool = repo.agentTools.firstOrNull { it.spec.name == call.name }
+            ChatOp(
+                id = call.id,
+                kind = tool?.kind ?: ChatOpKind.Tool,
+                name = call.name,
+                detail = opDetail(tool, call),
+                state = ChatOpState.Running,
+                args = call.arguments,
+            )
+        }.toMutableList()
+        liveBlocks.add(ChatBlock.Operations(id = opsId, items = items, durationMs = 0L))
+        dirty = true
+
+        val results = mutableListOf<AiToolResult>()
+        calls.forEachIndexed { index, call ->
+            val tool = repo.agentTools.firstOrNull { it.spec.name == call.name }
+            if (tool == null) {
+                items[index] = items[index].copy(
+                    state = ChatOpState.Failed,
+                    output = "没有名为 " + call.name + " 的工具。",
+                )
+                publishOps(opsId, items)
+                results += AiToolResult(call.id, call.name, "没有名为 " + call.name + " 的工具。", true)
+                return@forEachIndexed
+            }
+
+            // 需要确认的工具先在时间线上挂起，等用户点头才动手
+            if (tool.needsApproval && tool.spec.name !in trustedTools) {
+                items[index] = items[index].copy(approval = ChatApproval.Pending)
+                publishOps(opsId, items)
+                pendingApproval = CompletableDeferred()
+                pendingToolName = tool.spec.name
+                val allowed = pendingApproval?.await() ?: false
+                pendingApproval = null
+                pendingToolName = null
+                if (!allowed) {
+                    items[index] = items[index].copy(
+                        approval = ChatApproval.Denied,
+                        state = ChatOpState.Failed,
+                        output = "用户拒绝了这次调用。",
+                    )
+                    publishOps(opsId, items)
+                    results += AiToolResult(call.id, call.name, "用户拒绝了这次调用，请换一种方式。", true)
+                    return@forEachIndexed
+                }
+                items[index] = items[index].copy(approval = ChatApproval.Allowed)
+            }
+
+            val started = System.currentTimeMillis()
+            val args = parseArguments(call.arguments)
+            val outcome = runCatching { tool.run(args) }.getOrElse { error ->
+                ToolOutcome("工具执行失败：" + (error.message ?: "未知原因"), true)
+            }
+            items[index] = items[index].copy(
+                state = if (outcome.isError) ChatOpState.Failed else ChatOpState.Done,
+                output = outcome.output,
+                durationMs = System.currentTimeMillis() - started,
+            )
+            publishOps(opsId, items)
+            results += AiToolResult(call.id, call.name, outcome.output, outcome.isError)
+        }
+        return results
+    }
+
+    /** 解析工具参数 */
+    private fun parseArguments(raw: String): JSONObject =
+        runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrElse { JSONObject() }
+
+    /** 操作项上显示的那一行摘要 */
+    private fun opDetail(tool: AgentTool?, call: AiToolCall): String {
+        val args = parseArguments(call.arguments)
+        val command = args.optString("command")
+        if (command.isNotBlank()) return command
+        val path = args.optString("path")
+        if (path.isNotBlank()) return path
+        val url = args.optString("url")
+        if (url.isNotBlank()) return url
+        return call.arguments.take(200)
+    }
+
+    /** 把这一段收进已完成的过程里 */
+    private fun finalizeSegment() {
+        val segmentId = currentSegmentId ?: return
+        val thinking = ChatThinking(
+            text = liveThinking?.toString().orEmpty(),
+            durationMs = liveThinkingDone,
+        )
         val replyText = liveReply?.toString().orEmpty()
-        val thinking = ChatThinking(text = thinkText, durationMs = liveThinkingDone)
         val reply = if (replyText.isNotEmpty()) {
-            ChatReply(text = replyText, kind = ChatReplyKind.Final)
+            ChatReply(text = replyText, kind = liveReplyKind)
         } else {
             null
+        }
+        liveBlocks.add(ChatBlock.Segment(id = segmentId, thinking = thinking, reply = reply))
+        currentSegmentId = null
+        dirty = true
+    }
+
+    /** 更新操作子组的内容 */
+    private fun publishOps(opsId: String, items: List<ChatOp>) {
+        val index = liveBlocks.indexOfFirst { it is ChatBlock.Operations && it.id == opsId }
+        if (index >= 0) {
+            liveBlocks[index] = ChatBlock.Operations(id = opsId, items = items, durationMs = 0L)
+        }
+        dirty = true
+    }
+
+    private fun publishLive() {
+        val id = liveMessageId ?: return
+        val blocks = liveBlocks.toMutableList()
+        currentSegmentId?.let { segmentId ->
+            val thinking = ChatThinking(
+                text = liveThinking?.toString().orEmpty(),
+                durationMs = liveThinkingDone,
+            )
+            val replyText = liveReply?.toString().orEmpty()
+            val reply = if (replyText.isNotEmpty()) {
+                ChatReply(text = replyText, kind = liveReplyKind)
+            } else {
+                null
+            }
+            blocks.add(ChatBlock.Segment(id = segmentId, thinking = thinking, reply = reply))
         }
         val updated = ChatMessage(
             id = id,
@@ -197,7 +395,7 @@ class ChatViewModel(
             model = liveModel,
             processMs = 0L,
             stopped = false,
-            blocks = listOf(ChatBlock.Segment(id = segmentId, thinking = thinking, reply = reply)),
+            blocks = blocks,
         )
         _uiState.value = _uiState.value.copy(
             messages = _uiState.value.messages.map { if (it.id == id) updated else it },
@@ -208,36 +406,22 @@ class ChatViewModel(
         ticker?.cancel()
         ticker = null
         job = null
+        finalizeSegment()
         val id = liveMessageId
-        val segmentId = liveSegmentId
-        if (id != null && segmentId != null) {
-            val thinkText = liveThinking?.toString().orEmpty()
-            val replyText = liveReply?.toString().orEmpty()
-            val hasContent = thinkText.isNotBlank() || replyText.isNotBlank()
-            val finalFailure = failure ?: if (!hasContent && !stopped) "模型没有返回内容" else null
+        if (id != null) {
             val current = _uiState.value
+            val blocks = liveBlocks.toList()
+            val hasContent = blocks.any { block ->
+                when (block) {
+                    is ChatBlock.Segment -> !block.thinking?.text.isNullOrBlank() || !block.reply?.text.isNullOrBlank()
+                    is ChatBlock.Operations -> block.items.isNotEmpty()
+                }
+            }
+            val finalFailure = failure ?: if (!hasContent && !stopped) "模型没有返回内容" else null
             val messages = if (!hasContent) {
                 // 还没吐出任何内容就失败、被停止或上游返回空：不要留一个空白的助手气泡
                 current.messages.filterNot { it.id == id }
             } else {
-                val now = System.currentTimeMillis()
-                val thinking = if (thinkText.isNotBlank()) {
-                    ChatThinking(
-                        text = thinkText,
-                        durationMs = if (liveThinkingDone > 0L) {
-                            liveThinkingDone
-                        } else {
-                            (now - liveThinkingStart).coerceAtLeast(1L)
-                        },
-                    )
-                } else {
-                    null
-                }
-                val reply = if (replyText.isNotEmpty()) {
-                    ChatReply(text = replyText, kind = ChatReplyKind.Final)
-                } else {
-                    null
-                }
                 val updated = ChatMessage(
                     id = id,
                     role = ChatRole.Assistant,
@@ -249,7 +433,7 @@ class ChatViewModel(
                         0L
                     },
                     stopped = stopped,
-                    blocks = listOf(ChatBlock.Segment(id = segmentId, thinking = thinking, reply = reply)),
+                    blocks = blocks,
                 )
                 current.messages.map { if (it.id == id) updated else it }
             }
@@ -268,7 +452,7 @@ class ChatViewModel(
             )
         }
         liveMessageId = null
-        liveSegmentId = null
+        currentSegmentId = null
         liveThinking = null
         liveReply = null
         dirty = false
@@ -303,6 +487,9 @@ class ChatViewModel(
     }
 
     companion object {
+        /** 一轮回答里最多允许模型来回调用工具的次数 */
+        private const val MAX_ROUNDS = 8
+
         /** 工厂注入 Repository 与当前对话 id，不引入 DI 框架 */
         fun factory(repo: Repository, conversationId: String): ViewModelProvider.Factory =
             viewModelFactory {

@@ -87,6 +87,7 @@ class AppContainer(context: android.content.Context) {
     )
 
     val repository = Repository(
+        appContext = context,
         notice = notice,
         lastError = lastError,
         busy = busy,

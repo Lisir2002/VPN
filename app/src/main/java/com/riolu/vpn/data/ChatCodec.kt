@@ -1,5 +1,6 @@
 package com.riolu.vpn.data
 
+import com.riolu.vpn.core.model.ChatApproval
 import com.riolu.vpn.core.model.ChatBlock
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatOp
@@ -67,6 +68,11 @@ internal object ChatCodec {
                                                     put("name", item.name)
                                                     put("detail", item.detail)
                                                     put("state", item.state.name.lowercase())
+                                                    put("args", item.args)
+                                                    put("output", item.output)
+                                                    if (item.exitCode != null) put("exitCode", item.exitCode)
+                                                    put("durationMs", item.durationMs)
+                                                    item.approval?.let { approval -> put("approval", approval.name.lowercase()) }
                                                 })
                                             }
                                         })
@@ -152,6 +158,16 @@ internal object ChatCodec {
                                     "running" -> ChatOpState.Running
                                     "failed" -> ChatOpState.Failed
                                     else -> ChatOpState.Done
+                                },
+                                args = item.optString("args"),
+                                output = item.optString("output"),
+                                exitCode = if (item.has("exitCode")) item.optInt("exitCode") else null,
+                                durationMs = item.optLong("durationMs", 0L).coerceAtLeast(0L),
+                                approval = when (item.optString("approval").lowercase()) {
+                                    "pending" -> ChatApproval.Pending
+                                    "allowed" -> ChatApproval.Allowed
+                                    "denied" -> ChatApproval.Denied
+                                    else -> null
                                 },
                             )
                         }

@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "rootfs": {
+    "version": "3.25.1",
+    "url": "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz",
+    "sha256": "ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964",
+    "size": 3801984
+  },
+  "runtime": {
+    "proot": {
+      "version": "5.1.107.105",
+      "file": "libproot.so",
+      "sha256": "052423fcc8a4c8c67f7b438ef9970f4c2360a37d9cb7c06f863aaeaa2473c2bd"
+    },
+    "loader": {
+      "version": "5.1.107.105",
+      "file": "libproot-loader.so",
+      "sha256": "1da54355333cca3fb6ee10e3b82a24df24fb230c99241ce83809bf9e240609b5"
+    },
+    "libtalloc": {
+      "version": "2.5.0",
+      "file": "libtalloc.so",
+      "sha256": "742b438c4d09e276985a61d44164c9de207b6d8cc268f3018cb3001961bcb309"
+    },
+    "libandroid-shmem": {
+      "version": "0.7",
+      "file": "libandroid-shmem.so",
+      "sha256": "84475798e07c8174dbbfaec70a827fdb02f19ffa69a589380c13e7507fd0e731"
+    }
+  }
+}

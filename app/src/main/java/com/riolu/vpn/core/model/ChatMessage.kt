@@ -33,13 +33,26 @@ data class ChatReply(
     val kind: ChatReplyKind = ChatReplyKind.Intermediate,
 )
 
-/** 工具、技能或插件的一次调用记录，首版只做展示，不真正执行 */
+/** 工具调用的确认状态：null 表示这类工具不需要用户点头 */
+enum class ChatApproval { Pending, Allowed, Denied }
+
+/**
+ * 工具、技能或插件的一次调用记录。
+ *
+ * 除了名字与状态，还记下这次调用的参数原文、执行输出、退出码与耗时，
+ * 方便在时间线上回看模型到底做了什么。
+ */
 data class ChatOp(
     val id: String,
     val kind: ChatOpKind = ChatOpKind.Tool,
     val name: String = "",
     val detail: String = "",
     val state: ChatOpState = ChatOpState.Done,
+    val args: String = "",
+    val output: String = "",
+    val exitCode: Int? = null,
+    val durationMs: Long = 0L,
+    val approval: ChatApproval? = null,
 )
 
 /**
