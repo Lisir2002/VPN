@@ -45,6 +45,16 @@ class UrlGuardTest {
     }
 
     @Test
+    fun 地址里的内网字面量被识别() {
+        listOf("127.0.0.1", "10.0.0.1", "192.168.1.5", "169.254.169.254", "::1", "[::1]").forEach { host ->
+            assertTrue("应拦截 $host", UrlGuard.isBlockedLiteralHost(host))
+        }
+        listOf("8.8.8.8", "example.com", "api.github.com").forEach { host ->
+            assertFalse("不应拦截 $host", UrlGuard.isBlockedLiteralHost(host))
+        }
+    }
+
+    @Test
     fun 本机域名与内网后缀被识别() {
         listOf("localhost", "LOCALHOST.", "a.localhost", "printer.local", "nas.lan", "x.internal", "y.home.arpa")
             .forEach { host -> assertTrue("应拦截 $host", UrlGuard.isBlockedHostName(host)) }

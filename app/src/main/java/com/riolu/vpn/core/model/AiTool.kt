@@ -30,15 +30,32 @@ data class AiToolResult(
     val isError: Boolean = false,
 )
 
+/** 一轮模型回复里的文本与它请求的工具调用、执行结果，按发生顺序排列 */
+data class AiToolRound(
+    val text: String = "",
+    val calls: List<AiToolCall> = emptyList(),
+    val results: List<AiToolResult> = emptyList(),
+)
+
 /**
  * 一轮请求的完整输入。
  *
- * 除了历史消息，还要带上可用的工具，以及上一轮模型请求的工具调用和这些调用的结果；
- * 协议回填工具结果的位置差别很大，统一用这份结构描述。
+ * 除了历史消息，还要带上可用的工具，以及本次回答里已经发生的多轮工具调用与结果；
+ * 各协议回填工具结果的位置差别很大，统一用 [rounds] 描述，旧字段用于单轮兼容。
  */
 data class AiTurn(
     val history: List<ChatMessage> = emptyList(),
     val tools: List<AiToolSpec> = emptyList(),
     val toolCalls: List<AiToolCall> = emptyList(),
     val toolResults: List<AiToolResult> = emptyList(),
-)
+    val rounds: List<AiToolRound> = emptyList(),
+) {
+    /** 把所有工具往返整理成按顺序排列的轮次，兼容只传单轮字段的调用方 */
+    fun toolRounds(): List<AiToolRound> = if (rounds.isNotEmpty()) {
+        rounds
+    } else if (toolCalls.isNotEmpty()) {
+        listOf(AiToolRound(calls = toolCalls, results = toolResults))
+    } else {
+        emptyList()
+    }
+}

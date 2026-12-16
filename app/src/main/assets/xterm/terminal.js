@@ -54,7 +54,12 @@
         return;
       }
       if (arg2 === undefined) {
-        fn.call(AndroidBridge, arg1);
+        /* 零参数方法不能多传一个 undefined，否则安卓桥可能按参数个数校验失败 */
+        if (arg1 === undefined) {
+          fn.call(AndroidBridge);
+        } else {
+          fn.call(AndroidBridge, arg1);
+        }
       } else {
         fn.call(AndroidBridge, arg1, arg2);
       }

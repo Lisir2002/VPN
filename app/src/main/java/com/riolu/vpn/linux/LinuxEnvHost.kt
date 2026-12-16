@@ -26,6 +26,7 @@ internal class LinuxEnvHost(private val context: Context, private val store: Lin
     fun buildCommand(
         command: List<String>,
         bindProc: Boolean = true,
+        fakeRoot: Boolean = true,
     ): Pair<List<String>, Map<String, String>> {
         val proot = File(nativeDir, "libproot.so").absolutePath
         val workDir = store.workDir.absolutePath
@@ -37,8 +38,11 @@ internal class LinuxEnvHost(private val context: Context, private val store: Lin
             if (bindProc) add("--bind=/proc")
             add("--bind=" + workDir + ":/root")
             add("--bind=" + tmpDir + ":/tmp")
-            // 以 root 身份进入，用户态里权限判断才正常
-            add("-0")
+            // 容器内 wget / apk 等命令需要 DNS 配置，按当前网络写入后绑定进 rootfs
+            val resolv = store.resolvConfFile
+            if (resolv.isFile) add("--bind=" + resolv.absolutePath + ":/etc/resolv.conf")
+            // 以 root 身份进入，用户态里权限判断才正常；记忆库进程要以普通用户身份跑 PostgreSQL
+            if (fakeRoot) add("-0")
             add("-w")
             add("/root")
             addAll(command)

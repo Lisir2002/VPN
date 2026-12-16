@@ -113,6 +113,9 @@ class LinuxEnvStore(private val context: Context) {
     val workDir: File = File(envDir, "work")
     val libDir: File = File(envDir, "lib")
     val tmpDir: File = File(envDir, "tmp")
+
+    /** 容器 /etc/resolv.conf 绑定的 DNS 配置，由 LinuxEnv 按当前网络生成 */
+    val resolvConfFile: File = File(envDir, "resolv.conf")
     private val markerFile: File = File(envDir, "rootfs.json")
     private val partFile: File = File(envDir, "rootfs.tar.gz.part")
     private val legacyArchive: File = File(envDir, "rootfs.tar.gz")

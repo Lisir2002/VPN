@@ -220,39 +220,50 @@ object AiChatClient {
                 },
             )
         }
-        if (turn.toolCalls.isNotEmpty()) {
-            messages.put(
-                JSONObject().apply {
-                    put("role", "assistant")
-                    put("content", JSONObject.NULL)
-                    put(
-                        "tool_calls",
-                        JSONArray().apply {
-                            turn.toolCalls.forEach { call ->
-                                put(
-                                    JSONObject().apply {
-                                        put("id", call.id)
-                                        put("type", "function")
-                                        put(
-                                            "function",
-                                            JSONObject().apply {
-                                                put("name", call.name)
-                                                put("arguments", call.arguments.ifBlank { "{}" })
-                                            },
-                                        )
-                                    },
-                                )
-                            }
-                        },
-                    )
-                },
-            )
-            turn.toolResults.forEach { result ->
+        turn.toolRounds().forEach { round ->
+            val text = round.text.trim()
+            if (round.calls.isNotEmpty()) {
                 messages.put(
                     JSONObject().apply {
-                        put("role", "tool")
-                        put("tool_call_id", result.callId)
-                        put("content", result.output)
+                        put("role", "assistant")
+                        put("content", if (text.isEmpty()) JSONObject.NULL else text)
+                        put(
+                            "tool_calls",
+                            JSONArray().apply {
+                                round.calls.forEach { call ->
+                                    put(
+                                        JSONObject().apply {
+                                            put("id", call.id)
+                                            put("type", "function")
+                                            put(
+                                                "function",
+                                                JSONObject().apply {
+                                                    put("name", call.name)
+                                                    put("arguments", call.arguments.ifBlank { "{}" })
+                                                },
+                                            )
+                                        },
+                                    )
+                                }
+                            },
+                        )
+                    },
+                )
+                round.calls.forEach { call ->
+                    val result = round.results.firstOrNull { it.callId == call.id }
+                    messages.put(
+                        JSONObject().apply {
+                            put("role", "tool")
+                            put("tool_call_id", call.id)
+                            put("content", result?.output ?: "工具没有返回结果")
+                        },
+                    )
+                }
+            } else if (text.isNotEmpty()) {
+                messages.put(
+                    JSONObject().apply {
+                        put("role", "assistant")
+                        put("content", text)
                     },
                 )
             }
@@ -308,24 +319,44 @@ object AiChatClient {
                 },
             )
         }
-        turn.toolCalls.forEach { call ->
-            input.put(
-                JSONObject().apply {
-                    put("type", "function_call")
-                    put("call_id", call.id)
-                    put("name", call.name)
-                    put("arguments", call.arguments.ifBlank { "{}" })
-                },
-            )
-        }
-        turn.toolResults.forEach { result ->
-            input.put(
-                JSONObject().apply {
-                    put("type", "function_call_output")
-                    put("call_id", result.callId)
-                    put("output", result.output)
-                },
-            )
+        turn.toolRounds().forEach { round ->
+            val text = round.text.trim()
+            if (text.isNotEmpty()) {
+                input.put(
+                    JSONObject().apply {
+                        put("role", "assistant")
+                        put(
+                            "content",
+                            JSONArray().put(
+                                JSONObject().apply {
+                                    put("type", "output_text")
+                                    put("text", text)
+                                },
+                            ),
+                        )
+                    },
+                )
+            }
+            round.calls.forEach { call ->
+                input.put(
+                    JSONObject().apply {
+                        put("type", "function_call")
+                        put("call_id", call.id)
+                        put("name", call.name)
+                        put("arguments", call.arguments.ifBlank { "{}" })
+                    },
+                )
+            }
+            round.calls.forEach { call ->
+                val result = round.results.firstOrNull { it.callId == call.id }
+                input.put(
+                    JSONObject().apply {
+                        put("type", "function_call_output")
+                        put("call_id", call.id)
+                        put("output", result?.output ?: "工具没有返回结果")
+                    },
+                )
+            }
         }
         return JSONObject().apply {
             put("model", model)
@@ -374,41 +405,63 @@ object AiChatClient {
                 },
             )
         }
-        if (turn.toolCalls.isNotEmpty()) {
-            messages.put(
-                JSONObject().apply {
-                    put("role", "assistant")
-                    put(
-                        "content",
-                        JSONArray().apply {
-                            turn.toolCalls.forEach { call ->
-                                put(
-                                    JSONObject().apply {
-                                        put("type", "tool_use")
-                                        put("id", call.id)
-                                        put("name", call.name)
-                                        put("input", parseArguments(call.arguments))
-                                    },
-                                )
-                            }
-                        },
-                    )
-                },
-            )
-            turn.toolResults.forEach { result ->
+        turn.toolRounds().forEach { round ->
+            val text = round.text.trim()
+            if (round.calls.isNotEmpty()) {
+                messages.put(
+                    JSONObject().apply {
+                        put("role", "assistant")
+                        put(
+                            "content",
+                            JSONArray().apply {
+                                if (text.isNotEmpty()) {
+                                    put(
+                                        JSONObject().apply {
+                                            put("type", "text")
+                                            put("text", text)
+                                        },
+                                    )
+                                }
+                                round.calls.forEach { call ->
+                                    put(
+                                        JSONObject().apply {
+                                            put("type", "tool_use")
+                                            put("id", call.id)
+                                            put("name", call.name)
+                                            put("input", parseArguments(call.arguments))
+                                        },
+                                    )
+                                }
+                            },
+                        )
+                    },
+                )
                 messages.put(
                     JSONObject().apply {
                         put("role", "user")
                         put(
                             "content",
-                            JSONArray().put(
-                                JSONObject().apply {
-                                    put("type", "tool_result")
-                                    put("tool_use_id", result.callId)
-                                    put("content", result.output)
-                                },
-                            ),
+                            JSONArray().apply {
+                                round.calls.forEach { call ->
+                                    val result = round.results.firstOrNull { it.callId == call.id }
+                                    put(
+                                        JSONObject().apply {
+                                            put("type", "tool_result")
+                                            put("tool_use_id", call.id)
+                                            put("content", result?.output ?: "工具没有返回结果")
+                                            if (result?.isError == true) put("is_error", true)
+                                        },
+                                    )
+                                }
+                            },
                         )
+                    },
+                )
+            } else if (text.isNotEmpty()) {
+                messages.put(
+                    JSONObject().apply {
+                        put("role", "assistant")
+                        put("content", text)
                     },
                 )
             }
@@ -456,47 +509,65 @@ object AiChatClient {
                 },
             )
         }
-        turn.toolCalls.forEach { call ->
-            contents.put(
-                JSONObject().apply {
-                    put("role", "model")
-                    put(
-                        "parts",
-                        JSONArray().put(
-                            JSONObject().apply {
-                                put(
-                                    "functionCall",
-                                    JSONObject().apply {
-                                        put("name", call.name)
-                                        put("args", parseArguments(call.arguments))
-                                    },
-                                )
+        turn.toolRounds().forEach { round ->
+            val text = round.text.trim()
+            if (round.calls.isNotEmpty()) {
+                contents.put(
+                    JSONObject().apply {
+                        put("role", "model")
+                        put(
+                            "parts",
+                            JSONArray().apply {
+                                if (text.isNotEmpty()) put(JSONObject().put("text", text))
+                                round.calls.forEach { call ->
+                                    put(
+                                        JSONObject().apply {
+                                            put(
+                                                "functionCall",
+                                                JSONObject().apply {
+                                                    put("name", call.name)
+                                                    put("args", parseArguments(call.arguments))
+                                                },
+                                            )
+                                        },
+                                    )
+                                }
                             },
-                        ),
-                    )
-                },
-            )
-        }
-        turn.toolResults.forEach { result ->
-            contents.put(
-                JSONObject().apply {
-                    put("role", "user")
-                    put(
-                        "parts",
-                        JSONArray().put(
-                            JSONObject().apply {
-                                put(
-                                    "functionResponse",
-                                    JSONObject().apply {
-                                        put("name", result.name)
-                                        put("response", JSONObject().put("result", result.output))
-                                    },
-                                )
+                        )
+                    },
+                )
+                contents.put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put(
+                            "parts",
+                            JSONArray().apply {
+                                round.calls.forEach { call ->
+                                    val result = round.results.firstOrNull { it.callId == call.id }
+                                    put(
+                                        JSONObject().apply {
+                                            put(
+                                                "functionResponse",
+                                                JSONObject().apply {
+                                                    put("name", call.name)
+                                                    put("response", JSONObject().put("result", result?.output ?: "工具没有返回结果"))
+                                                },
+                                            )
+                                        },
+                                    )
+                                }
                             },
-                        ),
-                    )
-                },
-            )
+                        )
+                    },
+                )
+            } else if (text.isNotEmpty()) {
+                contents.put(
+                    JSONObject().apply {
+                        put("role", "model")
+                        put("parts", JSONArray().put(JSONObject().put("text", text)))
+                    },
+                )
+            }
         }
         return JSONObject().apply {
             put("contents", contents)

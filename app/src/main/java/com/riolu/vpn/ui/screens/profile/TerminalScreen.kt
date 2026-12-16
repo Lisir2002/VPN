@@ -158,6 +158,7 @@ internal fun TerminalScreen(
             .onUnmappableCharacter(CodingErrorAction.REPLACE)
         val chars = CharBuffer.allocate(16 * 1024)
         val tail = StringBuilder()
+        var firstOutputLogged = false
         try {
             opened.events.collect { event ->
                 when (event) {
@@ -169,6 +170,10 @@ internal fun TerminalScreen(
                             chars.flip()
                             if (chars.hasRemaining()) {
                                 val text = chars.toString()
+                                if (!firstOutputLogged) {
+                                    firstOutputLogged = true
+                                    RioluLogger.i("Terminal", "收到首批输出：" + text.take(200))
+                                }
                                 if (tail.length < 4096) tail.append(text.take(4096 - tail.length))
                                 bridge.write(text)
                             }
@@ -363,6 +368,8 @@ internal fun TerminalScreen(
                                     return
                                 }
                                 view?.requestFocus()
+                                // 页面脚本可能已经通过 onReady 通知过，这里兜底再触发一次，两者幂等
+                                bridge.markPageReady()
                             }
                         }
                         setOnTouchListener { view, _ ->
@@ -845,21 +852,31 @@ internal class TerminalBridge {
         web?.post { onError?.invoke(text) }
     }
 
+    /** 页面脚本初始化完成或页面加载完成时调用：只生效一次，把启动期间的输出补写进终端 */
+    private fun deliverReady(view: WebView) {
+        val queued = synchronized(lock) {
+            if (ready) return
+            ready = true
+            val text = pending.toString()
+            pending.setLength(0)
+            text
+        }
+        if (queued.isNotEmpty()) {
+            evaluate(view, "window.RioluTerminal && window.RioluTerminal.write(" + JSONObject.quote(queued) + ");")
+        }
+        evaluate(view, "window.RioluTerminal && window.RioluTerminal.setFontSize(" + fontSize + ");")
+    }
+
     @JavascriptInterface
     fun onReady() {
         val view = web ?: return
-        view.post {
-            val queued = synchronized(lock) {
-                ready = true
-                val text = pending.toString()
-                pending.setLength(0)
-                text
-            }
-            if (queued.isNotEmpty()) {
-                evaluate(view, "window.RioluTerminal && window.RioluTerminal.write(" + JSONObject.quote(queued) + ");")
-            }
-            evaluate(view, "window.RioluTerminal && window.RioluTerminal.setFontSize(" + fontSize + ");")
-        }
+        view.post { deliverReady(view) }
+    }
+
+    /** WebView 页面加载完成后由原生侧兜底通知，避免脚本桥接未触发时输出一直积压 */
+    fun markPageReady() {
+        val view = web ?: return
+        view.post { deliverReady(view) }
     }
 
     /** 调整字号，页面未就绪时先记住，就绪后统一应用 */
