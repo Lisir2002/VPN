@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -14,6 +17,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -46,13 +52,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -66,24 +78,19 @@ import com.riolu.vpn.linux.LinuxEvent
 import com.riolu.vpn.linux.LinuxSession
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.ui.icons.RioluIcons
+import com.riolu.vpn.ui.theme.ColorTokens
+import com.riolu.vpn.ui.theme.LocalTokens
+import com.riolu.vpn.ui.theme.dangerColor
+import com.riolu.vpn.ui.theme.progressColor
+import com.riolu.vpn.ui.theme.successColor
+import com.riolu.vpn.ui.theme.warningColor
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
-
-/** 终端固定使用深色配色，与页面里的 xterm 主题一致，加载瞬间不会闪白 */
-private val TermBackground = Color(0xFF0A0B0D)
-private val TermSurface = Color(0xFF14171C)
-private val TermSurfaceHigh = Color(0xFF1D2128)
-private val TermBorder = Color(0xFF292E37)
-private val TermText = Color(0xFFF1F3F5)
-private val TermTextSecondary = Color(0xFF9AA2AE)
-private val TermTextTertiary = Color(0xFF69717E)
-private val TermRunning = Color(0xFF63D68B)
-private val TermWaiting = Color(0xFFE5B454)
-private val TermDanger = Color(0xFFE86A6A)
+import java.util.Locale
 
 /** 终端页面与脚本都来自安装包内 assets，只允许访问这个前缀 */
 private const val TERMINAL_ASSET_PREFIX = "file:///android_asset/xterm/"
@@ -104,7 +111,7 @@ private sealed interface TerminalPhase {
 /**
  * 终端页：本地 Linux 环境里的一个交互 shell。
  *
- * 顶栏、终端区、快捷按键条固定在深色主题内；
+ * 顶栏、终端区、输入条与快捷按键条都跟随应用当前主题令牌；
  * 启动中显示轻量提示，会话结束后保留终端内容并在底部给出重连入口，
  * 不再用弹窗盖住真正的错误输出。
  */
@@ -116,17 +123,27 @@ internal fun TerminalScreen(
     onOpenLinuxEnv: () -> Unit,
 ) {
     val context = LocalContext.current
+    val tokens = LocalTokens.current
     val bridge = remember { TerminalBridge() }
     var phase by remember { mutableStateOf<TerminalPhase>(TerminalPhase.Starting) }
     var modeLabel by remember { mutableStateOf("") }
     var attempt by remember { mutableIntStateOf(0) }
     var fontSize by remember { mutableIntStateOf(DEFAULT_FONT_SIZE) }
     var webView by remember { mutableStateOf<WebView?>(null) }
+    var input by rememberSaveable { mutableStateOf("") }
+    val inputFocus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
 
     SideEffect {
         bridge.onError = { message ->
             phase = TerminalPhase.Failed("终端界面加载失败：" + message)
             RioluLogger.e("Terminal", "终端界面错误：" + message)
+        }
+        bridge.onTerminalTap = {
+            if (phase == TerminalPhase.Running) {
+                runCatching { inputFocus.requestFocus() }
+                keyboard?.show()
+            }
         }
     }
 
@@ -134,9 +151,15 @@ internal fun TerminalScreen(
         bridge.applyFontSize(fontSize)
     }
 
+    LaunchedEffect(tokens, webView) {
+        webView?.setBackgroundColor(tokens.bgBase.toArgbInt())
+        bridge.applyTheme(tokens)
+    }
+
     LaunchedEffect(attempt) {
         phase = TerminalPhase.Starting
         modeLabel = ""
+        input = ""
         bridge.clearScreen()
         val env = repo.linuxEnv
         if (!env.isReady()) {
@@ -150,7 +173,7 @@ internal fun TerminalScreen(
             return@LaunchedEffect
         }
         bridge.session = opened
-        modeLabel = if (opened.mode == LinuxSession.MODE_ISOLATED) "独立进程" else "兼容模式"
+        modeLabel = if (opened.mode == LinuxSession.MODE_ISOLATED) "内置 Alpine · 独立进程" else "内置 Alpine · 兼容模式"
         phase = TerminalPhase.Running
         RioluLogger.i("Terminal", "终端会话已启动 mode=" + opened.mode)
         val decoder = StandardCharsets.UTF_8.newDecoder()
@@ -182,7 +205,7 @@ internal fun TerminalScreen(
                     }
 
                     is LinuxEvent.Exit -> {
-                        val notice = "\r\n\u001b[38;5;110m[会话已结束，退出码 " + event.code + "]\u001b[0m\r\n"
+                        val notice = "\r\n\u001b[2m[会话已结束，退出码 " + event.code + "]\u001b[0m\r\n"
                         bridge.write(notice)
                         phase = TerminalPhase.Ended(event.code)
                         RioluLogger.w(
@@ -193,7 +216,7 @@ internal fun TerminalScreen(
                     }
 
                     is LinuxEvent.Failure -> {
-                        bridge.write("\r\n\u001b[38;5;203m[启动失败：" + event.message + "]\u001b[0m\r\n")
+                        bridge.write("\r\n\u001b[31m[启动失败：" + event.message + "]\u001b[0m\r\n")
                         phase = TerminalPhase.Failed(event.message)
                         RioluLogger.e("Terminal", "终端启动失败：" + event.message)
                     }
@@ -214,9 +237,9 @@ internal fun TerminalScreen(
     }
 
     val statusColor = when (phase) {
-        TerminalPhase.Starting, TerminalPhase.NeedInstall -> TermWaiting
-        TerminalPhase.Running -> TermRunning
-        is TerminalPhase.Ended, is TerminalPhase.Failed -> TermDanger
+        TerminalPhase.Starting, TerminalPhase.NeedInstall -> tokens.warningColor
+        TerminalPhase.Running -> tokens.successColor
+        is TerminalPhase.Ended, is TerminalPhase.Failed -> tokens.dangerColor
     }
     val subtitle = when (val current = phase) {
         TerminalPhase.Starting -> "正在连接…"
@@ -229,11 +252,11 @@ internal fun TerminalScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(TermBackground)
+            .background(tokens.bgBase)
             .navigationBarsPadding()
             .imePadding(),
     ) {
-        // 深色专用顶栏：返回、标题、运行状态、字号调节
+        // 顶栏：返回、标题、运行状态、字号调节
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -256,7 +279,7 @@ internal fun TerminalScreen(
                 Icon(
                     imageVector = RioluIcons.back,
                     contentDescription = "返回",
-                    tint = TermText,
+                    tint = tokens.textPrimary,
                     modifier = Modifier.size(20.dp),
                 )
             }
@@ -269,7 +292,7 @@ internal fun TerminalScreen(
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = 0.3.sp,
                     ),
-                    color = TermText,
+                    color = tokens.textPrimary,
                     maxLines = 1,
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -284,7 +307,7 @@ internal fun TerminalScreen(
                     Text(
                         text = subtitle,
                         style = TextStyle(fontSize = 11.sp),
-                        color = TermTextSecondary,
+                        color = tokens.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -306,7 +329,7 @@ internal fun TerminalScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(1.dp)
-                .background(TermBorder.copy(alpha = 0.6f)),
+                .background(tokens.border.copy(alpha = 0.6f)),
         )
 
         Box(
@@ -335,7 +358,7 @@ internal fun TerminalScreen(
                         settings.allowFileAccessFromFileURLs = false
                         settings.allowUniversalAccessFromFileURLs = false
                         settings.blockNetworkLoads = true
-                        setBackgroundColor(TermBackground.toArgbInt())
+                        setBackgroundColor(tokens.bgBase.toArgbInt())
                         addJavascriptInterface(bridge, "AndroidBridge")
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(
@@ -367,16 +390,33 @@ internal fun TerminalScreen(
                                     view?.stopLoading()
                                     return
                                 }
-                                view?.requestFocus()
                                 // 页面脚本可能已经通过 onReady 通知过，这里兜底再触发一次，两者幂等
                                 bridge.markPageReady()
                             }
                         }
-                        setOnTouchListener { view, _ ->
-                            if (!view.hasFocus()) view.requestFocus()
+                        val touchSlop = ViewConfiguration.get(webContext).scaledTouchSlop
+                        var downX = 0f
+                        var downY = 0f
+                        setOnTouchListener { _, event ->
+                            when (event.actionMasked) {
+                                MotionEvent.ACTION_DOWN -> {
+                                    downX = event.x
+                                    downY = event.y
+                                }
+                                MotionEvent.ACTION_UP -> {
+                                    val dx = event.x - downX
+                                    val dy = event.y - downY
+                                    if (dx * dx + dy * dy <= touchSlop * touchSlop) {
+                                        bridge.onTerminalTap?.invoke()
+                                    }
+                                }
+                            }
                             false
                         }
-                        loadUrl("file:///android_asset/xterm/terminal.html")
+                        val initialTheme = "bg=" + Uri.encode(tokens.bgBase.toCssHex()) +
+                            "&fg=" + Uri.encode(tokens.textPrimary.toCssHex()) +
+                            "&dark=" + if (tokens.isDark) "1" else "0"
+                        loadUrl("file:///android_asset/xterm/terminal.html?" + initialTheme)
                     }
                 },
             )
@@ -387,26 +427,26 @@ internal fun TerminalScreen(
                     modifier = Modifier
                         .align(Alignment.Center)
                         .clip(RoundedCornerShape(20.dp))
-                        .background(TermSurface)
-                        .border(1.dp, TermBorder, RoundedCornerShape(20.dp))
+                        .background(tokens.bgSurface)
+                        .border(1.dp, tokens.border, RoundedCornerShape(20.dp))
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(15.dp),
                         strokeWidth = 1.6.dp,
-                        color = TermTextSecondary,
+                        color = tokens.textSecondary,
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
                         text = "正在启动本地终端…",
                         style = TextStyle(fontSize = 13.sp),
-                        color = TermTextSecondary,
+                        color = tokens.textSecondary,
                     )
                 }
             }
 
-            // 启动失败或尚未安装：深色卡片提示
+            // 启动失败或尚未安装：卡片提示
             when (val current = phase) {
                 TerminalPhase.NeedInstall -> TerminalOverlayCard(
                     icon = RioluIcons.download,
@@ -440,8 +480,8 @@ internal fun TerminalScreen(
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .background(TermSurface)
-                        .border(1.dp, TermBorder, RoundedCornerShape(16.dp))
+                        .background(tokens.bgSurface)
+                        .border(1.dp, tokens.border, RoundedCornerShape(16.dp))
                         .padding(start = 12.dp, end = 8.dp, top = 9.dp, bottom = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -449,13 +489,13 @@ internal fun TerminalScreen(
                         modifier = Modifier
                             .size(28.dp)
                             .clip(CircleShape)
-                            .background(TermDanger.copy(alpha = 0.14f)),
+                            .background(tokens.dangerColor.copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             imageVector = RioluIcons.warning,
                             contentDescription = null,
-                            tint = TermDanger,
+                            tint = tokens.dangerColor,
                             modifier = Modifier.size(15.dp),
                         )
                     }
@@ -464,13 +504,13 @@ internal fun TerminalScreen(
                         Text(
                             text = "终端会话已结束",
                             style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-                            color = TermText,
+                            color = tokens.textPrimary,
                         )
                         Spacer(modifier = Modifier.height(1.dp))
                         Text(
                             text = "退出码 " + code + "，上方保留了输出",
                             style = TextStyle(fontSize = 11.sp),
-                            color = TermTextSecondary,
+                            color = tokens.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -486,25 +526,35 @@ internal fun TerminalScreen(
             }
         }
 
-        // 快捷按键条：只在会话运行时可点，输入直接送到 PTY
+        // 原生命令输入条：软键盘输入先进入这里，发送时整行送到 PTY；
+        // xterm 的隐藏输入框在移动端 WebView 上不可靠，终端区只负责渲染与滚动。
         if (phase == TerminalPhase.Running) {
+            TerminalInputBar(
+                value = input,
+                onValueChange = { input = it },
+                focusRequester = inputFocus,
+                onSend = {
+                    val line = input
+                    input = ""
+                    bridge.onInput(line + "\r")
+                    runCatching { inputFocus.requestFocus() }
+                    keyboard?.show()
+                },
+            )
             TerminalQuickKeys(
                 onKey = { sequence ->
                     bridge.onInput(sequence)
-                    bridge.focus()
                 },
                 onPaste = {
                     val pasted = readClipboardText(context)
                     if (pasted.isNullOrEmpty()) {
                         Toast.makeText(context, "剪贴板没有可粘贴的文字", Toast.LENGTH_SHORT).show()
                     } else {
-                        bridge.onInput(pasted)
-                        bridge.focus()
+                        input += pasted.replace("\r\n", "\n").replace("\n", " ")
                     }
                 },
                 onClear = {
                     bridge.clearScreen()
-                    bridge.focus()
                 },
             )
         }
@@ -518,6 +568,7 @@ private fun TerminalBarButton(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
+    val tokens = LocalTokens.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.94f else 1f, label = "termBarScale")
@@ -530,8 +581,8 @@ private fun TerminalBarButton(
                 scaleY = scale
             }
             .clip(RoundedCornerShape(10.dp))
-            .background(if (pressed) TermSurfaceHigh else TermSurface)
-            .border(1.dp, TermBorder, RoundedCornerShape(10.dp))
+            .background(if (pressed) tokens.bgFill else tokens.bgSurface)
+            .border(1.dp, tokens.border, RoundedCornerShape(10.dp))
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -543,13 +594,13 @@ private fun TerminalBarButton(
         Text(
             text = label,
             style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-            color = if (enabled) TermTextSecondary else TermTextTertiary.copy(alpha = 0.45f),
+            color = if (enabled) tokens.textSecondary else tokens.textTertiary.copy(alpha = 0.45f),
             maxLines = 1,
         )
     }
 }
 
-/** 深色提示卡片 */
+/** 提示卡片 */
 @Composable
 private fun TerminalOverlayCard(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -561,13 +612,14 @@ private fun TerminalOverlayCard(
     secondaryText: String? = null,
     onSecondary: (() -> Unit)? = null,
 ) {
+    val tokens = LocalTokens.current
     Column(
         modifier = modifier
             .padding(horizontal = 24.dp)
             .fillMaxWidth()
             .clip(RoundedCornerShape(22.dp))
-            .background(TermSurface)
-            .border(1.dp, TermBorder, RoundedCornerShape(22.dp))
+            .background(tokens.bgSurface)
+            .border(1.dp, tokens.border, RoundedCornerShape(22.dp))
             .padding(horizontal = 20.dp, vertical = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -575,13 +627,13 @@ private fun TerminalOverlayCard(
             modifier = Modifier
                 .size(44.dp)
                 .clip(CircleShape)
-                .background(TermSurfaceHigh),
+                .background(tokens.bgFill),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = TermText,
+                tint = tokens.textPrimary,
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -589,14 +641,14 @@ private fun TerminalOverlayCard(
         Text(
             text = title,
             style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
-            color = TermText,
+            color = tokens.textPrimary,
             textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = message,
             style = TextStyle(fontSize = 12.sp, lineHeight = 18.sp),
-            color = TermTextSecondary,
+            color = tokens.textSecondary,
             textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(16.dp))
@@ -620,7 +672,7 @@ private fun TerminalOverlayCard(
     }
 }
 
-/** 胶囊按钮：白底黑字为主操作，深色描边为次操作 */
+/** 胶囊按钮：反色填充为主操作，描边为次操作 */
 @Composable
 private fun TerminalPillButton(
     text: String,
@@ -629,6 +681,7 @@ private fun TerminalPillButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val tokens = LocalTokens.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.97f else 1f, label = "termPillScale")
@@ -642,13 +695,13 @@ private fun TerminalPillButton(
             .clip(RoundedCornerShape(22.dp))
             .background(
                 when {
-                    !enabled -> TermSurfaceHigh
-                    filled -> if (pressed) Color(0xFFD9DDE3) else TermText
-                    else -> if (pressed) TermSurfaceHigh else Color.Transparent
+                    !enabled -> tokens.bgFill
+                    filled -> if (pressed) tokens.textPrimary.copy(alpha = 0.84f) else tokens.textPrimary
+                    else -> if (pressed) tokens.bgFill else Color.Transparent
                 },
             )
             .then(
-                if (filled) Modifier else Modifier.border(1.dp, TermBorder, RoundedCornerShape(22.dp)),
+                if (filled) Modifier else Modifier.border(1.dp, tokens.border, RoundedCornerShape(22.dp)),
             )
             .clickable(
                 interactionSource = interaction,
@@ -662,10 +715,82 @@ private fun TerminalPillButton(
         Text(
             text = text,
             style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-            color = if (filled) TermBackground else TermText,
+            color = when {
+                !enabled -> tokens.textTertiary
+                filled -> tokens.textInverse
+                else -> tokens.textPrimary
+            },
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** 原生命令输入条：接收系统输入法文字，发送时追加回车送到 PTY */
+@Composable
+private fun TerminalInputBar(
+    value: String,
+    onValueChange: (String) -> Unit,
+    focusRequester: FocusRequester,
+    onSend: () -> Unit,
+) {
+    val tokens = LocalTokens.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(tokens.bgBase)
+            .padding(start = 10.dp, end = 10.dp, top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 42.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(tokens.bgSurface)
+                .border(1.dp, tokens.border, RoundedCornerShape(14.dp))
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester),
+                singleLine = true,
+                textStyle = TextStyle(
+                    fontSize = 13.sp,
+                    color = tokens.textPrimary,
+                    fontFamily = FontFamily.Monospace,
+                ),
+                cursorBrush = SolidColor(tokens.textPrimary),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { onSend() }),
+                decorationBox = { innerTextField ->
+                    if (value.isEmpty()) {
+                        Text(
+                            text = "输入命令，回车发送到内置 Linux",
+                            style = TextStyle(
+                                fontSize = 13.sp,
+                                color = tokens.textTertiary,
+                                fontFamily = FontFamily.Monospace,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    innerTextField()
+                },
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        TerminalPillButton(
+            text = "发送",
+            filled = true,
+            enabled = true,
+            onClick = onSend,
         )
     }
 }
@@ -677,6 +802,7 @@ private fun TerminalQuickKeys(
     onPaste: () -> Unit,
     onClear: () -> Unit,
 ) {
+    val tokens = LocalTokens.current
     val keys = remember {
         listOf(
             "ESC" to "\u001b",
@@ -692,8 +818,8 @@ private fun TerminalQuickKeys(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(TermBackground)
-            .border(width = 1.dp, color = TermBorder.copy(alpha = 0.55f), shape = RoundedCornerShape(0.dp))
+            .background(tokens.bgBase)
+            .border(width = 1.dp, color = tokens.border.copy(alpha = 0.55f), shape = RoundedCornerShape(0.dp))
             .padding(vertical = 8.dp),
     ) {
         Row(
@@ -715,6 +841,7 @@ private fun TerminalQuickKeys(
 
 @Composable
 private fun TerminalKeyChip(label: String, onClick: () -> Unit) {
+    val tokens = LocalTokens.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.93f else 1f, label = "termKeyScale")
@@ -726,8 +853,8 @@ private fun TerminalKeyChip(label: String, onClick: () -> Unit) {
                 scaleY = scale
             }
             .clip(RoundedCornerShape(10.dp))
-            .background(if (pressed) TermSurfaceHigh else TermSurface)
-            .border(1.dp, if (pressed) TermTextTertiary else TermBorder, RoundedCornerShape(10.dp))
+            .background(if (pressed) tokens.bgFill else tokens.bgSurface)
+            .border(1.dp, if (pressed) tokens.textTertiary else tokens.border, RoundedCornerShape(10.dp))
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -743,7 +870,7 @@ private fun TerminalKeyChip(label: String, onClick: () -> Unit) {
                 fontWeight = FontWeight.Medium,
                 fontFamily = FontFamily.Monospace,
             ),
-            color = if (pressed) TermText else TermTextSecondary,
+            color = if (pressed) tokens.textPrimary else tokens.textSecondary,
             maxLines = 1,
             softWrap = false,
         )
@@ -756,6 +883,70 @@ private fun Color.toArgbInt(): Int = android.graphics.Color.argb(
     (green * 255f + 0.5f).toInt(),
     (blue * 255f + 0.5f).toInt(),
 )
+
+private fun Color.toCssHex(): String = String.format(
+    Locale.US,
+    "#%02X%02X%02X",
+    (red * 255f + 0.5f).toInt().coerceIn(0, 255),
+    (green * 255f + 0.5f).toInt().coerceIn(0, 255),
+    (blue * 255f + 0.5f).toInt().coerceIn(0, 255),
+)
+
+private fun Color.toCssRgba(): String = String.format(
+    Locale.US,
+    "rgba(%d, %d, %d, %.2f)",
+    (red * 255f + 0.5f).toInt().coerceIn(0, 255),
+    (green * 255f + 0.5f).toInt().coerceIn(0, 255),
+    (blue * 255f + 0.5f).toInt().coerceIn(0, 255),
+    alpha.coerceIn(0f, 1f),
+)
+
+/**
+ * 把应用主题令牌映射为 xterm 主题。
+ * 背景、正文、光标直接用当前令牌；ANSI 状态色按明暗取可读的色值，
+ * 保证亮色主题下终端文字不会因为白底亮黄而看不清。
+ */
+private fun terminalXtermTheme(tokens: ColorTokens): JSONObject {
+    val danger = tokens.dangerColor.toCssHex()
+    val success = tokens.successColor.toCssHex()
+    val warning = tokens.warningColor.toCssHex()
+    val progress = tokens.progressColor.toCssHex()
+    val magenta = if (tokens.isDark) "#B88CF0" else "#7A3FB8"
+    val cyan = if (tokens.isDark) "#54C7C3" else "#0E7C7B"
+    val black = if (tokens.isDark) tokens.bgRaised.toCssHex() else tokens.textPrimary.toCssHex()
+    val white = if (tokens.isDark) "#D5DAE1" else tokens.textTertiary.toCssHex()
+    val brightBlack = tokens.textTertiary.toCssHex()
+    val brightRed = if (tokens.isDark) "#F58C8C" else danger
+    val brightGreen = if (tokens.isDark) "#86E6A7" else success
+    val brightYellow = if (tokens.isDark) "#F2CB79" else warning
+    val brightBlue = if (tokens.isDark) "#8DBBF5" else progress
+    val brightMagenta = if (tokens.isDark) "#CDA8F5" else "#8E5DBF"
+    val brightCyan = if (tokens.isDark) "#7DDAD6" else "#137F7D"
+    val brightWhite = tokens.textPrimary.toCssHex()
+    return JSONObject().apply {
+        put("background", tokens.bgBase.toCssHex())
+        put("foreground", tokens.textPrimary.toCssHex())
+        put("cursor", tokens.textPrimary.toCssHex())
+        put("cursorAccent", tokens.bgBase.toCssHex())
+        put("selectionBackground", tokens.border.copy(alpha = if (tokens.isDark) 0.78f else 0.55f).toCssRgba())
+        put("black", black)
+        put("red", danger)
+        put("green", success)
+        put("yellow", warning)
+        put("blue", progress)
+        put("magenta", magenta)
+        put("cyan", cyan)
+        put("white", white)
+        put("brightBlack", brightBlack)
+        put("brightRed", brightRed)
+        put("brightGreen", brightGreen)
+        put("brightYellow", brightYellow)
+        put("brightBlue", brightBlue)
+        put("brightMagenta", brightMagenta)
+        put("brightCyan", brightCyan)
+        put("brightWhite", brightWhite)
+    }
+}
 
 private fun readClipboardText(context: Context): String? {
     val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
@@ -789,11 +980,18 @@ internal class TerminalBridge {
     /** 页面脚本报错时回调到界面 */
     var onError: ((String) -> Unit)? = null
 
+    /** 点击终端区域时回调，通知界面把焦点交给原生命令输入框 */
+    var onTerminalTap: (() -> Unit)? = null
+
     private val lock = Any()
     private var ready = false
     private val pending = StringBuilder()
     @Volatile
     private var fontSize = DEFAULT_FONT_SIZE
+    @Volatile
+    private var themeJson: String? = null
+    @Volatile
+    private var themeDark: Boolean = true
 
     /** 把一段输出写进终端 */
     fun write(text: String) {
@@ -861,6 +1059,7 @@ internal class TerminalBridge {
             pending.setLength(0)
             text
         }
+        applyThemeScript(view)
         if (queued.isNotEmpty()) {
             evaluate(view, "window.RioluTerminal && window.RioluTerminal.write(" + JSONObject.quote(queued) + ");")
         }
@@ -898,18 +1097,38 @@ internal class TerminalBridge {
         }
     }
 
-    /** 请求页面聚焦隐藏输入框，便于从快捷按键返回键盘 */
-    fun focus() {
+    /** 应用当前主题令牌；页面未就绪时先记住，就绪后再注入 */
+    fun applyTheme(tokens: ColorTokens) {
+        val json = terminalXtermTheme(tokens).toString()
+        synchronized(lock) {
+            themeJson = json
+            themeDark = tokens.isDark
+        }
         val view = web ?: return
         view.post {
-            evaluate(view, "window.RioluTerminal && window.RioluTerminal.focus();")
+            synchronized(lock) { if (!ready) return@post }
+            applyThemeScript(view)
         }
+    }
+
+    private fun applyThemeScript(view: WebView) {
+        val json: String
+        val dark: Boolean
+        synchronized(lock) {
+            json = themeJson ?: return
+            dark = themeDark
+        }
+        evaluate(
+            view,
+            "window.RioluTerminal && window.RioluTerminal.setTheme(" + json + ", " + dark + ");",
+        )
     }
 
     /** 页面销毁时断开引用，避免再把脚本送到已经销毁的 WebView */
     fun release() {
         web = null
         onError = null
+        onTerminalTap = null
     }
 
     private companion object {
