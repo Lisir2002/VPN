@@ -135,6 +135,7 @@ object KernelManager {
         tmp.delete()
 
         val result = runCatching {
+            RioluLogger.i(TAG, "开始下载内核：${pkg.tag}，压缩包 ${pkg.gzipSize} 字节")
             onStage(KernelStage.Connecting)
             var started = false
             ChunkedDownload.fetch(
@@ -160,7 +161,7 @@ object KernelManager {
             if (!gzipSha.equals(pkg.gzipSha256, ignoreCase = true)) {
                 throw IOException("下载内容与清单不一致")
             }
-
+            RioluLogger.i(TAG, "内核压缩包校验通过，开始解压安装")
             onStage(KernelStage.Installing)
             GZIPInputStream(FileInputStream(tmp)).use { gz ->
                 FileOutputStream(staging).use { out -> gz.copyTo(out) }

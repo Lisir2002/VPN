@@ -41,7 +41,7 @@ internal object TarReader {
             val payload = readPayload(input, size)
             when (type) {
                 'L' -> {
-                    longName = String(payload, 0, payload.size - 1).trimEnd('\u0000')
+                    longName = String(payload).trimEnd('\u0000')
                     continue
                 }
 
@@ -71,9 +71,11 @@ internal object TarReader {
                 }
 
                 '2' -> {
-                    // 符号链接：目标原样保留（如 /bin/busybox 或相对路径），由 proot 在 guest 根里解析
+                    // 符号链接：目标在头部 linkname 字段（条目内容为空），
+                    // 原样保留（如 /bin/busybox 或相对路径），由 proot 在 guest 根里解析
+                    val link = header.linkName
+                    if (link.isEmpty()) continue
                     outFile.parentFile?.mkdirs()
-                    val link = String(payload, 0, payload.size - 1).trimEnd('\u0000')
                     runCatching {
                         Files.deleteIfExists(outFile.toPath())
                         Files.createSymbolicLink(outFile.toPath(), Paths.get(link))
@@ -81,9 +83,10 @@ internal object TarReader {
                 }
 
                 '1' -> {
-                    // 硬链接：目标已在前面解出，直接建链接
+                    // 硬链接：目标同样在头部 linkname 字段，目标已在前面解出，直接建链接
+                    val link = header.linkName.removePrefix("./")
+                    if (link.isEmpty() || link.startsWith("/") || link.split("/").contains("..")) continue
                     outFile.parentFile?.mkdirs()
-                    val link = String(payload, 0, payload.size - 1).trimEnd('\u0000').removePrefix("./")
                     val source = File(target, link)
                     runCatching {
                         Files.deleteIfExists(outFile.toPath())
@@ -117,6 +120,7 @@ internal object TarReader {
         val size: Long,
         val mode: Int,
         val type: Char,
+        val linkName: String,
     )
 
     /** 读一个 512 字节的头；遇到全零块就跳过继续读 */
@@ -132,11 +136,12 @@ internal object TarReader {
             if (block.all { it == 0.toByte() }) continue
             val name = field(block, 0, 100)
             val mode = field(block, 100, 8).toIntOrNull(8) ?: 0
-            val size = field(block, 124, 12).toLongOrNull(8) ?: 0L
+            val size = field(block, 124, 12).trim().toLongOrNull(8) ?: 0L
             val type = block[156].toInt().toChar()
+            val linkName = field(block, 157, 100)
             val prefix = field(block, 345, 155)
             val full = if (prefix.isEmpty()) name else prefix.trimEnd('\u0000') + "/" + name
-            return Header(full.trimEnd('\u0000'), size, mode, type)
+            return Header(full.trimEnd('\u0000'), size, mode, type, linkName)
         }
     }
 

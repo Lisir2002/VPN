@@ -98,11 +98,16 @@ object GithubMirror {
             probeAll(pending, deadline)
         }
         val after = System.currentTimeMillis()
-        candidates.mapNotNull { url ->
+        val result = candidates.mapNotNull { url ->
             val entry = cache[keyOf(url)] ?: return@mapNotNull null
             if (!entry.ok || after - entry.at > OK_TTL_MS) return@mapNotNull null
             Route(url, entry.latencyMs, entry.rangeOk, 0L)
         }.sortedBy { it.latencyMs }
+        if (pending.isNotEmpty()) {
+            val first = result.firstOrNull()?.let { label(it.url) } ?: "无"
+            RioluLogger.i(TAG, "线路探测完成：${result.size}/${candidates.size} 条可用，首选 $first")
+        }
+        result
     }
 
     /**
@@ -231,10 +236,16 @@ object GithubMirror {
         val started = System.currentTimeMillis()
         try {
             call.execute().use { response ->
-                if (!response.isSuccessful) return null
+                if (!response.isSuccessful) {
+                    RioluLogger.w(TAG, "线路探测失败：${label(url)}，HTTP ${response.code}")
+                    return null
+                }
                 // 代理站的停放页、错误页也是 200，但内容是 HTML；要下载的文件不会是 HTML
                 val type = response.header("Content-Type").orEmpty().lowercase()
-                if (type.contains("text/html")) return null
+                if (type.contains("text/html")) {
+                    RioluLogger.w(TAG, "线路探测失败：${label(url)}，返回的是网页内容")
+                    return null
+                }
                 val rangeOk = response.code == 206
                 var total = 0L
                 if (rangeOk) total = parseTotal(response.header("Content-Range"))
@@ -248,6 +259,12 @@ object GithubMirror {
                 )
             }
         } catch (error: Throwable) {
+            if (error.message?.contains("canceled", ignoreCase = true) != true) {
+                RioluLogger.w(
+                    TAG,
+                    "线路探测失败：${label(url)}，${error.message ?: error.javaClass.simpleName}",
+                )
+            }
             return null
         } finally {
             calls.remove(call)

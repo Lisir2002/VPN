@@ -110,6 +110,7 @@ object AppDownloader {
             verify(file, release)
             file
         }.getOrElse {
+            RioluLogger.w(TAG, "本地安装包校验未通过，已丢弃：${file.name}（${it.message}）")
             runCatching { file.delete() }
             null
         }

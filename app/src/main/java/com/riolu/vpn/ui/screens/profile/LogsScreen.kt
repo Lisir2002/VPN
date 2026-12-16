@@ -421,7 +421,7 @@ private val LogsHelp = HelpContent(
     sections = listOf(
         HelpSection(
             heading = "记录范围",
-            body = "启动、登录与游客模式、隧道连接与断开、节点切换与测速、订阅更新、内核与应用更新、分流名单、权限变化与崩溃快照都会写入日志。",
+            body = "启动、登录与游客模式、隧道连接与断开、节点切换与测速、订阅更新、内核/字体包/应用安装包与 Linux 环境的下载校验和解包、分流名单、权限变化与崩溃快照都会写入日志。",
         ),
         HelpSection(
             heading = "级别",
