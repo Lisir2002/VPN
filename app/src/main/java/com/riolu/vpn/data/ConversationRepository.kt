@@ -5,11 +5,14 @@ import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.ChatBlock
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatRole
+import com.riolu.vpn.core.model.ConversationContextSummary
 import com.riolu.vpn.core.model.DemoConversation
 import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.SecretStore
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 
 /**
@@ -109,6 +112,7 @@ class ConversationRepository(context: Context, private val store: SecretStore) {
         val target = current.firstOrNull { it.id == id } ?: return
         persist(current.filterNot { it.id == id })
         store.remove(messageKey(id))
+        store.remove(summaryKey(id))
         RioluLogger.i(TAG, "删除对话：${target.title}")
     }
 
@@ -151,9 +155,56 @@ class ConversationRepository(context: Context, private val store: SecretStore) {
     fun clearMessages(id: String) {
         if (isBuiltIn(id)) return
         store.remove(messageKey(id))
+        store.remove(summaryKey(id))
+    }
+
+    // —— 上下文压缩摘要 ——
+
+    /** 读取某个对话的上下文摘要；没有压缩过返回 null */
+    fun contextSummary(id: String): ConversationContextSummary? {
+        if (isBuiltIn(id)) return null
+        val raw = store.get(summaryKey(id)) ?: return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val text = obj.optString("text")
+            if (text.isBlank()) return@runCatching null
+            val ids = mutableListOf<String>()
+            obj.optJSONArray("coveredIds")?.let { array ->
+                for (index in 0 until array.length()) {
+                    val value = array.optString(index)
+                    if (value.isNotEmpty()) ids += value
+                }
+            }
+            if (ids.isEmpty()) return@runCatching null
+            ConversationContextSummary(
+                text = text,
+                coveredIds = ids,
+                updatedAt = obj.optLong("updatedAt", 0L),
+                originalTokens = obj.optInt("originalTokens", 0),
+                compressedTokens = obj.optInt("compressedTokens", 0),
+            )
+        }.getOrNull()
+    }
+
+    fun saveContextSummary(id: String, summary: ConversationContextSummary) {
+        if (isBuiltIn(id)) return
+        val json = JSONObject().apply {
+            put("text", summary.text)
+            put("coveredIds", JSONArray().apply { summary.coveredIds.forEach { put(it) } })
+            put("updatedAt", summary.updatedAt)
+            put("originalTokens", summary.originalTokens)
+            put("compressedTokens", summary.compressedTokens)
+        }.toString()
+        store.put(summaryKey(id), json)
+    }
+
+    fun clearContextSummary(id: String) {
+        if (isBuiltIn(id)) return
+        store.remove(summaryKey(id))
     }
 
     private fun messageKey(id: String): String = "messages_$id"
+    private fun summaryKey(id: String): String = "context_summary_$id"
 
     private fun previewOf(messages: List<ChatMessage>): String {
         val last = messages.lastOrNull() ?: return ""

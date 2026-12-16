@@ -228,6 +228,11 @@ class Repository(
 
     fun clearConversationMessages(id: String) = conversation.clearMessages(id)
 
+    fun conversationContextSummary(id: String) = conversation.contextSummary(id)
+    fun saveConversationContextSummary(id: String, summary: com.riolu.vpn.core.model.ConversationContextSummary) =
+        conversation.saveContextSummary(id, summary)
+    fun clearConversationContextSummary(id: String) = conversation.clearContextSummary(id)
+
     // —— AI 供应商域转发 ——
     val aiProviders = aiProvider.providers
 

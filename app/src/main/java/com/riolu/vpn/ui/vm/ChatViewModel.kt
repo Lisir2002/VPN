@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.riolu.vpn.core.agent.AgentTool
+import com.riolu.vpn.core.agent.ContextCompressionEngine
+import com.riolu.vpn.core.agent.ContextCompressionPlan
 import com.riolu.vpn.core.agent.ToolOutcome
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AiToolCall
@@ -23,9 +25,11 @@ import com.riolu.vpn.core.model.ChatReply
 import com.riolu.vpn.core.model.ChatReplyKind
 import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.core.model.ChatThinking
+import com.riolu.vpn.core.model.ConversationContextSummary
 import com.riolu.vpn.core.model.activeAiChat
 import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.data.Repository
+import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.AiChatEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -130,7 +134,9 @@ class ChatViewModel(
             blocks = emptyList(),
         )
         val base = _uiState.value.messages + userMessage + placeholder
-        val history = buildHistory(base)
+        val rawHistory = buildHistory(base)
+        // 超过阈值时在发送前自动把更早的对话压成摘要，减少本次请求的上下文占用
+        val history = autoCompressHistory(rawHistory)
 
         liveMessageId = assistantId
         liveCreatedAt = now
@@ -206,9 +212,10 @@ class ChatViewModel(
      * 模型请求工具就执行工具，把结果按协议回填后再问一次；
      * 轮数到上限就收尾，避免模型绕圈。
      */
-    private suspend fun runRounds(provider: AiProvider, model: String, history: List<ChatMessage>) {
+    private suspend fun runRounds(provider: AiProvider, model: String, initialHistory: List<ChatMessage>) {
         // 整个回答过程中已经发生的工具往返都要带给模型，不能只保留最后一轮
         val toolRounds = mutableListOf<AiToolRound>()
+        var history = initialHistory
         var round = 0
         while (true) {
             if (round >= MAX_ROUNDS) {
@@ -217,6 +224,10 @@ class ChatViewModel(
                 )
             }
             round++
+            if (round > 1) {
+                // 多轮工具之后上下文可能变长，每轮开始前再检查一次自动压缩
+                history = autoCompressHistory(history)
+            }
             currentSegmentId = UUID.randomUUID().toString()
             liveThinking = StringBuilder()
             liveReply = StringBuilder()
@@ -264,9 +275,91 @@ class ChatViewModel(
 
             val roundText = liveReply?.toString().orEmpty()
             finalizeSegment()
-            val results = runTools(calls)
+            val (results, nextHistory) = runTools(calls, history)
+            history = nextHistory
             toolRounds += AiToolRound(text = roundText, calls = calls, results = results)
         }
+    }
+
+    /**
+     * 发送前与每轮工具调用前检查上下文，达到阈值自动压缩并把摘要落盘。
+     *
+     * 已经有摘要但未达到新阈值时，直接把摘要与未覆盖消息拼成请求上下文。
+     */
+    private fun autoCompressHistory(history: List<ChatMessage>): List<ChatMessage> {
+        val existing = repo.conversationContextSummary(conversationId)
+        val plan = ContextCompressionEngine.plan(history, existing)
+        if (plan != null) {
+            saveCompressionPlan(plan)
+            RioluLogger.i(
+                TOOL_LOG_TAG,
+                "自动压缩上下文：${plan.compressedMessages} 条消息，估算 ${plan.beforeTokens}→${plan.afterTokens} token（${plan.triggerReason}）",
+            )
+            return plan.history
+        }
+        return ContextCompressionEngine.applySummary(history, existing)
+    }
+
+    private fun saveCompressionPlan(plan: ContextCompressionPlan): ConversationContextSummary {
+        val summary = ConversationContextSummary(
+            text = plan.summary,
+            coveredIds = plan.coveredIds,
+            updatedAt = System.currentTimeMillis(),
+            originalTokens = plan.beforeTokens,
+            compressedTokens = ContextCompressionEngine.estimateTokens(plan.summary),
+        )
+        repo.saveConversationContextSummary(conversationId, summary)
+        return summary
+    }
+
+    /** 模型主动调用 context_compress：强制压缩当前上下文，并返回更新后的历史 */
+    private fun compressContext(
+        args: JSONObject,
+        history: List<ChatMessage>,
+    ): Pair<ToolOutcome, List<ChatMessage>> {
+        val existing = repo.conversationContextSummary(conversationId)
+        val focus = args.optString("focus").trim()
+        val keepRaw = args.optInt("keep_recent", 0)
+        val keepRecent = if (keepRaw in 2..20) keepRaw else null
+        val plan = ContextCompressionEngine.plan(
+            history = history,
+            existing = existing,
+            focus = focus,
+            keepRecent = keepRecent,
+            force = true,
+        ) ?: return ToolOutcome(
+            "当前没有足够的更早消息可以压缩：至少需要 4 条未压缩消息，并保留最近 2 条原文。",
+            true,
+        ) to history
+        val saved = saveCompressionPlan(plan)
+        val percent = if (plan.beforeTokens > 0) {
+            ((plan.beforeTokens - plan.afterTokens) * 100 / plan.beforeTokens).coerceAtLeast(0)
+        } else {
+            0
+        }
+        RioluLogger.i(
+            TOOL_LOG_TAG,
+            "主动压缩上下文：${plan.compressedMessages} 条消息，估算 ${plan.beforeTokens}→${plan.afterTokens} token",
+        )
+        val message = buildString {
+            append("已把 ")
+            append(plan.compressedMessages)
+            append(" 条更早消息压缩成结构化摘要（累计覆盖 ")
+            append(saved.coveredIds.size)
+            append(" 条）。\n")
+            append("上下文估算：")
+            append(plan.beforeTokens)
+            append(" → ")
+            append(plan.afterTokens)
+            append(" token（节省约 ")
+            append(percent)
+            append("%），保留最近 ")
+            append((plan.history.size - 1).coerceAtLeast(0))
+            append(" 条原文。")
+            append("\n触发方式：")
+            append(plan.triggerReason)
+        }
+        return ToolOutcome(message) to plan.history
     }
 
     /**
@@ -275,7 +368,10 @@ class ChatViewModel(
      * 需要确认的工具先在时间线上挂起，等用户点头才动手；
      * 拒绝时把原因回给模型，让它自己换条路。
      */
-    private suspend fun runTools(calls: List<AiToolCall>): List<AiToolResult> {
+    private suspend fun runTools(
+        calls: List<AiToolCall>,
+        history: List<ChatMessage>,
+    ): Pair<List<AiToolResult>, List<ChatMessage>> {
         val opsId = UUID.randomUUID().toString()
         val items = calls.map { call ->
             val tool = repo.agentTools.firstOrNull { it.spec.name == call.name }
@@ -292,6 +388,7 @@ class ChatViewModel(
         dirty = true
 
         val results = mutableListOf<AiToolResult>()
+        var workingHistory = history
         calls.forEachIndexed { index, call ->
             val tool = repo.agentTools.firstOrNull { it.spec.name == call.name }
             if (tool == null) {
@@ -305,6 +402,23 @@ class ChatViewModel(
             }
 
             val args = parseArguments(call.arguments)
+            // 上下文压缩需要读写当前会话的摘要，由聊天状态机直接执行
+            if (call.name == CONTEXT_COMPRESS_TOOL) {
+                val started = System.currentTimeMillis()
+                val (outcome, nextHistory) = compressContext(args, workingHistory)
+                workingHistory = nextHistory
+                if (outcome.isError) {
+                    Log.w(TOOL_LOG_TAG, "context_compress 返回失败：" + outcome.output.take(500))
+                }
+                items[index] = items[index].copy(
+                    state = if (outcome.isError) ChatOpState.Failed else ChatOpState.Done,
+                    output = outcome.output,
+                    durationMs = System.currentTimeMillis() - started,
+                )
+                publishOps(opsId, items)
+                results += AiToolResult(call.id, call.name, outcome.output, outcome.isError)
+                return@forEachIndexed
+            }
             // 需要确认的工具先在时间线上挂起，等用户点头才动手
             if (tool.requiresApproval(args) && tool.spec.name !in trustedTools) {
                 items[index] = items[index].copy(approval = ChatApproval.Pending)
@@ -350,7 +464,7 @@ class ChatViewModel(
             publishOps(opsId, items)
             results += AiToolResult(call.id, call.name, outcome.output, outcome.isError)
         }
-        return results
+        return results to workingHistory
     }
 
     /** 解析工具参数 */
@@ -361,6 +475,10 @@ class ChatViewModel(
     private fun opDetail(tool: AgentTool?, call: AiToolCall): String {
         if (tool?.spec?.name == "list_tools") return "列出容器内可用工具"
         val args = parseArguments(call.arguments)
+        if (tool?.spec?.name == CONTEXT_COMPRESS_TOOL) {
+            val focus = args.optString("focus").trim()
+            return if (focus.isNotEmpty()) "压缩上下文 · " + focus else "压缩更早的对话上下文"
+        }
         val command = args.optString("command")
         if (command.isNotBlank()) return command
         val path = args.optString("path")
@@ -564,6 +682,7 @@ class ChatViewModel(
 
     companion object {
         private const val TOOL_LOG_TAG = "RioluAgent"
+        private const val CONTEXT_COMPRESS_TOOL = "context_compress"
 
         /** 一轮回答里最多允许模型来回调用工具的次数，超过后给出提示并保留过程 */
         private const val MAX_ROUNDS = 24

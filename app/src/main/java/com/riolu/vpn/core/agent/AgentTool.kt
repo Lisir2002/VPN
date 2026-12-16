@@ -88,6 +88,7 @@ object AgentTools {
         apkTool(host),
         memory(host),
         webSearch(host),
+        contextCompress(),
     )
 
     private fun listTools(host: ToolHost) = AgentTool(
@@ -331,6 +332,34 @@ object AgentTools {
                 limit = args.optInt("limit", 5),
             )
         },
+    )
+
+
+    private fun contextCompress() = AgentTool(
+        spec = AiToolSpec(
+            name = "context_compress",
+            title = "压缩对话上下文",
+            description = "把更早的对话压缩成结构化摘要，只保留最近若干条原文，释放上下文空间。" +
+                "当对话很长、信息太多、担心超出上下文限制，或需要整理当前进度时主动调用；" +
+                "摘要会保留用户偏好、未决事项、已完成内容和关键事实，界面上的原始消息不会被删除。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "focus",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，希望摘要重点关注的主题或关键词"),
+                        )
+                        .put(
+                            "keep_recent",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，保留最近多少条原文，默认 6，范围 2-20"),
+                        ),
+                ),
+        ),
+        run = { ToolOutcome("context_compress 只能在聊天会话中调用。", true) },
     )
 
 }
