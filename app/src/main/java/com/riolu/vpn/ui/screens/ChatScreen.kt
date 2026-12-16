@@ -1,5 +1,6 @@
 package com.riolu.vpn.ui.screens
 
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
@@ -35,13 +36,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.SnapshotStateMap
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -73,6 +77,9 @@ import com.riolu.vpn.ui.theme.RioluShape
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
 import com.riolu.vpn.ui.vm.ChatViewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.isActive
 
 /**
  * 聊天页：风格 D 的 Agent 时间线。
@@ -105,6 +112,8 @@ fun ChatScreen(
     }
     var followTail by remember { mutableStateOf(true) }
     var hadScroll by remember { mutableStateOf(false) }
+    // 最近一次触摸列表的时间，用来判断「五秒没有操作」
+    val lastTouch = remember { longArrayOf(0L) }
 
     val lastMessage = messages.lastOrNull()
     val tailLength = lastMessage?.let { message ->
@@ -142,11 +151,37 @@ fun ChatScreen(
                 }
             }
     }
-    // 有新消息或流式内容增长时跟到底部；用户上滑后不再自动滚，回到底部再恢复
-    LaunchedEffect(messages.size, tailLength, state.generating) {
+    // 有新消息或流式内容增长时跟到底部；用户上滑后不再自动滚，回到底部或五秒无操作后恢复
+    // 等一帧再滚：列表要先按新内容量好高度，否则可能差最后一行没滚到位
+    LaunchedEffect(messages.size, tailLength, state.generating, followTail) {
         if (messages.isNotEmpty() && followTail) {
+            withFrameNanos { }
             listState.scrollBy(100_000f)
         }
+    }
+    // 生成中被上滑打断跟随后，五秒没有任何触摸就自动恢复跟随，重新贴回底部
+    LaunchedEffect(state.generating) {
+        if (!state.generating) return@LaunchedEffect
+        while (isActive) {
+            delay(250L)
+            val idle = SystemClock.uptimeMillis() - lastTouch[0]
+            if (!followTail && !listState.isScrollInProgress && idle >= 5_000L) {
+                followTail = true
+            }
+        }
+    }
+    // 列表可视高度会随键盘弹出收起、输入栏长高而变化：跟着底部时把内容一起顶上去，
+    // 最新一行不会被输入栏或键盘挡住
+    val keepFollowing = rememberUpdatedState(followTail && messages.isNotEmpty())
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.layoutInfo.viewportSize.height }
+            .drop(1)
+            .collect {
+                if (keepFollowing.value) {
+                    withFrameNanos { }
+                    listState.scrollBy(100_000f)
+                }
+            }
     }
 
     fun submit() {
@@ -204,8 +239,16 @@ fun ChatScreen(
                             awaitPointerEventScope {
                                 while (true) {
                                     val event = awaitPointerEvent(PointerEventPass.Initial)
-                                    if (event.type == PointerEventType.Move) {
-                                        followTail = false
+                                    when (event.type) {
+                                        PointerEventType.Press ->
+                                            lastTouch[0] = SystemClock.uptimeMillis()
+
+                                        PointerEventType.Move -> {
+                                            followTail = false
+                                            lastTouch[0] = SystemClock.uptimeMillis()
+                                        }
+
+                                        else -> Unit
                                     }
                                 }
                             }
@@ -256,6 +299,7 @@ fun ChatScreen(
                 onStop = { vm.stop() },
                 generating = state.generating,
                 canSend = active != null,
+                onFocus = { followTail = true },
             )
         }
     }
@@ -372,6 +416,7 @@ private fun ChatComposer(
     generating: Boolean,
     canSend: Boolean,
     modifier: Modifier = Modifier,
+    onFocus: () -> Unit = {},
 ) {
     val t = LocalTokens.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -418,7 +463,9 @@ private fun ChatComposer(
                         }
                     },
                 ),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { state -> if (state.isFocused) onFocus() },
             )
         }
         Spacer(modifier = Modifier.width(8.dp))
