@@ -39,13 +39,28 @@ interface ToolHost {
     /** 在 Linux 环境里跑一条命令 */
     suspend fun runShell(command: String): ToolOutcome
 
-    /** 读取文件：工作目录内直接读，沙箱绝对路径交给隔离环境读 */
+    /** 在容器内读取文件：相对路径限定在 /root，也允许读取沙箱系统绝对路径 */
     suspend fun readFile(path: String): ToolOutcome
 
-    /** 写入工作目录里的文件 */
-    fun writeFile(path: String, content: String): ToolOutcome
+    /** 在容器内写入工作目录里的文件；append 为真时追加而不是覆盖 */
+    suspend fun writeFile(path: String, content: String, append: Boolean = false): ToolOutcome
 
-    /** 发一次 HTTP 请求 */
+    /** 在容器内列出目录内容 */
+    suspend fun listDir(path: String): ToolOutcome
+
+    /** 在容器内创建目录（可一次创建多级） */
+    suspend fun makeDir(path: String): ToolOutcome
+
+    /** 在容器内复制文件或目录 */
+    suspend fun copyPath(source: String, destination: String, recursive: Boolean): ToolOutcome
+
+    /** 在容器内移动或重命名文件、目录 */
+    suspend fun movePath(source: String, destination: String): ToolOutcome
+
+    /** 在容器内删除文件或目录 */
+    suspend fun deletePath(path: String, recursive: Boolean): ToolOutcome
+
+    /** 在容器内发一次 HTTP 请求 */
     suspend fun httpRequest(
         url: String,
         method: String,
@@ -77,10 +92,10 @@ interface ToolHost {
 /**
  * 内置工具清单。
  *
- * 给模型九种能力：查看容器工具列表、跑命令、读文件、写文件、发请求、
- * 安装容器软件包、读写容器内的向量记忆库、网页搜索、压缩对话上下文。
- * 跑命令、写文件、发请求、安装软件包和执行破坏性记忆操作前必须让用户点头；
- * 查看工具列表、读取文件、搜索软件包、回忆记忆和网页搜索不改动状态，直接执行。
+ * 所有涉及容器资源的操作（文件、命令、网络请求、软件包、记忆库、网页搜索）
+ * 都在本地 Linux 容器内执行，不落到应用宿主侧。
+ * 跑命令、写文件、创建/复制/移动/删除路径、发请求、安装软件包和执行破坏性记忆操作前必须让用户点头；
+ * 查看工具列表、读取文件、列出目录、搜索软件包、回忆记忆和网页搜索不改动状态，直接执行。
  */
 object AgentTools {
 
@@ -89,6 +104,11 @@ object AgentTools {
         shell(host),
         readFile(host),
         writeFile(host),
+        listDir(host),
+        makeDir(host),
+        copyPath(host),
+        movePath(host),
+        deletePath(host),
         http(host),
         apkTool(host),
         memory(host),
@@ -112,7 +132,7 @@ object AgentTools {
         spec = AiToolSpec(
             name = "shell",
             title = "运行命令",
-            description = "在本机 Linux 环境里执行一条 shell 命令，返回标准输出与退出码。",
+            description = "在容器内执行一条 shell 命令，返回标准输出与退出码。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -132,8 +152,8 @@ object AgentTools {
         spec = AiToolSpec(
             name = "read_file",
             title = "读取文件",
-            description = "读取一个文本文件并返回文件内容。工作目录内的文件传相对路径（如 note.txt）；" +
-                "沙箱系统文件传沙箱内绝对路径（如 /etc/os-release、/proc/cpuinfo、/proc/meminfo）。",
+            description = "在容器内读取一个文本文件并返回文件内容。工作目录内的文件传相对路径（如 note.txt，对应容器 /root/note.txt）；" +
+                "沙箱系统文件传容器内绝对路径（如 /etc/os-release、/proc/cpuinfo、/proc/meminfo）。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -153,7 +173,7 @@ object AgentTools {
         spec = AiToolSpec(
             name = "write_file",
             title = "写入文件",
-            description = "把文本写进工作目录里的一个文件，存在则覆盖。",
+            description = "在容器内把文本写进工作目录里的一个文件，存在则覆盖；append=true 时追加到文件末尾。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -161,24 +181,132 @@ object AgentTools {
                     JSONObject()
                         .put(
                             "path",
-                            JSONObject().put("type", "string").put("description", "相对工作目录的路径"),
+                            JSONObject().put("type", "string").put("description", "相对容器 /root 的路径，或 /root/ 下的绝对路径"),
                         )
                         .put(
                             "content",
                             JSONObject().put("type", "string").put("description", "要写入的文本"),
+                        )
+                        .put(
+                            "append",
+                            JSONObject().put("type", "boolean").put("description", "可选，true 时追加到文件末尾，默认 false 覆盖写入"),
                         ),
                 )
                 .put("required", JSONArray().put("path").put("content")),
         ),
         needsApproval = true,
-        run = { args -> host.writeFile(args.optString("path"), args.optString("content")) },
+        run = { args -> host.writeFile(args.optString("path"), args.optString("content"), args.optBoolean("append", false)) },
+    )
+
+    private fun listDir(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "list_dir",
+            title = "查看目录",
+            description = "在容器内列出目录里的文件和子目录（含权限、大小、修改时间）。path 留空表示容器工作目录 /root。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject().put(
+                        "path",
+                        JSONObject().put("type", "string")
+                            .put("description", "相对 /root 的目录路径，或 /root/ 下的绝对路径；留空表示 /root"),
+                    ),
+                ),
+        ),
+        run = { args -> host.listDir(args.optString("path").ifBlank { "." }) },
+    )
+
+    private fun makeDir(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "make_dir",
+            title = "创建文件夹",
+            description = "在容器内创建文件夹，可一次创建多级目录；已存在时不会报错。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject().put(
+                        "path",
+                        JSONObject().put("type", "string")
+                            .put("description", "要创建的目录路径，相对 /root 或 /root/ 下的绝对路径"),
+                    ),
+                )
+                .put("required", JSONArray().put("path")),
+        ),
+        needsApproval = true,
+        run = { args -> host.makeDir(args.optString("path")) },
+    )
+
+    private fun copyPath(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "copy_path",
+            title = "复制文件或文件夹",
+            description = "在容器内复制文件或文件夹。复制目录时必须把 recursive 设为 true。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put("source", JSONObject().put("type", "string").put("description", "源路径，相对 /root 或 /root/ 下的绝对路径"))
+                        .put("destination", JSONObject().put("type", "string").put("description", "目标路径，相对 /root 或 /root/ 下的绝对路径"))
+                        .put("recursive", JSONObject().put("type", "boolean").put("description", "可选，复制目录时设为 true，默认 false")),
+                )
+                .put("required", JSONArray().put("source").put("destination")),
+        ),
+        needsApproval = true,
+        run = { args ->
+            host.copyPath(
+                source = args.optString("source"),
+                destination = args.optString("destination"),
+                recursive = args.optBoolean("recursive", false),
+            )
+        },
+    )
+
+    private fun movePath(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "move_path",
+            title = "移动或重命名",
+            description = "在容器内移动或重命名文件、文件夹；把文件移到同一目录下的新名字就是重命名。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put("source", JSONObject().put("type", "string").put("description", "源路径，相对 /root 或 /root/ 下的绝对路径"))
+                        .put("destination", JSONObject().put("type", "string").put("description", "目标路径，相对 /root 或 /root/ 下的绝对路径")),
+                )
+                .put("required", JSONArray().put("source").put("destination")),
+        ),
+        needsApproval = true,
+        run = { args -> host.movePath(args.optString("source"), args.optString("destination")) },
+    )
+
+    private fun deletePath(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "delete_path",
+            title = "删除文件或文件夹",
+            description = "在容器内删除文件或文件夹。删除非空目录时必须把 recursive 设为 true；不能删除 /root 本身。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put("path", JSONObject().put("type", "string").put("description", "要删除的路径，相对 /root 或 /root/ 下的绝对路径"))
+                        .put("recursive", JSONObject().put("type", "boolean").put("description", "可选，删除非空目录时设为 true，默认 false")),
+                )
+                .put("required", JSONArray().put("path")),
+        ),
+        needsApproval = true,
+        run = { args -> host.deletePath(args.optString("path"), args.optBoolean("recursive", false)) },
     )
 
     private fun http(host: ToolHost) = AgentTool(
         spec = AiToolSpec(
             name = "http_request",
             title = "发送请求",
-            description = "发起一次 HTTP 或 HTTPS 请求，返回状态码与响应正文的前若干字符。",
+            description = "在容器内通过 wget 发起一次 HTTP 或 HTTPS 请求，返回状态码与响应正文的前若干字符。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -195,17 +323,29 @@ object AgentTools {
                         .put(
                             "body",
                             JSONObject().put("type", "string").put("description", "请求正文，POST 时使用"),
+                        )
+                        .put(
+                            "headers",
+                            JSONObject().put("type", "object")
+                                .put("description", "可选请求头，例如 {\"Content-Type\":\"application/json\"}")
+                                .put("additionalProperties", JSONObject().put("type", "string")),
                         ),
                 )
                 .put("required", JSONArray().put("url")),
         ),
         needsApproval = true,
         run = { args ->
+            val headers = mutableMapOf<String, String>()
+            args.optJSONObject("headers")?.let { obj ->
+                obj.keys().forEach { key ->
+                    headers[key] = obj.optString(key, "")
+                }
+            }
             host.httpRequest(
                 url = args.optString("url"),
                 method = args.optString("method").ifBlank { "GET" },
                 body = args.optString("body").takeIf { it.isNotBlank() },
-                headers = emptyMap(),
+                headers = headers,
             )
         },
     )
@@ -317,7 +457,7 @@ object AgentTools {
         spec = AiToolSpec(
             name = "web_search",
             title = "网页搜索",
-            description = "联网搜索网页资料。engine 可选 bing（必应网页搜索，默认）、" +
+            description = "在容器内联网搜索网页资料。engine 可选 bing（必应网页搜索，默认）、" +
                 "github（GitHub 开源仓库搜索，适合找代码与项目）、douyin（抖音内容搜索）。" +
                 "返回标题、链接和摘要，适合查最新资料、开源项目和短视频话题。",
             parameters = JSONObject()

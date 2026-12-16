@@ -29,6 +29,35 @@ object UrlGuard {
         return BLOCKED_HOST_SUFFIXES.any { normalized.endsWith(it) }
     }
 
+    /**
+     * 直接写 IP 字面量时检查是否指向内网；域名返回 false，由容器内解析。
+     * 这里不做域名 DNS 查询，避免回到应用主进程联网。
+     */
+    fun isBlockedLiteralHost(host: String): Boolean {
+        val normalized = host.trim().trimEnd('.').removeSurrounding("[", "]")
+        val v4 = parseIPv4(normalized)
+        if (v4 != null) return !isPublicV4(v4)
+        if (normalized.contains(':')) {
+            val address = runCatching { InetAddress.getByName(normalized) }.getOrNull() ?: return true
+            return !isPublicAddress(address)
+        }
+        return false
+    }
+
+    private fun parseIPv4(host: String): ByteArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val bytes = ByteArray(4)
+        for (index in parts.indices) {
+            val part = parts[index]
+            if (part.isEmpty() || part.length > 3 || part.any { it !in '0'..'9' }) return null
+            val value = part.toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            bytes[index] = value.toByte()
+        }
+        return bytes
+    }
+
     /** 地址是否属于允许访问的公网单播范围 */
     fun isPublicAddress(address: InetAddress): Boolean {
         if (address.isAnyLocalAddress ||

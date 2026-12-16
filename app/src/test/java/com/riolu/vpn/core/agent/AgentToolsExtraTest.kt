@@ -74,6 +74,7 @@ class AgentToolsExtraTest {
         val pkg = ContainerProvision.packageScript(10123)
         assertTrue(pkg.contains("postgresql19"))
         assertTrue(pkg.contains("postgresql-pgvector"))
+        assertTrue(pkg.contains("curl"))
         assertTrue(pkg.contains(":x:10123:"))
         val init = ContainerProvision.databaseInitScript()
         assertTrue(init.contains("initdb"))

@@ -1,6 +1,7 @@
 package com.riolu.vpn.linux
 
 import android.content.Context
+import android.net.ConnectivityManager
 import com.riolu.vpn.log.RioluLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,9 +32,13 @@ class LinuxEnv(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var installJob: Job? = null
     private val provisionMutex = Mutex()
+    private val curlMutex = Mutex()
 
     @Volatile
     private var provisionError: String? = null
+
+    @Volatile
+    private var curlInstallFailed = false
 
     val state: StateFlow<LinuxEnvState> = store.state
 
@@ -61,6 +66,35 @@ class LinuxEnv(private val context: Context) {
             if (store.install()) {
                 // 容器装好后立刻预置 PostgreSQL 向量记忆库，不等到第一次调用再下载
                 ensureProvisioned()
+            }
+        }
+    }
+
+    /** 容器里是否有 curl；没有时 HTTP 工具会先补装，失败再用 busybox wget 兜底 */
+    fun hasCurl(): Boolean = File(store.rootfsDir, "usr/bin/curl").isFile
+
+    /** 必要时在容器内安装 curl，供 HTTP 与网页搜索工具使用 */
+    suspend fun ensureCurl(): Boolean {
+        if (!store.isInstalled()) return false
+        if (hasCurl()) return true
+        if (curlInstallFailed) return false
+        return curlMutex.withLock {
+            if (hasCurl()) return@withLock true
+            if (curlInstallFailed) return@withLock false
+            store.prepareDirs()
+            prepareContainerDns()
+            RioluLogger.i("LinuxEnv", "为容器补充 HTTP 客户端 curl")
+            val result = runInternal(
+                command = "apk add --no-cache curl >/var/lib/riolu/apk-curl.log 2>&1 || { tail -n 20 /var/lib/riolu/apk-curl.log; exit 1; }",
+                timeoutMs = 180_000L,
+                fakeRoot = true,
+            )
+            if (result.exitCode == 0 && hasCurl()) {
+                true
+            } else {
+                curlInstallFailed = true
+                RioluLogger.w("LinuxEnv", "安装 curl 失败，将使用 busybox wget 兜底：" + result.output.take(400))
+                false
             }
         }
     }
@@ -156,6 +190,7 @@ class LinuxEnv(private val context: Context) {
             return RunResult("本地 Linux 环境还没装好，请先在「我的 → Linux 环境」里下载安装。", 127)
         }
         store.prepareDirs()
+        prepareContainerDns()
         val session = open(
             argv = listOf("/bin/sh", "-lc", command),
             cols = 120,
@@ -171,10 +206,36 @@ class LinuxEnv(private val context: Context) {
         }
     }
 
+
+    /**
+     * 为容器写入当前网络的 DNS 配置，并绑定到容器的 /etc/resolv.conf。
+     * 这只是环境准备，容器内的 apk / wget 等命令仍由容器自己联网。
+     */
+    private fun prepareContainerDns() {
+        val servers = mutableListOf<String>()
+        runCatching {
+            val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val network = manager?.activeNetwork
+            manager?.getLinkProperties(network)?.dnsServers?.forEach { address ->
+                val raw = address.hostAddress?.substringBefore('%')?.trim()
+                if (!raw.isNullOrEmpty()) servers.add(raw)
+            }
+        }
+        val chosen = servers.distinct().take(4).ifEmpty { listOf("223.5.5.5", "1.1.1.1") }
+        val text = chosen.joinToString("\n", postfix = "\n") { "nameserver $it" }
+        runCatching {
+            store.resolvConfFile.writeText(text)
+            store.resolvConfFile.setReadable(true, false)
+        }.onFailure {
+            RioluLogger.w("LinuxEnv", "写入容器 DNS 配置失败：" + (it.message ?: "未知原因"))
+        }
+    }
+
     /** 开一个交互会话，供终端页使用；隔离不可用时允许退回宿主进程并标明降级 */
     suspend fun openInteractive(cols: Int, rows: Int): LinuxSession? {
         if (!store.isInstalled()) return null
         store.prepareDirs()
+        prepareContainerDns()
         // 打开终端时顺便在后台完成记忆库预置
         scope.launch { runCatching { ensureProvisioned() } }
         return open(listOf("/bin/sh", "-l"), cols, rows, capture = false, allowLocalFallback = true)
@@ -194,13 +255,15 @@ class LinuxEnv(private val context: Context) {
         // 优先跑在隔离进程里，但先确认隔离进程拿得到 rootfs 与运行时库
         if (client.ensureBound()) {
             val nativeDir = context.applicationInfo.nativeLibraryDir
+            val readPaths = buildList {
+                add(File(store.rootfsDir, "bin/busybox").absolutePath)
+                add(File(store.rootfsDir, "etc/profile").absolutePath)
+                add(File(nativeDir, "libproot.so").absolutePath)
+                add(File(nativeDir, "libproot-loader.so").absolutePath)
+                if (store.resolvConfFile.isFile) add(store.resolvConfFile.absolutePath)
+            }
             val allowed = client.canAccess(
-                readPaths = listOf(
-                    File(store.rootfsDir, "bin/busybox").absolutePath,
-                    File(store.rootfsDir, "etc/profile").absolutePath,
-                    File(nativeDir, "libproot.so").absolutePath,
-                    File(nativeDir, "libproot-loader.so").absolutePath,
-                ),
+                readPaths = readPaths,
                 writePaths = listOf(store.tmpDir.absolutePath, store.workDir.absolutePath),
             )
             if (allowed) {

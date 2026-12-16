@@ -31,7 +31,7 @@ internal object ContainerProvision {
         grep -q ":x:$runtimeUid:" /etc/passwd 2>/dev/null || echo "riolu:x:$runtimeUid:$runtimeUid:Riolu Container:/root:/bin/sh" >> /etc/passwd
         grep -q ":x:$runtimeUid:" /etc/group 2>/dev/null || echo "riolu:x:$runtimeUid:" >> /etc/group
         mkdir -p /var/lib/riolu
-        apk add --no-cache postgresql19 postgresql-pgvector >/var/lib/riolu/apk.log 2>&1 || {
+        apk add --no-cache postgresql19 postgresql-pgvector curl >/var/lib/riolu/apk.log 2>&1 || {
           tail -n 30 /var/lib/riolu/apk.log
           exit 1
         }

@@ -1,5 +1,8 @@
 package com.riolu.vpn.data
 
+import com.riolu.vpn.core.agent.ContainerFiles
+import com.riolu.vpn.core.agent.ContainerHttp
+import com.riolu.vpn.core.agent.ContainerHttpResponse
 import com.riolu.vpn.core.agent.MemoryDraft
 import com.riolu.vpn.core.agent.MemoryRanking
 import com.riolu.vpn.core.agent.MemoryRecord
@@ -11,57 +14,23 @@ import com.riolu.vpn.core.agent.WebSearchHit
 import com.riolu.vpn.core.agent.WebSearchParser
 import com.riolu.vpn.linux.ContainerProvision
 import com.riolu.vpn.linux.LinuxEnv
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import okhttp3.Dns
-import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.File
-import java.net.InetAddress
+import java.net.URI
 import java.net.URLEncoder
-import java.net.UnknownHostException
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 /**
- * 工具的宿主实现。
+ * 工具宿主实现。
  *
- * 命令交给本地 Linux 环境执行，文件读写限定在工作目录内，
- * 网络请求由应用主进程直接发出：VPN 服务排除了应用自身，因此这些请求不经过隧道，
- * 并且只允许访问公网地址，重定向也逐跳重新校验。
+ * 所有会访问容器资源的能力都交给本地 Linux 容器执行：文件读写与增删改查、
+ * 命令、HTTP 与网页搜索、软件包安装和记忆库操作都在容器内完成；
+ * 应用进程只做参数校验、命令构造和结果整理，不再使用宿主文件 API 或宿主 OkHttp 代替工具执行。
  */
 class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
 
     /** 记忆库每次操作都会启停 PostgreSQL，串行执行避免并发读写互相打断 */
     private val memoryDbMutex = Mutex()
-
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        // 重定向由 httpRequest 逐跳校验后手动跟随
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .dns(object : Dns {
-            override fun lookup(hostname: String): List<InetAddress> {
-                if (UrlGuard.isBlockedHostName(hostname)) {
-                    throw UnknownHostException("不允许访问此地址：" + hostname)
-                }
-                val addresses = InetAddress.getAllByName(hostname).toList()
-                if (addresses.isEmpty() || addresses.any { !UrlGuard.isPublicAddress(it) }) {
-                    throw UnknownHostException("目标地址不在公网范围：" + hostname)
-                }
-                return addresses
-            }
-        })
-        .build()
-
-    private val textMedia = "text/plain; charset=utf-8".toMediaType()
 
     /** 单次输出最多带回多少字符，避免把上下文撑爆 */
     private val outputLimit = 8_000
@@ -106,89 +75,129 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
     override suspend fun readFile(path: String): ToolOutcome {
         val cleaned = path.trim()
         if (cleaned.isEmpty()) return ToolOutcome("路径不能为空", true)
-        val local = resolve(cleaned)
-        if (local != null) {
-            if (!local.exists()) return ToolOutcome("文件不存在：" + cleaned, true)
-            if (local.isDirectory) return ToolOutcome("这是一个目录，不能直接读取：" + cleaned, true)
-            val text = runCatching { readTextLimited(local) }
-                .getOrElse { return ToolOutcome("读取失败：" + cleaned + "（" + (it.message ?: "未知原因") + "）", true) }
-            return ToolOutcome(text.take(outputLimit))
-        }
-        // 沙箱里的绝对路径（/etc/os-release、/proc/cpuinfo 等）交给隔离环境读取，
-        // 与终端看到的是同一个 rootfs，也不会碰到应用私有目录。
-        if (cleaned.startsWith("/")) return readInGuest(cleaned)
-        val root = linux.workDir.canonicalFile
-        return when {
-            cleaned == "." || cleaned == "./" || cleaned == root.path || File(root, cleaned).canonicalFile == root ->
-                ToolOutcome("这是一个目录，不能直接读取：" + cleaned, true)
-
-            cleaned.contains("..") ->
-                ToolOutcome("路径不合法：" + cleaned + "。工作目录内的文件请传相对路径，沙箱系统文件请传以 / 开头的绝对路径。", true)
-
-            else -> ToolOutcome("路径不合法：" + cleaned, true)
-        }
-    }
-
-    /** 在隔离环境里读取沙箱文件，路径按单引号转义，避免被 shell 当成命令 */
-    private suspend fun readInGuest(path: String): ToolOutcome {
-        if (path.any { it == '\u0000' || it == '\n' || it == '\r' }) {
-            return ToolOutcome("路径包含非法字符：" + path, true)
-        }
-        val quoted = "'" + path.replace("'", "'\\''") + "'"
-        val result = linux.run("cat -- " + quoted + " 2>&1", 15_000L)
+        val guest = ContainerFiles.resolveReadPath(cleaned)
+            ?: return ToolOutcome(
+                "路径不合法：" + cleaned + "。工作目录内的文件请传相对路径（相对容器 /root），" +
+                    "容器系统文件请传以 / 开头的绝对路径。",
+                true,
+            )
+        val result = linux.run(ContainerFiles.readCommand(guest), 20_000L)
         if (result.exitCode != 0) {
             val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
-            return ToolOutcome("读取失败：" + path + "\n" + reason.take(600), true)
+            return ToolOutcome("读取失败：" + cleaned + "\n" + reason.take(600), true)
         }
         return ToolOutcome(result.output.take(outputLimit))
     }
 
-    /** 最多读 32KB，避免模型要求读取大文件时把内存撑爆 */
-    private fun readTextLimited(file: File): String {
-        val maxBytes = 32 * 1024
-        val buffer = ByteArray(maxBytes)
-        var total = 0
-        file.inputStream().use { input ->
-            while (total < maxBytes) {
-                val read = input.read(buffer, total, maxBytes - total)
-                if (read <= 0) break
-                total += read
+    override suspend fun writeFile(path: String, content: String, append: Boolean): ToolOutcome {
+        val cleaned = path.trim()
+        if (cleaned.isEmpty()) return ToolOutcome("路径不能为空", true)
+        val guest = ContainerFiles.resolveWorkPath(cleaned)
+            ?: return ToolOutcome("路径不合法：" + cleaned + "，写入只能操作容器工作目录 /root 下的路径。", true)
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        if (bytes.size > ContainerFiles.WRITE_MAX_BYTES) {
+            return ToolOutcome(
+                "写入内容过大（${bytes.size} 字节），单次最多 ${ContainerFiles.WRITE_MAX_BYTES} 字节；请分批写入或用 shell 处理。",
+                true,
+            )
+        }
+        for (command in ContainerFiles.writeCommands(guest, content, append)) {
+            val result = linux.run(command, 30_000L)
+            if (result.exitCode != 0) {
+                val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+                return ToolOutcome("写入失败：" + cleaned + "\n" + reason.take(600), true)
             }
         }
-        return String(buffer, 0, total, Charsets.UTF_8)
+        val mode = if (append) "追加" else "写入"
+        return ToolOutcome("已在容器内" + mode + " " + cleaned + "（" + content.length + " 字符）")
     }
 
-    override fun writeFile(path: String, content: String): ToolOutcome {
-        val file = resolve(path) ?: return ToolOutcome("路径不合法：" + path, true)
-        return runCatching {
-            shareParents(file)
-            file.writeText(content)
-            // 终端与命令跑在隔离进程里（另一个 uid），写出的文件要允许它读写
-            file.setReadable(true, false)
-            file.setWritable(true, false)
-            ToolOutcome("已写入 " + path + "（" + content.length + " 字符）")
-        }.getOrElse { ToolOutcome("写入失败：" + path, true) }
+    override suspend fun listDir(path: String): ToolOutcome {
+        val cleaned = path.trim().ifEmpty { "." }
+        val guest = ContainerFiles.resolveWorkPath(cleaned)
+            ?: return ToolOutcome("路径不合法：" + cleaned + "，目录操作只能位于容器工作目录 /root 内。", true)
+        val result = linux.run(ContainerFiles.listCommand(guest), 20_000L)
+        if (result.exitCode != 0) {
+            val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+            return ToolOutcome("列出目录失败：" + cleaned + "\n" + reason.take(600), true)
+        }
+        return ToolOutcome(result.output.trim().ifEmpty { "目录为空：" + cleaned }.take(outputLimit))
     }
 
-    /** 工作目录及其下新建的父目录都放开给隔离进程读写 */
-    private fun shareParents(file: File) {
-        val root = linux.workDir.canonicalFile
-        root.mkdirs()
-        root.setReadable(true, false)
-        root.setWritable(true, false)
-        root.setExecutable(true, false)
-        val dirs = mutableListOf<File>()
-        var current = file.parentFile?.canonicalFile
-        while (current != null && current.path.startsWith(root.path + File.separator)) {
-            dirs.add(current)
-            current = current.parentFile
+    override suspend fun makeDir(path: String): ToolOutcome {
+        val cleaned = path.trim()
+        if (cleaned.isEmpty()) return ToolOutcome("路径不能为空", true)
+        val guest = ContainerFiles.resolveWorkPath(cleaned)
+            ?: return ToolOutcome("路径不合法：" + cleaned + "，只能创建容器工作目录 /root 下的文件夹。", true)
+        return runPathAction("创建文件夹失败：", "已创建文件夹：", cleaned, ContainerFiles.makeDirCommand(guest))
+    }
+
+    override suspend fun copyPath(source: String, destination: String, recursive: Boolean): ToolOutcome {
+        val srcRaw = source.trim()
+        val dstRaw = destination.trim()
+        if (srcRaw.isEmpty() || dstRaw.isEmpty()) return ToolOutcome("源路径和目标路径都不能为空", true)
+        val src = ContainerFiles.resolveWorkPath(srcRaw)
+            ?: return ToolOutcome("源路径不合法：" + srcRaw + "，只能操作容器工作目录 /root 下的路径。", true)
+        val dst = ContainerFiles.resolveWorkPath(dstRaw)
+            ?: return ToolOutcome("目标路径不合法：" + dstRaw + "，只能操作容器工作目录 /root 下的路径。", true)
+        if (src == ContainerFiles.HOME) {
+            return ToolOutcome("不能直接复制整个工作目录 /root，请指定具体的文件或子目录。", true)
         }
-        dirs.forEach { dir ->
-            dir.mkdirs()
-            dir.setReadable(true, false)
-            dir.setWritable(true, false)
-            dir.setExecutable(true, false)
+        return runPathAction(
+            "复制失败：",
+            "已在容器内复制：" + srcRaw + " → " + dstRaw,
+            srcRaw,
+            ContainerFiles.copyCommand(src, dst, recursive),
+        )
+    }
+
+    override suspend fun movePath(source: String, destination: String): ToolOutcome {
+        val srcRaw = source.trim()
+        val dstRaw = destination.trim()
+        if (srcRaw.isEmpty() || dstRaw.isEmpty()) return ToolOutcome("源路径和目标路径都不能为空", true)
+        val src = ContainerFiles.resolveWorkPath(srcRaw)
+            ?: return ToolOutcome("源路径不合法：" + srcRaw + "，只能操作容器工作目录 /root 下的路径。", true)
+        val dst = ContainerFiles.resolveWorkPath(dstRaw)
+            ?: return ToolOutcome("目标路径不合法：" + dstRaw + "，只能操作容器工作目录 /root 下的路径。", true)
+        if (src == ContainerFiles.HOME || dst == ContainerFiles.HOME) {
+            return ToolOutcome("不能移动或覆盖整个工作目录 /root。", true)
         }
+        return runPathAction(
+            "移动失败：",
+            "已在容器内移动：" + srcRaw + " → " + dstRaw,
+            srcRaw,
+            ContainerFiles.moveCommand(src, dst),
+        )
+    }
+
+    override suspend fun deletePath(path: String, recursive: Boolean): ToolOutcome {
+        val cleaned = path.trim()
+        if (cleaned.isEmpty()) return ToolOutcome("路径不能为空", true)
+        val guest = ContainerFiles.resolveWorkPath(cleaned)
+            ?: return ToolOutcome("路径不合法：" + cleaned + "，只能删除容器工作目录 /root 下的路径。", true)
+        if (guest == ContainerFiles.HOME) {
+            return ToolOutcome("不能删除容器工作目录 /root 本身。", true)
+        }
+        return runPathAction(
+            "删除失败：",
+            "已在容器内删除：" + cleaned,
+            cleaned,
+            ContainerFiles.deleteCommand(guest, recursive),
+        )
+    }
+
+    private suspend fun runPathAction(
+        failurePrefix: String,
+        successText: String,
+        label: String,
+        command: String,
+    ): ToolOutcome {
+        val result = linux.run(command, 30_000L)
+        if (result.exitCode != 0) {
+            val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+            return ToolOutcome(failurePrefix + label + "\n" + reason.take(600), true)
+        }
+        return ToolOutcome(successText)
     }
 
     override suspend fun httpRequest(
@@ -196,72 +205,88 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         method: String,
         body: String?,
         headers: Map<String, String>,
-    ): ToolOutcome = withContext(Dispatchers.IO) {
-        val verb = method.trim().uppercase()
+    ): ToolOutcome {
+        val verb = method.trim().uppercase(Locale.ROOT)
         if (verb != "GET" && verb != "POST") {
-            return@withContext ToolOutcome("只允许 GET 或 POST：" + verb, true)
+            return ToolOutcome("只允许 GET 或 POST：" + verb, true)
         }
-        val parsed = url.trim().toHttpUrlOrNull()
-            ?: return@withContext ToolOutcome("地址不合法：" + url, true)
-        if (parsed.scheme != "http" && parsed.scheme != "https") {
-            return@withContext ToolOutcome("只允许 http 与 https 的地址：" + url, true)
+        ContainerHttp.validateHeaders(headers)?.let { return ToolOutcome(it, true) }
+        val bodySize = body?.toByteArray(Charsets.UTF_8)?.size ?: 0
+        if (bodySize > ContainerHttp.MAX_REQUEST_BODY_BYTES) {
+            return ToolOutcome(
+                "请求正文过大（" + bodySize + " 字节），单次最多 " + ContainerHttp.MAX_REQUEST_BODY_BYTES + " 字节。",
+                true,
+            )
         }
-        if (!isAllowedTarget(parsed)) {
-            return@withContext ToolOutcome("不允许访问本机或内网地址：" + parsed.host, true)
+        var current = parseHttpUri(url)
+            ?: return ToolOutcome("地址不合法：" + url, true)
+        if (!isAllowedHttpUri(current)) {
+            return ToolOutcome("不允许访问本机或内网地址：" + (current.host ?: url), true)
         }
-        val outcome = try {
-            var currentUrl = parsed
-            var currentMethod = verb
-            var currentBody = body
-            var hops = 0
-            var result: ToolOutcome? = null
-            while (result == null) {
-                val builder = Request.Builder().url(currentUrl).apply {
-                    headers.forEach { (name, value) -> header(name, value) }
-                    if (currentMethod == "POST") {
-                        post((currentBody ?: "").toRequestBody(textMedia))
-                    } else {
-                        get()
-                    }
-                }
-                var nextUrl: HttpUrl? = null
-                val responseOutcome = client.newCall(builder.build()).execute().use { response ->
-                    val location = response.header("Location")
-                    if (response.code in redirectCodes && !location.isNullOrBlank()) {
-                        if (hops >= maxRedirects) {
-                            return@use ToolOutcome("重定向次数过多", true)
-                        }
-                        val next = currentUrl.resolve(location)
-                        if (next == null || !isAllowedTarget(next)) {
-                            return@use ToolOutcome(
-                                "重定向目标不在允许范围：" + (next?.host ?: "无效地址"),
-                                true,
-                            )
-                        }
-                        if (response.code == 303 || (response.code in 301..302 && currentMethod == "POST")) {
-                            currentMethod = "GET"
-                            currentBody = null
-                        }
-                        nextUrl = next
-                        null
-                    } else {
-                        val text = response.peekBody((outputLimit + 64).toLong()).string()
-                        ToolOutcome("HTTP " + response.code + "\n" + text.take(outputLimit), !response.isSuccessful)
-                    }
-                }
-                if (responseOutcome != null) {
-                    result = responseOutcome
-                } else {
-                    val next = nextUrl ?: return@withContext ToolOutcome("重定向地址无效", true)
-                    hops++
-                    currentUrl = next
-                }
+        var currentMethod = verb
+        var currentBody = body
+        var hops = 0
+        while (true) {
+            val (response, error) = containerHttpOnce(current.toString(), currentMethod, currentBody, headers)
+            if (response == null) {
+                return ToolOutcome("请求失败：" + error.ifEmpty { "未知原因" }, true)
             }
-            result ?: ToolOutcome("请求失败：未知原因", true)
-        } catch (error: Throwable) {
-            ToolOutcome("请求失败：" + (error.message ?: "未知原因"), true)
+            val location = response.location
+            if (response.status in redirectCodes && !location.isNullOrBlank()) {
+                if (hops >= maxRedirects) return ToolOutcome("重定向次数过多", true)
+                val next = runCatching { current.resolve(location.trim()) }.getOrNull()
+                if (next == null || !isAllowedHttpUri(next)) {
+                    return ToolOutcome("重定向目标不在允许范围：" + (next?.host ?: "无效地址"), true)
+                }
+                if (response.status == 303 || (response.status in 301..302 && currentMethod == "POST")) {
+                    currentMethod = "GET"
+                    currentBody = null
+                }
+                current = next
+                hops++
+                continue
+            }
+            return ToolOutcome(
+                "HTTP " + response.status + "\n" + response.body.take(outputLimit),
+                response.status !in 200..299,
+            )
         }
-        outcome
+    }
+
+    /** 在容器里执行一次 HTTP 请求并解析结果；重定向由上层逐跳校验 */
+    private suspend fun containerHttpOnce(
+        url: String,
+        method: String,
+        body: String?,
+        headers: Map<String, String>,
+    ): Pair<ContainerHttpResponse?, String> {
+        linux.ensureCurl()
+        val script = ContainerHttp.buildCommand(url, method, body, headers)
+        val result = linux.run(script, 60_000L)
+        val parsed = ContainerHttp.parseOutput(result.output)
+        if (parsed != null) return parsed to ""
+        val detail = result.output.replace("__RIOLU_ERROR__", "").trim()
+            .ifEmpty { "退出码 " + result.exitCode }
+        return null to detail.take(800)
+    }
+
+    private fun parseHttpUri(value: String): URI? {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.any { it == '\u0000' || it == '\n' || it == '\r' }) return null
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if (uri.host.isNullOrBlank()) return null
+        return uri
+    }
+
+    private fun isAllowedHttpUri(uri: URI): Boolean {
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host ?: return false
+        if (UrlGuard.isBlockedHostName(host)) return false
+        return !UrlGuard.isBlockedLiteralHost(host)
     }
 
     override suspend fun apkTool(action: String, packages: String): ToolOutcome {
@@ -648,60 +673,30 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
                 if (hit.snippet.isNotBlank()) "\n   " + hit.snippet else ""
         }.joinToString("\n\n").take(outputLimit)
 
-    private suspend fun fetchPublicText(url: String, headers: Map<String, String>): String =
-        withContext(Dispatchers.IO) {
-            var current = url.toHttpUrlOrNull() ?: throw IllegalArgumentException("地址不合法")
-            if (!isAllowedTarget(current)) throw IllegalArgumentException("地址不在允许范围")
-            var hops = 0
-            var result: String? = null
-            while (result == null) {
-                val builder = Request.Builder().url(current).get()
-                headers.forEach { (name, value) -> builder.header(name, value) }
-                client.newCall(builder.build()).execute().use { response ->
-                    val location = response.header("Location")
-                    if (response.code in redirectCodes && !location.isNullOrBlank()) {
-                        if (hops >= maxRedirects) throw IllegalStateException("重定向次数过多")
-                        val next = current.resolve(location)
-                            ?: throw IllegalStateException("重定向地址无效")
-                        if (!isAllowedTarget(next)) throw IllegalStateException("重定向目标不在允许范围")
-                        current = next
-                        hops++
-                    } else if (!response.isSuccessful) {
-                        throw IllegalStateException("HTTP " + response.code)
-                    } else {
-                        result = response.peekBody(600_000L).string()
-                    }
-                }
+    private suspend fun fetchPublicText(url: String, headers: Map<String, String>): String {
+        var current = parseHttpUri(url) ?: throw IllegalArgumentException("地址不合法")
+        if (!isAllowedHttpUri(current)) throw IllegalArgumentException("地址不在允许范围")
+        var hops = 0
+        while (true) {
+            val (response, error) = containerHttpOnce(current.toString(), "GET", null, headers)
+            if (response == null) throw IllegalStateException(error.ifEmpty { "请求失败" })
+            val location = response.location
+            if (response.status in redirectCodes && !location.isNullOrBlank()) {
+                if (hops >= maxRedirects) throw IllegalStateException("重定向次数过多")
+                val next = runCatching { current.resolve(location.trim()) }.getOrNull()
+                    ?: throw IllegalStateException("重定向地址无效")
+                if (!isAllowedHttpUri(next)) throw IllegalStateException("重定向目标不在允许范围")
+                current = next
+                hops++
+            } else if (response.status !in 200..299) {
+                throw IllegalStateException("HTTP " + response.status)
+            } else {
+                return response.body
             }
-            result ?: ""
         }
+    }
 
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     private fun sqlLiteral(value: String): String = "'" + value.replace("'", "''") + "'"
-
-    /** 地址必须是 http/https、主机不是本机域名，且所有解析结果都在公网范围 */
-    private fun isAllowedTarget(url: HttpUrl): Boolean {
-        if (url.scheme != "http" && url.scheme != "https") return false
-        if (UrlGuard.isBlockedHostName(url.host)) return false
-        return runCatching {
-            val addresses = InetAddress.getAllByName(url.host)
-            addresses.isNotEmpty() && addresses.all { UrlGuard.isPublicAddress(it) }
-        }.getOrDefault(false)
-    }
-
-    /**
-     * 把路径限定在工作目录内。
-     *
-     * 模型给的路径可能带绝对路径或上一级目录，这里一律按工作目录解析。
-     */
-    private fun resolve(path: String): File? {
-        val cleaned = path.trim().removePrefix("./")
-        if (cleaned.isEmpty()) return null
-        if (cleaned.startsWith("/") || cleaned.contains("..")) return null
-        val root = linux.workDir.canonicalFile
-        val target = File(root, cleaned).canonicalFile
-        if (!target.path.startsWith(root.path + File.separator)) return null
-        return target
-    }
 }
