@@ -82,6 +82,7 @@ internal fun AssistantTimeline(
     streaming: Boolean,
     toggles: SnapshotStateMap<String, Boolean>,
     onDecision: (Boolean, Boolean) -> Unit = { _, _ -> },
+    onOpenOp: (ChatOp) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val blocks = message.blocks
@@ -111,6 +112,7 @@ internal fun AssistantTimeline(
                         defaultExpanded = finalSegment.reply == null,
                         toggles = toggles,
                         onDecision = onDecision,
+                        onOpenOp = onOpenOp,
                     )
                 }
             } else {
@@ -127,7 +129,7 @@ internal fun AssistantTimeline(
                         }
 
                         is ChatBlock.Operations -> TimelineRow(icon = RioluIcons.layers, isLast = isLast) {
-                            OpsCard(ops = block, toggles = toggles, nested = false, onDecision = onDecision)
+                            OpsCard(ops = block, toggles = toggles, nested = false, onDecision = onDecision, onOpenOp = onOpenOp)
                         }
                     }
                 }
@@ -215,6 +217,7 @@ private fun ProcessGroup(
     defaultExpanded: Boolean,
     toggles: SnapshotStateMap<String, Boolean>,
     onDecision: (Boolean, Boolean) -> Unit,
+    onOpenOp: (ChatOp) -> Unit,
 ) {
     val t = LocalTokens.current
     val key = "process_" + blockId(blocks.first())
@@ -294,7 +297,7 @@ private fun ProcessGroup(
                             nested = true,
                         )
 
-                        is ChatBlock.Operations -> OpsCard(ops = block, toggles = toggles, nested = true, onDecision = onDecision)
+                        is ChatBlock.Operations -> OpsCard(ops = block, toggles = toggles, nested = true, onDecision = onDecision, onOpenOp = onOpenOp)
                     }
                 }
             }
@@ -550,6 +553,7 @@ private fun OpsCard(
     toggles: SnapshotStateMap<String, Boolean>,
     nested: Boolean,
     onDecision: (Boolean, Boolean) -> Unit,
+    onOpenOp: (ChatOp) -> Unit,
 ) {
     val t = LocalTokens.current
     val cardBackground = if (nested) t.bgBase else t.bgSurface
@@ -633,7 +637,7 @@ private fun OpsCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 ops.items.forEach { item ->
-                    OpRow(item = item, background = rowBackground, onDecision = onDecision)
+                    OpRow(item = item, background = rowBackground, onDecision = onDecision, onOpenOp = onOpenOp)
                 }
             }
         }
@@ -645,6 +649,7 @@ private fun OpRow(
     item: ChatOp,
     background: Color,
     onDecision: (Boolean, Boolean) -> Unit,
+    onOpenOp: (ChatOp) -> Unit,
 ) {
     val t = LocalTokens.current
     Column(
@@ -652,6 +657,10 @@ private fun OpRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(background)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onOpenOp(item) }
             .padding(horizontal = 10.dp, vertical = 9.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -723,6 +732,13 @@ private fun OpRow(
                     Text(text = "失败", style = RioluType.caption, color = t.dangerColor)
                 }
             }
+            Spacer(modifier = Modifier.width(2.dp))
+            Icon(
+                imageVector = RioluIcons.chevronRight,
+                contentDescription = "查看详情",
+                tint = t.textTertiary,
+                modifier = Modifier.size(14.dp),
+            )
         }
         if (item.detail.isNotBlank()) {
             Spacer(modifier = Modifier.height(4.dp))
@@ -734,10 +750,11 @@ private fun OpRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (item.output.isNotBlank()) {
+        val shownOutput = cleanTerminalText(item.output)
+        if (shownOutput.isNotBlank()) {
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = item.output,
+                text = shownOutput,
                 style = RioluType.caption,
                 color = t.textTertiary,
                 maxLines = 6,

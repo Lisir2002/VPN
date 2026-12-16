@@ -11,6 +11,7 @@ import com.riolu.vpn.core.agent.ToolOutcome
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AiToolCall
 import com.riolu.vpn.core.model.AiToolResult
+import com.riolu.vpn.core.model.AiToolRound
 import com.riolu.vpn.core.model.AiTurn
 import com.riolu.vpn.core.model.ChatApproval
 import com.riolu.vpn.core.model.ChatBlock
@@ -206,10 +207,15 @@ class ChatViewModel(
      * 轮数到上限就收尾，避免模型绕圈。
      */
     private suspend fun runRounds(provider: AiProvider, model: String, history: List<ChatMessage>) {
-        var toolCalls: List<AiToolCall> = emptyList()
-        var toolResults: List<AiToolResult> = emptyList()
+        // 整个回答过程中已经发生的工具往返都要带给模型，不能只保留最后一轮
+        val toolRounds = mutableListOf<AiToolRound>()
         var round = 0
-        while (round < MAX_ROUNDS) {
+        while (true) {
+            if (round >= MAX_ROUNDS) {
+                throw IllegalStateException(
+                    "工具调用已达到本轮上限（" + MAX_ROUNDS + " 轮），已暂停继续执行。可以发送「继续」让我接着处理。",
+                )
+            }
             round++
             currentSegmentId = UUID.randomUUID().toString()
             liveThinking = StringBuilder()
@@ -223,8 +229,7 @@ class ChatViewModel(
             val turn = AiTurn(
                 history = history,
                 tools = repo.agentTools.map { it.spec },
-                toolCalls = toolCalls,
-                toolResults = toolResults,
+                rounds = toolRounds.toList(),
             )
             repo.streamAiChat(provider, model, turn).collect { event ->
                 when (event) {
@@ -257,10 +262,10 @@ class ChatViewModel(
                 return
             }
 
+            val roundText = liveReply?.toString().orEmpty()
             finalizeSegment()
             val results = runTools(calls)
-            toolCalls = calls
-            toolResults = results
+            toolRounds += AiToolRound(text = roundText, calls = calls, results = results)
         }
     }
 
@@ -303,11 +308,14 @@ class ChatViewModel(
             if (tool.needsApproval && tool.spec.name !in trustedTools) {
                 items[index] = items[index].copy(approval = ChatApproval.Pending)
                 publishOps(opsId, items)
-                pendingApproval = CompletableDeferred()
+                val deferred = CompletableDeferred<Boolean>()
+                pendingApproval = deferred
                 pendingToolName = tool.spec.name
-                val allowed = pendingApproval?.await() ?: false
-                pendingApproval = null
-                pendingToolName = null
+                val allowed = deferred.await()
+                if (pendingApproval === deferred) {
+                    pendingApproval = null
+                    pendingToolName = null
+                }
                 if (!allowed) {
                     items[index] = items[index].copy(
                         approval = ChatApproval.Denied,
@@ -323,7 +331,11 @@ class ChatViewModel(
 
             val started = System.currentTimeMillis()
             val args = parseArguments(call.arguments)
-            val outcome = runCatching { tool.run(args) }.getOrElse { error ->
+            val outcome = try {
+                tool.run(args)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
                 Log.w(TOOL_LOG_TAG, "工具 " + call.name + " 执行异常", error)
                 ToolOutcome("工具执行失败：" + (error.message ?: "未知原因"), true)
             }
@@ -420,15 +432,41 @@ class ChatViewModel(
         )
     }
 
+    /** 停止或出错时把还没跑完的操作标记为中断，避免卡片仍停在「执行中 / 等待确认」 */
+    private fun closeInterruptedOps(blocks: List<ChatBlock>): List<ChatBlock> = blocks.map { block ->
+        if (block !is ChatBlock.Operations) return@map block
+        block.copy(
+            items = block.items.map { op ->
+                val waitingApproval = op.approval == ChatApproval.Pending
+                if (op.state != ChatOpState.Running && !waitingApproval) return@map op
+                op.copy(
+                    state = ChatOpState.Failed,
+                    approval = if (waitingApproval) ChatApproval.Denied else op.approval,
+                    output = when {
+                        waitingApproval -> "已停止，未执行这次调用。"
+                        op.output.isNotBlank() -> op.output
+                        else -> "已停止，没有拿到完整结果。"
+                    },
+                )
+            },
+        )
+    }
+
     private fun finishLive(stopped: Boolean, failure: String?) {
         ticker?.cancel()
         ticker = null
         job = null
+        pendingApproval?.let { deferred ->
+            if (!deferred.isCompleted) deferred.complete(false)
+        }
+        pendingApproval = null
+        pendingToolName = null
         finalizeSegment()
         val id = liveMessageId
         if (id != null) {
             val current = _uiState.value
-            val blocks = liveBlocks.toList()
+            val rawBlocks = liveBlocks.toList()
+            val blocks = if (stopped || failure != null) closeInterruptedOps(rawBlocks) else rawBlocks
             val hasContent = blocks.any { block ->
                 when (block) {
                     is ChatBlock.Segment -> !block.thinking?.text.isNullOrBlank() || !block.reply?.text.isNullOrBlank()
@@ -476,6 +514,26 @@ class ChatViewModel(
         dirty = false
     }
 
+    /** 没有正式回复的中断消息（停止或超限）用最近一段文字或操作摘要接上，方便「继续」时模型知道做到哪了 */
+    private fun fallbackReplyContext(message: ChatMessage): String {
+        val lastReply = message.blocks
+            .filterIsInstance<ChatBlock.Segment>()
+            .lastOrNull { !it.reply?.text.isNullOrBlank() }
+            ?.reply?.text?.trim()
+        if (!lastReply.isNullOrEmpty()) return lastReply
+        val ops = message.blocks
+            .filterIsInstance<ChatBlock.Operations>()
+            .flatMap { it.items }
+        if (ops.isEmpty()) return ""
+        val lines = ops.takeLast(8).map { op ->
+            val state = if (op.state == ChatOpState.Failed) "失败" else "完成"
+            val detail = op.detail.replace('\n', ' ').take(80)
+            val output = op.output.replace('\n', ' ').take(240)
+            "[" + state + "] " + op.name + " " + detail + " => " + output
+        }
+        return "（此前执行过的操作）\n" + lines.joinToString("\n")
+    }
+
     /** 拼出一条条历史消息：用户消息带原文，助手消息只带最后一轮正式回复 */
     private fun buildHistory(messages: List<ChatMessage>): List<ChatMessage> {
         val history = mutableListOf<ChatMessage>()
@@ -489,7 +547,7 @@ class ChatViewModel(
                 )
 
                 ChatRole.Assistant -> {
-                    val reply = message.finalReplyText().trim()
+                    val reply = message.finalReplyText().trim().ifEmpty { fallbackReplyContext(message) }
                     if (reply.isNotEmpty()) {
                         history += ChatMessage(
                             id = message.id,
@@ -507,8 +565,8 @@ class ChatViewModel(
     companion object {
         private const val TOOL_LOG_TAG = "RioluAgent"
 
-        /** 一轮回答里最多允许模型来回调用工具的次数 */
-        private const val MAX_ROUNDS = 8
+        /** 一轮回答里最多允许模型来回调用工具的次数，超过后给出提示并保留过程 */
+        private const val MAX_ROUNDS = 24
 
         /** 工厂注入 Repository 与当前对话 id，不引入 DI 框架 */
         fun factory(repo: Repository, conversationId: String): ViewModelProvider.Factory =

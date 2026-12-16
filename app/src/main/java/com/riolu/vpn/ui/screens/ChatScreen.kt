@@ -60,10 +60,12 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.ChatBlock
 import com.riolu.vpn.core.model.ChatMessage
+import com.riolu.vpn.core.model.ChatOp
 import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.core.model.activeAiChat
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.ui.chat.AssistantTimeline
+import com.riolu.vpn.ui.chat.ToolDetailSheet
 import com.riolu.vpn.ui.components.HelpContent
 import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.RioluCard
@@ -107,6 +109,7 @@ fun ChatScreen(
     val messages = state.messages
     val listState = rememberLazyListState()
     var input by rememberSaveable { mutableStateOf("") }
+    var detailOpId by rememberSaveable { mutableStateOf<String?>(null) }
     val toggles: SnapshotStateMap<String, Boolean> = remember(conversation.id) {
         mutableStateMapOf<String, Boolean>()
     }
@@ -138,6 +141,15 @@ fun ChatScreen(
         else -> modelName + " · 已完成"
     }
     val streamingId = if (state.generating) lastMessage?.id else null
+    // 详情弹层按 id 从最新消息里取操作项，流式执行中的状态变化也能实时反映到弹层里
+    val detailOp: ChatOp? = remember(messages, detailOpId) {
+        val target = detailOpId ?: return@remember null
+        messages.asSequence()
+            .flatMap { it.blocks.asSequence() }
+            .filterIsInstance<ChatBlock.Operations>()
+            .flatMap { it.items.asSequence() }
+            .firstOrNull { it.id == target }
+    }
 
     // 列表滚动到底的状态：只有用户真的滑过才更新跟随标记，避免内容变长被误判为离开底部
     LaunchedEffect(listState) {
@@ -269,6 +281,7 @@ fun ChatScreen(
                                 streaming = message.id == streamingId,
                                 toggles = toggles,
                                 onDecision = { allow, trust -> vm.respondApproval(allow, trust) },
+                                onOpenOp = { op -> detailOpId = op.id },
                             )
                         }
                     }
@@ -301,6 +314,12 @@ fun ChatScreen(
                 generating = state.generating,
                 canSend = active != null,
                 onFocus = { followTail = true },
+            )
+        }
+        if (detailOp != null) {
+            ToolDetailSheet(
+                op = detailOp,
+                onDismiss = { detailOpId = null },
             )
         }
     }
