@@ -40,6 +40,7 @@ object KernelUpdater {
                 return@withContext Result.success(pkg)
             }
             failure = result.exceptionOrNull() ?: failure
+            RioluLogger.w(TAG, "线路失败：${GithubMirror.label(base)}，${failure.message}")
         }
         RioluLogger.w(TAG, "清单获取失败：${failure.message}")
         Result.failure(IOException("连不上内核仓库，已试过 ${sources.size} 条线路"))

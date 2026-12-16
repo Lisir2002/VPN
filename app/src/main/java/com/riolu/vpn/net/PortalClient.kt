@@ -379,7 +379,15 @@ class PortalClient(
             .build()
         try {
             val result = execute(request)
-            result.body.takeIf { result.code == 200 && it.isNotBlank() }
+            if (result.code != 200) {
+                RioluLogger.w("Portal", "拉取订阅失败：HTTP ${result.code}")
+                return@withContext null
+            }
+            if (result.body.isBlank()) {
+                RioluLogger.w("Portal", "拉取订阅失败：返回内容为空")
+                return@withContext null
+            }
+            result.body
         } catch (error: IOException) {
             RioluLogger.w("Portal", "拉取订阅失败：${error.message}")
             null

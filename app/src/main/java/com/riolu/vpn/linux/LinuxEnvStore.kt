@@ -1,6 +1,7 @@
 package com.riolu.vpn.linux
 
 import android.content.Context
+import com.riolu.vpn.log.RioluLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -196,6 +197,7 @@ class LinuxEnvStore(private val context: Context) {
         copyRuntimeLibs()
         true
     }.getOrElse {
+        RioluLogger.e(TAG, "环境目录准备失败", it)
         _state.value = LinuxEnvState.Failed("环境目录准备失败：" + (it.message ?: "未知原因"))
         false
     }
@@ -339,6 +341,7 @@ class LinuxEnvStore(private val context: Context) {
         }
         val manifest = manifest()
         if (manifest == null) {
+            RioluLogger.e(TAG, "环境清单缺失，无法安装")
             _state.value = LinuxEnvState.Failed("环境清单缺失，请重新安装应用")
             return@withContext false
         }
@@ -350,6 +353,10 @@ class LinuxEnvStore(private val context: Context) {
         val sources = manifest.sources.ifEmpty { listOf(LinuxEnvSource("官方源", manifest.rootfsUrl)) }
         val maxAttempts = sources.size.coerceAtLeast(1)
         var lastError = "下载失败，请检查网络后重试"
+        RioluLogger.i(
+            TAG,
+            "开始安装 Linux 环境：${manifest.rootfsVersion}，${manifestTotal} 字节，下载源 ${sources.size} 个",
+        )
 
         try {
             // 上次已经下完（例如取消在解包阶段）时先本地校验，通过就直接解包，不联网
@@ -366,9 +373,12 @@ class LinuxEnvStore(private val context: Context) {
                     attemptMax = maxAttempts,
                 )
                 if (sha256(partFile) == manifest.rootfsSha256) {
+                    RioluLogger.i(TAG, "本地缓存校验通过，直接解包：$existing 字节")
                     extract(manifest)
+                    RioluLogger.i(TAG, "Linux 环境安装完成")
                     return@withContext true
                 }
+                RioluLogger.w(TAG, "本地缓存校验不通过，删除后重新下载")
                 partFile.delete()
             }
 
@@ -391,6 +401,10 @@ class LinuxEnvStore(private val context: Context) {
                     attempt = attempt,
                     attemptMax = maxAttempts,
                 )
+                RioluLogger.i(
+                    TAG,
+                    "尝试下载源（$attempt/$maxAttempts）：${source.name} ${source.url}，已有 $current 字节",
+                )
                 try {
                     downloadFrom(source, manifest, attempt, maxAttempts)
                     val downloadedTotal = if (partFile.exists()) partFile.length() else 0L
@@ -406,34 +420,48 @@ class LinuxEnvStore(private val context: Context) {
                     )
                     val digest = sha256(partFile)
                     if (digest != manifest.rootfsSha256) {
+                        RioluLogger.w(TAG, "文件校验不通过：期望 ${manifest.rootfsSha256}，实际 $digest")
                         partFile.delete()
                         throw DownloadError("文件校验不通过")
                     }
+                    RioluLogger.i(TAG, "文件校验通过，开始解包：$downloadedTotal 字节")
                     extract(manifest)
+                    RioluLogger.i(TAG, "Linux 环境安装完成")
                     return@withContext true
                 } catch (cancel: CancellationException) {
+                    RioluLogger.i(TAG, "安装已取消，保留已下载部分")
                     _state.value = pausedState()
                     throw cancel
                 } catch (error: DownloadError) {
                     currentCoroutineContext().ensureActive()
                     lastError = error.message ?: "下载失败"
+                    RioluLogger.w(TAG, "下载源失败（${source.name}）：$lastError")
                     attempt += 1
                 } catch (error: IOException) {
                     currentCoroutineContext().ensureActive()
                     lastError = friendlyNetworkError(error)
+                    RioluLogger.w(TAG, "下载源网络失败（${source.name}）：${error.message}", error)
                     attempt += 1
                 } catch (error: ExtractionError) {
+                    RioluLogger.e(TAG, "解包失败：${error.message}", error.cause ?: error)
                     _state.value = LinuxEnvState.Failed("解包失败：" + (error.message ?: "未知原因"))
                     return@withContext false
                 }
             }
             val message = if (lastError.contains("请")) lastError else lastError + "，请稍后重试"
+            RioluLogger.e(TAG, "Linux 环境安装失败：$message")
             _state.value = LinuxEnvState.Failed(message)
             false
         } catch (cancel: CancellationException) {
+            RioluLogger.i(TAG, "安装已取消，保留已下载部分")
             _state.value = pausedState()
             throw cancel
+        } catch (error: ExtractionError) {
+            RioluLogger.e(TAG, "解包失败：${error.message}", error.cause ?: error)
+            _state.value = LinuxEnvState.Failed("解包失败：" + (error.message ?: "未知原因"))
+            false
         } catch (error: Throwable) {
+            RioluLogger.e(TAG, "Linux 环境安装异常", error)
             _state.value = LinuxEnvState.Failed("环境安装失败：" + (error.message ?: "未知原因"))
             false
         }
@@ -465,6 +493,7 @@ class LinuxEnvStore(private val context: Context) {
             }
         }
         try {
+            RioluLogger.i(TAG, "请求下载：${source.name}，已有 $existing 字节，续传=$wantResume")
             call.execute().use { response ->
                 val code = response.code
                 val append: Boolean
@@ -495,6 +524,7 @@ class LinuxEnvStore(private val context: Context) {
 
                     else -> throw DownloadError("下载失败（HTTP " + code + "）")
                 }
+                RioluLogger.i(TAG, "下载响应：${source.name} HTTP $code，续传=$append，长度=${response.body?.contentLength() ?: 0L}")
                 val body = response.body ?: throw DownloadError("下载内容为空")
                 val startOffset = if (append) existing else 0L
                 val remaining = body.contentLength()
@@ -540,8 +570,10 @@ class LinuxEnvStore(private val context: Context) {
                 }
                 // 服务器给了长度却没收齐，说明连接中途断了，保留已下部分换个来源续传
                 if (serverTotal > 0L && downloaded < serverTotal) {
+                    RioluLogger.w(TAG, "下载中断：已收 $downloaded / $serverTotal 字节")
                     throw DownloadError("下载中断")
                 }
+                RioluLogger.i(TAG, "下载完成：$downloaded 字节，来源 ${source.name}")
                 val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
                 val speed = ((downloaded - startOffset) * 1000L) / elapsed
                 val progress = if (total > 0L) {
@@ -575,6 +607,7 @@ class LinuxEnvStore(private val context: Context) {
         }
         var consumed = 0L
         var lastPublish = 0L
+        RioluLogger.i(TAG, "开始解包：$archiveLength 字节")
         try {
             val source = object : FilterInputStream(FileInputStream(partFile)) {
                 override fun read(): Int {
@@ -613,10 +646,12 @@ class LinuxEnvStore(private val context: Context) {
             GZIPInputStream(source, 64 * 1024).use { gzip ->
                 count = TarReader.extract(gzip, stagingDir)
             }
+            RioluLogger.i(TAG, "解包完成：解出 $count 个文件")
             if (count <= 0) {
                 throw IOException("压缩包里没有文件")
             }
         } catch (cancel: CancellationException) {
+            RioluLogger.i(TAG, "解包已取消")
             stagingDir.deleteRecursively()
             throw cancel
         } catch (error: ExtractionError) {
@@ -624,7 +659,7 @@ class LinuxEnvStore(private val context: Context) {
             throw error
         } catch (error: Throwable) {
             stagingDir.deleteRecursively()
-            throw ExtractionError(error.message ?: "压缩包无法解开")
+            throw ExtractionError(error.message ?: "压缩包无法解开", error)
         }
 
         // 顶层目录也要允许隔离进程穿过
@@ -643,6 +678,7 @@ class LinuxEnvStore(private val context: Context) {
             stagingDir.deleteRecursively()
             throw ExtractionError("无法启用解包目录")
         }
+        RioluLogger.i(TAG, "环境目录已替换：${rootfsDir.absolutePath}")
         backupDir.deleteRecursively()
         rootfsDir.setReadable(true, false)
         rootfsDir.setExecutable(true, false)
@@ -688,9 +724,11 @@ class LinuxEnvStore(private val context: Context) {
     private class DownloadError(message: String) : Exception(message)
 
     /** 解包失败：不再换源重试，直接告诉用户 */
-    private class ExtractionError(message: String) : Exception(message)
+    private class ExtractionError(message: String, cause: Throwable? = null) : Exception(message, cause)
 
     private companion object {
+        const val TAG = "LinuxEnv"
+
         /** rootfs 目录布局版本：符号链接与目录权限的修正方案 */
         const val ROOTFS_LAYOUT = 2
     }

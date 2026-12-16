@@ -91,6 +91,10 @@ object ChunkedDownload {
             onProgress(Progress(expectedSize, expectedSize, 0L, ""))
             return@withContext
         }
+        RioluLogger.i(
+            TAG,
+            "开始下载：${target.name}，期望 $expectedSize 字节，候选线路 ${candidates.size} 条",
+        )
 
         val routes = GithubMirror.routes(candidates)
         val sources = if (routes.isEmpty()) {
@@ -142,7 +146,13 @@ object ChunkedDownload {
             val attempt = runCatching {
                 fetchStream(url, target, total, gate, onProgress)
             }
-            if (attempt.isSuccess) return@withContext
+            if (attempt.isSuccess) {
+                RioluLogger.i(
+                    TAG,
+                    "单连接下载完成：${target.name}，${target.length()} 字节，线路 ${GithubMirror.label(url)}",
+                )
+                return@withContext
+            }
             val error = attempt.exceptionOrNull() ?: IOException("下载中断")
             if (gate.isCancelled || error is DownloadCancelledException) {
                 throw DownloadCancelledException()
@@ -152,6 +162,10 @@ object ChunkedDownload {
         }
         // 全部线路都没成：清掉线路排序缓存，下次重新探测，可能换一条线路就通了
         GithubMirror.invalidate()
+        RioluLogger.e(
+            TAG,
+            "下载失败：${target.name}，已试 ${sources.size} 条线路，最后错误：${lastError.message}",
+        )
         throw friendlyError(lastError, sources.size)
     }
 
