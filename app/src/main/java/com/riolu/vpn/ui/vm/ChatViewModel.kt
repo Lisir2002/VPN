@@ -290,6 +290,7 @@ class ChatViewModel(
             liveThinking = StringBuilder()
             liveReply = StringBuilder()
             liveReplyKind = ChatReplyKind.Intermediate
+            liveThinkingStart = System.currentTimeMillis()
             liveThinkingDone = 0L
             liveReplyStart = 0L
             dirty = true

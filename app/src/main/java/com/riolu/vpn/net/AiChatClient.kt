@@ -782,10 +782,11 @@ object AiChatClient {
             "response.output_item.added" -> {
                 val item = root.optJSONObject("item") ?: return false
                 if (item.optString("type") != "function_call") return false
-                val id = item.optString("id")
-                if (id.isNotEmpty()) calls.open(id, id)
+                val key = item.optString("id")
+                val callId = item.optString("call_id").ifBlank { key }
+                if (key.isNotEmpty()) calls.open(key, callId)
                 val name = item.optString("name")
-                if (name.isNotEmpty()) calls.appendName(id, name)
+                if (name.isNotEmpty()) calls.appendName(key, name)
             }
 
             "response.function_call_arguments.delta" -> {
@@ -797,10 +798,12 @@ object AiChatClient {
             "response.output_item.done" -> {
                 val item = root.optJSONObject("item") ?: return false
                 if (item.optString("type") != "function_call") return false
-                val id = item.optString("id")
+                val key = item.optString("id")
+                val callId = item.optString("call_id").ifBlank { key }
+                if (key.isNotEmpty()) calls.open(key, callId)
                 val arguments = item.optString("arguments")
-                if (id.isNotEmpty() && arguments.isNotEmpty()) calls.setArgs(id, arguments)
-                val call = calls.take(id)
+                if (key.isNotEmpty() && arguments.isNotEmpty()) calls.setArgs(key, arguments)
+                val call = calls.take(key)
                 if (call != null) emit(AiChatEvent.ToolCall(call))
             }
 
@@ -1107,7 +1110,7 @@ object AiChatClient {
 
         fun open(key: String, id: String) {
             val item = builder(key)
-            if (item.id.isEmpty()) item.id = id
+            if (id.isNotEmpty()) item.id = id
         }
 
         fun appendName(key: String, name: String) {

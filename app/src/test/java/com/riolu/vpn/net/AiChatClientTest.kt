@@ -11,6 +11,11 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import com.riolu.vpn.core.model.AiProvider
 import org.junit.Test
 
 class AiChatClientTest {
@@ -116,6 +121,76 @@ class AiChatClientTest {
             .firstOrNull { it.optString("type") == "function_call" }
         assertTrue(call != null)
         assertEquals("c1", call!!.getString("call_id"))
+    }
+
+    @Test
+    fun Responses流式工具调用沿用call_id并在下一轮回传() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "event: response.output_item.added\n" +
+                        "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_item_1\",\"type\":\"function_call\",\"call_id\":\"call_real_1\",\"name\":\"write_file\",\"arguments\":\"\"}}\n\n" +
+                        "event: response.function_call_arguments.delta\n" +
+                        "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_item_1\",\"delta\":\"{\\\"path\\\":\\\"index.html\\\"}\"}\n\n" +
+                        "event: response.output_item.done\n" +
+                        "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_item_1\",\"type\":\"function_call\",\"call_id\":\"call_real_1\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"index.html\\\"}\"}}\n\n" +
+                        "event: response.completed\n" +
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n",
+                ),
+        )
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "event: response.output_text.delta\n" +
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"完成\"}\n\n" +
+                        "event: response.completed\n" +
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\"}}\n\n",
+                ),
+        )
+        server.start()
+        try {
+            val provider = AiProvider(
+                id = "mimo",
+                name = "MiMo",
+                apiKey = "test-key",
+                baseUrl = server.url("/v1").toString().trimEnd('/'),
+                responseApi = true,
+            )
+            val baseTurn = AiTurn(
+                history = listOf(userMessage("写主页")),
+                systemPrompt = "规则",
+            )
+            val events = AiChatClient.stream(provider, "mimo-v2.6-flash", baseTurn).toList()
+            val call = events.filterIsInstance<AiChatEvent.ToolCall>().single().call
+            assertEquals("call_real_1", call.id)
+            server.takeRequest()
+
+            val second = AiTurn(
+                history = baseTurn.history,
+                systemPrompt = "规则",
+                rounds = listOf(
+                    AiToolRound(
+                        thinking = "先写文件。",
+                        calls = listOf(call),
+                        results = listOf(AiToolResult(call.id, call.name, "已写入")),
+                    ),
+                ),
+            )
+            AiChatClient.stream(provider, "mimo-v2.6-flash", second).toList()
+            val body = JSONObject(server.takeRequest().body.readUtf8())
+            val input = body.getJSONArray("input")
+            val itemCall = (0 until input.length()).map { input.getJSONObject(it) }
+                .first { it.optString("type") == "function_call" }
+            val itemOutput = (0 until input.length()).map { input.getJSONObject(it) }
+                .first { it.optString("type") == "function_call_output" }
+            assertEquals("call_real_1", itemCall.getString("call_id"))
+            assertEquals("call_real_1", itemOutput.getString("call_id"))
+        } finally {
+            server.shutdown()
+        }
     }
 
     @Test
