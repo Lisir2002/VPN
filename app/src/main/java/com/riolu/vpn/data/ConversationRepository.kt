@@ -8,21 +8,23 @@ import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.core.model.DemoConversation
 import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.log.RioluLogger
+import com.riolu.vpn.net.SecretStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.UUID
 
 /**
  * 对话列表与聊天消息仓储。
  *
- * 对话摘要与消息只落盘到本机 SharedPreferences，不随账号同步，退出登录也不会清掉。
+ * 对话摘要与消息由 [SecretStore] 加密后落盘到本机，不随账号同步，退出登录也不会清掉。
  * 内置演示对话硬编码在 [DemoConversation] 里，始终排在列表最前，不落盘、
  * 不能重命名、置顶、删除或拖动；普通对话删除时会把它的消息一起删掉。
  */
-class ConversationRepository(context: Context) {
+class ConversationRepository(context: Context, private val store: SecretStore) {
 
-    private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    private val messagePrefs = context.getSharedPreferences(PREFS_MESSAGES, Context.MODE_PRIVATE)
-    private val loaded = ConversationCodec.decode(prefs.getString(KEY_LIST, null))
+    /** 旧版本明文保存的对话数据，首次读取时迁移进加密存储并清掉明文 */
+    private val legacyListPrefs = context.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
+    private val legacyMessagePrefs = context.getSharedPreferences(LEGACY_PREFS_MESSAGES, Context.MODE_PRIVATE)
+    private val loaded = ConversationCodec.decode(readEncrypted(KEY_LIST, legacyListPrefs))
         .filterNot { it.builtIn || it.id == DemoConversation.ID }
     private var stored = loaded
 
@@ -30,10 +32,32 @@ class ConversationRepository(context: Context) {
     val conversations = MutableStateFlow(withBuiltIn(loaded))
 
     init {
-        val raw = ConversationCodec.decode(prefs.getString(KEY_LIST, null))
+        val raw = ConversationCodec.decode(readEncrypted(KEY_LIST, legacyListPrefs))
         if (raw.size != stored.size) {
-            prefs.edit().putString(KEY_LIST, ConversationCodec.encode(stored)).apply()
+            store.put(KEY_LIST, ConversationCodec.encode(stored))
         }
+        migrateLegacyMessages()
+    }
+
+    /** 先读加密存储；没有时把旧明文迁移过来并清理 */
+    private fun readEncrypted(key: String, legacy: android.content.SharedPreferences): String? {
+        store.get(key)?.let { return it }
+        val plain = legacy.getString(key, null) ?: return null
+        store.put(key, plain)
+        legacy.edit().remove(key).apply()
+        return plain
+    }
+
+    /** 把旧版本留下的全部明文消息迁移进加密存储 */
+    private fun migrateLegacyMessages() {
+        val all = legacyMessagePrefs.all
+        if (all.isEmpty()) return
+        all.forEach { (key, value) ->
+            if (value is String && store.get(key) == null) {
+                store.put(key, value)
+            }
+        }
+        legacyMessagePrefs.edit().clear().apply()
     }
 
     private fun withBuiltIn(list: List<AgentConversation>): List<AgentConversation> =
@@ -84,7 +108,7 @@ class ConversationRepository(context: Context) {
         val current = conversations.value
         val target = current.firstOrNull { it.id == id } ?: return
         persist(current.filterNot { it.id == id })
-        messagePrefs.edit().remove(messageKey(id)).apply()
+        store.remove(messageKey(id))
         RioluLogger.i(TAG, "删除对话：${target.title}")
     }
 
@@ -102,13 +126,13 @@ class ConversationRepository(context: Context) {
     /** 读取某个对话的消息；内置演示对话返回硬编码内容，不读本地存储 */
     fun messages(id: String): List<ChatMessage> {
         if (isBuiltIn(id)) return DemoConversation.messages
-        return ChatCodec.decode(messagePrefs.getString(messageKey(id), null))
+        return ChatCodec.decode(readEncrypted(messageKey(id), legacyMessagePrefs))
     }
 
     /** 保存某个对话的消息，同时把列表里的预览与更新时间刷新成最后一条内容 */
     fun saveMessages(id: String, messages: List<ChatMessage>) {
         if (isBuiltIn(id)) return
-        messagePrefs.edit().putString(messageKey(id), ChatCodec.encode(messages)).apply()
+        store.put(messageKey(id), ChatCodec.encode(messages))
         val preview = previewOf(messages)
         val current = conversations.value
         if (current.none { it.id == id }) return
@@ -126,7 +150,7 @@ class ConversationRepository(context: Context) {
     /** 清空某个对话的消息（留给后续清空记录用） */
     fun clearMessages(id: String) {
         if (isBuiltIn(id)) return
-        messagePrefs.edit().remove(messageKey(id)).apply()
+        store.remove(messageKey(id))
     }
 
     private fun messageKey(id: String): String = "messages_$id"
@@ -165,13 +189,13 @@ class ConversationRepository(context: Context) {
         val users = list.filterNot { it.builtIn || it.id == DemoConversation.ID }
         stored = users
         conversations.value = withBuiltIn(users)
-        prefs.edit().putString(KEY_LIST, ConversationCodec.encode(users)).apply()
+        store.put(KEY_LIST, ConversationCodec.encode(users))
     }
 
     private companion object {
         const val TAG = "Conversation"
-        const val PREFS = "riolu_conversations"
-        const val PREFS_MESSAGES = "riolu_conversation_messages"
-        const val KEY_LIST = "list"
+        const val LEGACY_PREFS = "riolu_conversations"
+        const val LEGACY_PREFS_MESSAGES = "riolu_conversation_messages"
+        const val KEY_LIST = "conv_list"
     }
 }

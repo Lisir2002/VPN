@@ -19,7 +19,7 @@ import kotlinx.coroutines.launch
 /**
  * Nodes 组聚合状态：节点列表页、详情页与订阅弹层共用的不可变快照。
  *
- * 沿用 HomeViewModel 的试点约定：VM 只经 [Repository] facade 取数，
+ * 沿用 HomeViewModel 的状态流转约定：VM 只经 [Repository] facade 取数，
  * 不直接触 PortalClient/CoreApi；隧道状态与首页同源，直接取 [TunnelStateHolder]。
  */
 data class NodesUiState(

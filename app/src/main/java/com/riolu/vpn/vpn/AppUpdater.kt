@@ -33,6 +33,8 @@ object AppUpdater {
     private val client = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
+        // 只允许 https 内部跳转，禁止被重定向降级到明文
+        .followSslRedirects(false)
         .build()
 
     /** 全部版本，按版本号从新到旧；失败时给出能看懂的原因 */

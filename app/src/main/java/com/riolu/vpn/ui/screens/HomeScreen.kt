@@ -129,7 +129,7 @@ fun HomeScreen(
     onLogin: (() -> Unit)? = null,
 ) {
     val t = LocalTokens.current
-    // T05：21 处 collectAsState 聚合为单一 HomeUiState，交互与视觉零变化
+    // 多处 collectAsState 聚合为单一 HomeUiState
     val vm: HomeViewModel = viewModel(factory = HomeViewModel.factory(repo))
     val state by vm.uiState.collectAsState()
     val user = state.user

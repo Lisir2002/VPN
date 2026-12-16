@@ -17,6 +17,7 @@ import com.riolu.vpn.net.PortalClient
 import com.riolu.vpn.net.SecretStore
 import com.riolu.vpn.vpn.CoreApi
 import com.riolu.vpn.vpn.CoreManager
+import com.riolu.vpn.vpn.DownloadMirrors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,6 +36,7 @@ class RioluApp : Application() {
         // 公式渲染依赖的应用上下文；ContentProvider 也会初始化一次，这里再兜底一次
         runCatching { ru.noties.jlatexmath.JLatexMathAndroid.init(this) }
         CrashHandler.install(this)
+        DownloadMirrors.init(this)
         RioluLogger.i("App", "应用启动，版本 ${packageManager.getPackageInfo(packageName, 0).versionName}")
         container = AppContainer(this)
         // 站点有访问校验，启动时就把挑战请求发出去，让等待和界面展示重叠
@@ -47,8 +49,8 @@ class RioluApp : Application() {
 /**
  * 手写依赖容器：组件数量少，不引入注入框架。
  *
- * T03/T04 拆分后按域装配：自包含域（内核/应用更新/分流）与核心域（账号/节点）
- * 各自独立，Repository 只做 facade 转发；UI 反馈三态注入各域，保证同一引用。
+ * 按域装配：自包含域（内核/应用更新/分流）与核心域（账号/节点）各自独立，
+ * Repository 只做 facade 转发；UI 反馈三态注入各域，保证同一引用。
  */
 class AppContainer(context: android.content.Context) {
 
@@ -66,15 +68,15 @@ class AppContainer(context: android.content.Context) {
     private val lastError = MutableStateFlow<String?>(null)
     private val busy = MutableStateFlow(false)
 
-    // T03 自包含域
+    // 自包含域
     val kernelRepository = KernelRepository(context)
     val routingRepository = RoutingRepository(context)
     val appUpdateRepository = AppUpdateRepository(context, notice)
-    val conversationRepository = ConversationRepository(context)
+    val conversationRepository = ConversationRepository(context, secretStore)
     val aiProviderRepository = AiProviderRepository(secretStore)
 
-    // T04 核心域
-    val nodeRepository = NodeRepository(context, portal, coreApi, notice, lastError, busy)
+    // 核心域
+    val nodeRepository = NodeRepository(context, secretStore, portal, coreApi, notice, lastError, busy)
     val accountRepository = AccountRepository(
         context = context,
         portal = portal,

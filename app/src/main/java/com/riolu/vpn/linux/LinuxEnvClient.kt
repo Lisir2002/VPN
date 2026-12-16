@@ -40,12 +40,13 @@ class LinuxEnvClient(private val context: Context) : SessionTransport {
 
                 LinuxEnvBinder.EVENT_EXIT -> {
                     val exit = data.readInt()
-                    sessions[id]?.deliver(LinuxEvent.Exit(exit))
+                    // 会话结束后立刻从表里移除，避免会话对象与历史输出一直留在内存
+                    sessions.remove(id)?.deliver(LinuxEvent.Exit(exit))
                 }
 
                 LinuxEnvBinder.EVENT_FAILURE -> {
                     val message = data.readString().orEmpty()
-                    sessions[id]?.deliver(LinuxEvent.Failure(message))
+                    sessions.remove(id)?.deliver(LinuxEvent.Failure(message))
                 }
             }
             return true
@@ -92,7 +93,7 @@ class LinuxEnvClient(private val context: Context) : SessionTransport {
     /**
      * 问一下隔离进程能不能读到 rootfs 与运行时库、能不能写工作目录。
      *
-     * 隔离进程是另一个 uid，拿不到权限时直接退回宿主进程执行，
+     * 隔离进程是另一个 uid，拿不到权限时由调用方决定是否允许退回宿主进程，
      * 免得一路把失败的 proot 启动当成终端里的报错。
      */
     fun canAccess(readPaths: List<String>, writePaths: List<String>): Boolean {
@@ -202,8 +203,9 @@ class LinuxEnvClient(private val context: Context) : SessionTransport {
         sessions.remove(id)
     }
 
-    /** 断开绑定 */
+    /** 断开绑定，并释放所有还在表里的会话对象 */
     fun close() {
+        sessions.keys.toList().forEach { sessions.remove(it)?.close() }
         runCatching { context.unbindService(connection) }
         binding = false
         binder = null

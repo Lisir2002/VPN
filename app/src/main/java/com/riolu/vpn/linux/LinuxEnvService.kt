@@ -6,6 +6,7 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 隔离进程里的 Linux 环境服务。
@@ -16,7 +17,7 @@ import java.io.File
  */
 class LinuxEnvService : Service() {
 
-    private val sessions = mutableMapOf<String, Running>()
+    private val sessions = ConcurrentHashMap<String, Running>()
 
     private val binder = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {

@@ -19,7 +19,7 @@ import kotlinx.coroutines.launch
 /**
  * 分应用代理页聚合状态：隧道状态 + 已保存的路由模式与名单。
  *
- * 沿用 HomeViewModel / NodesViewModel / ProfileViewModel 的试点约定：
+ * 沿用 HomeViewModel / NodesViewModel / ProfileViewModel 的状态流转约定：
  * VM 只经 [Repository] facade 取数；隧道状态是 app 级单例 StateFlow，
  * 与首页直接取 TunnelStateHolder.status 同理，直接参与合成。
  * 名单编辑态（当前勾选、搜索、分类、应用列表）仍是页面局部状态，

@@ -88,7 +88,7 @@ class ChatViewModel(
     /** 正在等确认的工具名 */
     private var pendingToolName: String? = null
 
-    /** 本次会话里已经放行的工具 */
+    /** 本次会话（当前对话页）里已经放行的工具，跨多轮消息持续有效，离开对话页后随之释放 */
     private val trustedTools = mutableSetOf<String>()
 
     /** 清掉上一次的错误横幅 */
@@ -135,7 +135,6 @@ class ChatViewModel(
         liveProcessStart = now
         liveReplyStart = 0L
         dirty = false
-        trustedTools.clear()
 
         _uiState.value = _uiState.value.copy(
             messages = base,

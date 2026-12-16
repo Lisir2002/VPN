@@ -53,6 +53,9 @@ class PortalClient(
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
+        // 重定向由 execute 逐跳校验后手动跟随，这里关闭 OkHttp 的自动跟随
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     private val prepareMutex = Mutex()
@@ -63,10 +66,12 @@ class PortalClient(
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(4, TimeUnit.SECONDS)
         .callTimeout(5, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     /**
-     * 当前请求使用的线路。三条线的后端是同一套门户，
+     * 当前请求使用的线路。四条线的后端是同一套门户，
      * 区别只在网络通道，换线等于换站点，会话 Cookie 需要重新建立。
      */
     @Volatile
@@ -427,14 +432,37 @@ class PortalClient(
 
     private data class HttpResult(val code: Int, val body: String)
 
+    /**
+     * 执行请求并手动跟随重定向：每一跳都要求 https 且主机在门户域名白名单内，
+     * 避免被篡改的响应把带凭据的请求引到其它域名或明文通道。
+     */
     private fun execute(request: Request): HttpResult {
-        client.newCall(request).execute().use { response ->
-            return HttpResult(response.code, response.body?.string().orEmpty())
+        var current = request
+        var hops = 0
+        while (true) {
+            client.newCall(current).execute().use { response ->
+                val location = response.header("Location")
+                if (response.code !in REDIRECT_CODES || location.isNullOrBlank()) {
+                    return HttpResult(response.code, response.body?.string().orEmpty())
+                }
+                if (++hops > MAX_REDIRECTS) {
+                    throw IOException("重定向次数过多")
+                }
+                val next = current.url.resolve(location) ?: throw IOException("重定向地址无效")
+                if (!next.isHttps || next.host !in ALLOWED_SUBSCRIPTION_HOSTS) {
+                    throw IOException("重定向目标未通过校验：" + next.host)
+                }
+                val builder = current.newBuilder().url(next)
+                if (response.code == 303 || (response.code in 301..302 && current.method == "POST")) {
+                    builder.get()
+                }
+                current = builder.build()
+            }
         }
     }
 
     internal companion object {
-        /** 门户线路池：同一套后端，三条独立通道互为备份 */
+        /** 门户线路池：同一套后端，四条独立通道互为备份 */
         val LINES = listOf(
             PortalLine("https://user.riolu-node.link", "CloudFront 通道"),
             PortalLine("https://user.riolu.work", "Cloudflare 通道"),
@@ -450,6 +478,9 @@ class PortalClient(
             val parsed = raw.toHttpUrlOrNull() ?: return false
             return parsed.isHttps && parsed.host in ALLOWED_SUBSCRIPTION_HOSTS
         }
+        /** 手动跟随重定向的状态码与次数上限 */
+        private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+        private const val MAX_REDIRECTS = 5
         const val KEY_LINE = "portal_line"
         const val CLASH_USER_AGENT = "clash-verge/v2.5.1"
         const val KEY_EMAIL = "portal_email"

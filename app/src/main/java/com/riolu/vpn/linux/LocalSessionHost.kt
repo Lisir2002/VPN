@@ -1,6 +1,7 @@
 package com.riolu.vpn.linux
 
 import android.content.Context
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 兜底执行面：命令直接跑在宿主进程里。
@@ -14,7 +15,7 @@ internal class LocalSessionHost(
 ) : SessionTransport {
 
     private val host = LinuxEnvHost(context, store)
-    private val sessions = mutableMapOf<String, Local>()
+    private val sessions = ConcurrentHashMap<String, Local>()
 
     /**
      * 开一个会话。
@@ -29,7 +30,7 @@ internal class LocalSessionHost(
         rows: Int,
         onEvent: (LinuxEvent) -> Unit,
     ): Boolean {
-        val (prootArgv, env) = host.buildCommand(argv)
+        val (prootArgv, env) = host.buildCommand(argv, bindProc = false)
         val envp = env.entries.map { (key, value) -> key + "=" + value }.toTypedArray()
         val started = runCatching {
             NativeExec.spawn(prootArgv.toTypedArray(), envp, cwd, cols, rows)

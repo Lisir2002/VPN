@@ -30,6 +30,8 @@ class CoreApi(private val secret: String) {
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
+        // 只允许 https 内部跳转，禁止被重定向降级到明文
+        .followSslRedirects(false)
         .build()
 
     /** 读取单个节点的延迟，单位毫秒；失败返回 null */

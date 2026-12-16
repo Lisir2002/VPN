@@ -8,8 +8,9 @@
 | --- | --- | --- | --- |
 | mihomo | https://github.com/MetaCubeX/mihomo | GNU GPL v3.0（`licenses/GPL-3.0.txt`） | `app/libs/mihomo.aar`（gomobile 绑定层）；代理内核 `libgojni-arm64-v8a.so` 由发布页按内核清单在运行时下载 |
 
-- mihomo 的对应源代码位于上游仓库对应版本标签：https://github.com/MetaCubeX/mihomo/tags 。本应用未修改 mihomo 内核；内核的构建参数与所用上游提交记录在仓库内核构建说明中（若尚未提供，可在本仓库 Issues 索取）。
+- mihomo 的对应源代码位于上游仓库对应版本标签：https://github.com/MetaCubeX/mihomo/tags 。本应用未修改 mihomo 内核；内核的构建参数与构建步骤见本仓库 `docs/kernel-build.md`，如发布产物未记录所用上游提交，可在本仓库 Issues 索取对应源码与构建信息。
 - `kernel.json` 及其签名随仓库公开，列出内核产物的 SHA-256 与下载地址。
+- 安装包 assets 下的 `licenses/` 内置本声明与各许可全文（`LICENSE`、`THIRD_PARTY_NOTICES.md`、`licenses/GPL-2.0.txt`、`licenses/GPL-3.0.txt`、`licenses/OFL-1.1.txt`）。
 
 ## 本地 Linux 环境
 
