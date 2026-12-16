@@ -1,12 +1,17 @@
 package com.riolu.vpn.core.agent
 
 import org.json.JSONObject
+import java.net.URI
+import java.util.Base64
 
 /** 一条网页搜索结果 */
 data class WebSearchHit(
     val title: String,
     val url: String,
     val snippet: String,
+    val source: String = "",
+    val published: String = "",
+    val score: Double = 0.0,
 )
 
 /**
@@ -21,23 +26,26 @@ object WebSearchParser {
     private val TITLE = Regex("<title>(.*?)</title>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
     private val LINK = Regex("<link>(.*?)</link>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
     private val DESCRIPTION = Regex("<description>(.*?)</description>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val PUB_DATE = Regex("<pubDate>(.*?)</pubDate>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
 
-    fun parseBingRss(xml: String, limit: Int): List<WebSearchHit> {
+    fun parseBingRss(xml: String, limit: Int, source: String = "bing"): List<WebSearchHit> {
         val hits = mutableListOf<WebSearchHit>()
         ITEM.findAll(xml).forEach { match ->
             if (hits.size >= limit) return@forEach
             val block = match.groupValues[1]
             val title = cleanText(TITLE.find(block)?.groupValues?.get(1).orEmpty())
-            val link = cleanText(LINK.find(block)?.groupValues?.get(1).orEmpty())
+            val rawLink = cleanText(LINK.find(block)?.groupValues?.get(1).orEmpty())
+            val link = unwrapBingRedirect(rawLink)
             val desc = cleanText(DESCRIPTION.find(block)?.groupValues?.get(1).orEmpty())
+            val published = cleanText(PUB_DATE.find(block)?.groupValues?.get(1).orEmpty())
             if (title.isNotBlank() && link.startsWith("http")) {
-                hits += WebSearchHit(title, link, desc.take(220))
+                hits += WebSearchHit(title, link, desc.take(360), source = source, published = published.take(40))
             }
         }
         return hits
     }
 
-    fun parseBingHtml(html: String, limit: Int): List<WebSearchHit> {
+    fun parseBingHtml(html: String, limit: Int, source: String = "bing"): List<WebSearchHit> {
         val hits = mutableListOf<WebSearchHit>()
         val blocks = Regex("<li class=\"b_algo\".*?</li>", setOf(RegexOption.DOT_MATCHES_ALL))
             .findAll(html)
@@ -46,12 +54,12 @@ object WebSearchParser {
             val body = block.value
             val anchor = Regex("<h2[^>]*>\\s*<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
                 .find(body) ?: continue
-            val link = decodeEntities(anchor.groupValues[1])
+            val link = unwrapBingRedirect(decodeEntities(anchor.groupValues[1]))
             val title = cleanText(anchor.groupValues[2])
             val snippet = Regex("<p[^>]*>(.*?)</p>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
                 .find(body)?.groupValues?.get(1)?.let { cleanText(it) }.orEmpty()
             if (title.isNotBlank() && link.startsWith("http")) {
-                hits += WebSearchHit(title, link, snippet.take(220))
+                hits += WebSearchHit(title, link, snippet.take(360), source = source)
             }
         }
         return hits
@@ -70,12 +78,19 @@ object WebSearchParser {
             val stars = item.optInt("stargazers_count", 0)
             val language = item.optString("language").takeIf { it.isNotBlank() && it != "null" }
             val desc = item.optString("description").takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+            val updated = item.optString("updated_at").take(10)
             val meta = buildList {
                 add("★ " + formatStars(stars))
                 if (language != null) add(language)
             }.joinToString(" · ")
             val snippet = "[$meta] " + desc
-            hits += WebSearchHit(fullName, url, snippet.take(220))
+            hits += WebSearchHit(
+                title = fullName,
+                url = url,
+                snippet = snippet.take(360),
+                source = "github",
+                published = updated,
+            )
         }
         return hits
     }
@@ -93,13 +108,15 @@ object WebSearchParser {
                 hits += WebSearchHit(
                     title = desc.take(60),
                     url = "https://www.douyin.com/video/" + id,
-                    snippet = desc.take(220),
+                    snippet = desc.take(360),
+                    source = "douyin",
                 )
             }
         }
         return hits.distinctBy { it.url }
     }
 
+    /** 去掉 HTML 标签并解码实体的通用文本清洗 */
     fun cleanText(value: String): String {
         val noTags = value
             .replace(Regex("<[^>]+>"), " ")
@@ -108,7 +125,8 @@ object WebSearchParser {
         return decodeEntities(noTags)
     }
 
-    private fun decodeEntities(value: String): String {
+    /** 解码常见 HTML 实体与数字实体 */
+    fun decodeEntities(value: String): String {
         var text = value
             .replace("&amp;", "&")
             .replace("&lt;", "<")
@@ -124,6 +142,21 @@ object WebSearchParser {
             if (code != null && code > 0) String(Character.toChars(code)) else match.value
         }
         return text
+    }
+
+    /** 必应 HTML 结果常经过 bing.com/ck/a 跳转，尽量还原真实目标地址 */
+    fun unwrapBingRedirect(raw: String): String {
+        val trimmed = raw.trim()
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
+        val host = uri.host?.lowercase().orEmpty()
+        if (!host.endsWith("bing.com")) return trimmed
+        val param = uri.rawQuery.orEmpty().split('&').firstOrNull { it.startsWith("u=a1") }?.substring(4)
+            ?: return trimmed
+        val decoded = runCatching {
+            val padded = param + "=".repeat((4 - param.length % 4) % 4)
+            String(Base64.getUrlDecoder().decode(padded), Charsets.UTF_8)
+        }.getOrNull() ?: return trimmed
+        return if (decoded.startsWith("http://") || decoded.startsWith("https://")) decoded else trimmed
     }
 
     private fun decodeJsonString(value: String): String = runCatching {

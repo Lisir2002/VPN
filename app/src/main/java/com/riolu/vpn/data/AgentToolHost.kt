@@ -14,10 +14,18 @@ import com.riolu.vpn.core.agent.WebSearchHit
 import com.riolu.vpn.core.agent.WebSearchParser
 import com.riolu.vpn.linux.ContainerProvision
 import com.riolu.vpn.linux.LinuxEnv
+import com.riolu.vpn.core.agent.WebPageExtractor
+import com.riolu.vpn.core.agent.WebSearchOptimizer
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.net.URI
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.Locale
 
 /**
@@ -34,6 +42,12 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
 
     /** 单次输出最多带回多少字符，避免把上下文撑爆 */
     private val outputLimit = 8_000
+
+    /** 搜索结果加上正文摘录后的输出上限，比普通工具略宽 */
+    private val searchOutputLimit = 10_000
+
+    /** 搜索缓存放在容器工作目录内，随容器持久保留 */
+    private val searchCacheDir = "/root/.cache/riolu-search"
 
     /** 手动跟随重定向的回应码与次数上限 */
     private val redirectCodes = setOf(301, 302, 303, 307, 308)
@@ -110,6 +124,55 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         }
         val mode = if (append) "追加" else "写入"
         return ToolOutcome("已在容器内" + mode + " " + cleaned + "（" + content.length + " 字符）")
+    }
+
+    override suspend fun editFile(
+        path: String,
+        oldText: String,
+        newText: String,
+        replaceAll: Boolean,
+    ): ToolOutcome {
+        val cleaned = path.trim()
+        if (cleaned.isEmpty()) return ToolOutcome("路径不能为空", true)
+        if (oldText.isEmpty()) return ToolOutcome("old_text 不能为空", true)
+        if (newText.toByteArray(Charsets.UTF_8).size > ContainerFiles.WRITE_MAX_BYTES) {
+            return ToolOutcome("new_text 过大，超过单次写入上限；请改用 shell 或拆成多次编辑。", true)
+        }
+        val guest = ContainerFiles.resolveWorkPath(cleaned)
+            ?: return ToolOutcome("路径不合法：" + cleaned + "，编辑只能操作容器工作目录 /root 下的文件。", true)
+        val readResult = linux.run(ContainerFiles.editReadCommand(guest), 20_000L)
+        if (readResult.exitCode != 0) {
+            val reason = readResult.output.trim().ifEmpty { "退出码 " + readResult.exitCode }
+            return ToolOutcome("读取待编辑文件失败：" + cleaned + "\n" + reason.take(600), true)
+        }
+        val bytes = runCatching { Base64.getMimeDecoder().decode(readResult.output.trim()) }.getOrNull()
+            ?: return ToolOutcome("待编辑文件内容无法解码，请确认它是 UTF-8 文本文件。", true)
+        if (bytes.any { it == 0.toByte() }) {
+            return ToolOutcome("待编辑文件包含二进制内容，edit_file 只能处理文本文件。", true)
+        }
+        val content = String(bytes, Charsets.UTF_8)
+        if (!content.toByteArray(Charsets.UTF_8).contentEquals(bytes)) {
+            return ToolOutcome("待编辑文件不是有效的 UTF-8 文本，edit_file 无法安全替换。", true)
+        }
+        val edit = ContainerFiles.applyEdit(content, oldText, newText, replaceAll)
+        if (edit.error != null || edit.content == null) {
+            return ToolOutcome(edit.error ?: "编辑失败", true)
+        }
+        val updatedBytes = edit.content.toByteArray(Charsets.UTF_8)
+        if (updatedBytes.size > ContainerFiles.WRITE_MAX_BYTES) {
+            return ToolOutcome("编辑后的文件过大（${updatedBytes.size} 字节），超过单次写入上限。", true)
+        }
+        for (command in ContainerFiles.writeCommands(guest, edit.content, append = false)) {
+            val result = linux.run(command, 30_000L)
+            if (result.exitCode != 0) {
+                val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+                return ToolOutcome("保存编辑结果失败：" + cleaned + "\n" + reason.take(600), true)
+            }
+        }
+        return ToolOutcome(
+            "已在容器内编辑 " + cleaned + "：替换 " + edit.count + " 处（" +
+                oldText.length + " 字符 → " + newText.length + " 字符）",
+        )
     }
 
     override suspend fun listDir(path: String): ToolOutcome {
@@ -579,78 +642,169 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         """.trimIndent()
     }
 
-    override suspend fun webSearch(query: String, engine: String, limit: Int): ToolOutcome {
-        val text = query.trim()
+    override suspend fun webSearch(
+        query: String,
+        engine: String,
+        limit: Int,
+        site: String,
+        fetchTop: Int,
+    ): ToolOutcome {
+        val text = query.replace(Regex("\\s+"), " ").trim()
         if (text.isEmpty()) return ToolOutcome("搜索关键词不能为空", true)
-        if (text.length > 200) return ToolOutcome("搜索关键词过长，请控制在 200 字以内", true)
+        if (text.length > 2000) return ToolOutcome("搜索关键词过长，请提炼到 2000 字符以内", true)
+        val cleanSite = WebSearchOptimizer.normalizeSite(site)
+            ?: return ToolOutcome("site 不合法：" + site + "，请填写域名，例如 github.com", true)
         val count = limit.coerceIn(1, 10)
-        val mode = engine.trim().lowercase()
+        val topPages = fetchTop.coerceIn(0, 3)
+        val requested = engine.trim().lowercase(Locale.ROOT).ifEmpty { "auto" }
+        val mode = WebSearchOptimizer.detectEngine(requested, text)
+        if (mode != "bing" && mode != "github" && mode != "douyin") {
+            return ToolOutcome("不支持的 engine：" + engine + "，可用 auto / bing / douyin / github", true)
+        }
+        val cacheKey = searchCacheKey(listOf(mode, text, cleanSite, count.toString(), topPages.toString()))
+        val ttlSeconds = when (mode) {
+            "douyin" -> 300L
+            "github" -> 600L
+            else -> 900L
+        }
+        readSearchCache(cacheKey, ttlSeconds)?.let { cached ->
+            return ToolOutcome(cached)
+        }
         return try {
-            when (mode) {
-                "github" -> {
-                    val url = "https://api.github.com/search/repositories?q=" + encode(text) +
-                        "&sort=stars&order=desc&per_page=" + count
-                    val json = fetchPublicText(
-                        url = url,
-                        headers = mapOf(
-                            "Accept" to "application/vnd.github+json",
-                            "User-Agent" to "RioluVPN",
-                        ),
-                    )
-                    val hits = WebSearchParser.parseGitHub(json, count)
-                    formatSearchHits("GitHub 开源搜索", text, hits)
-                }
-
-                "douyin" -> {
-                    val page = fetchPublicText(
-                        url = "https://www.douyin.com/search/" + encode(text),
-                        headers = mapOf("User-Agent" to mobileUserAgent, "Accept" to "text/html,application/xhtml+xml"),
-                    )
-                    val direct = WebSearchParser.parseDouyinHtml(page, count)
-                    if (direct.isNotEmpty()) {
-                        formatSearchHits("抖音搜索", text, direct)
-                    } else {
-                        val fallback = bingSearch("site:douyin.com " + text, count)
-                        if (fallback.isNotEmpty()) {
-                            ToolOutcome(
-                                "抖音网页端需要登录校验，未直接返回结果；以下是必应对抖音内容的站内检索：\n\n" +
-                                    formatHitsBody(fallback),
-                            )
-                        } else {
-                            ToolOutcome(
-                                "抖音网页端当前需要登录/风控校验，没有拿到搜索结果。可以改用 bing 搜索引擎搜索「" +
-                                    text + " 抖音」相关内容。",
-                                true,
-                            )
-                        }
-                    }
-                }
-
-                else -> {
-                    if (mode != "bing") {
-                        return ToolOutcome("不支持的 engine：" + engine + "，可用 bing / douyin / github", true)
-                    }
-                    val hits = bingSearch(text, count)
-                    formatSearchHits("必应搜索", text, hits)
-                }
+            val outcome = when (mode) {
+                "github" -> searchGithub(text, count, topPages)
+                "douyin" -> searchDouyin(text, cleanSite, count, topPages)
+                else -> searchBing(text, cleanSite, count, topPages)
             }
+            if (!outcome.isError && topPages == 0 && outcome.output.isNotBlank()) {
+                writeSearchCache(cacheKey, outcome.output)
+            }
+            outcome
         } catch (error: Throwable) {
             ToolOutcome("网页搜索失败：" + (error.message ?: "未知原因"), true)
         }
     }
 
-    private suspend fun bingSearch(query: String, limit: Int): List<WebSearchHit> {
-        val rss = fetchPublicText(
-            url = "https://www.bing.com/search?q=" + encode(query) + "&format=rss&count=" + limit +
-                "&setmkt=zh-CN&setlang=zh-CN",
-            headers = mapOf(
-                "User-Agent" to mobileUserAgent,
-                "Accept" to "application/rss+xml, application/xml, text/xml, */*",
-            ),
+    private suspend fun searchBing(
+        text: String,
+        site: String,
+        count: Int,
+        topPages: Int,
+    ): ToolOutcome {
+        val baseQueries = WebSearchOptimizer.buildQueries(text)
+        val queries = baseQueries.map { WebSearchOptimizer.applySite(it, site) }.distinct()
+        val candidateLimit = (count * 2).coerceIn(5, 20)
+        val attempts = coroutineScope {
+            queries.map { item ->
+                async { runCatching { bingSearch(item, candidateLimit) } }
+            }.awaitAll()
+        }
+        val lists = attempts.mapNotNull { it.getOrNull() }
+        if (lists.isEmpty() && attempts.any { it.isFailure }) {
+            val error = attempts.firstNotNullOfOrNull { it.exceptionOrNull() }
+            return ToolOutcome(
+                "必应搜索失败：" + (error?.message ?: "未知原因") + "；可以稍后重试，或改用 github / douyin 引擎。",
+                true,
+            )
+        }
+        val hits = WebSearchOptimizer.rank(text, lists, count)
+        if (hits.isEmpty()) {
+            return ToolOutcome("在必应搜索没有找到「" + text + "」的相关结果，可以换个关键词、去掉 site 限制或稍后重试。")
+        }
+        val excerpts = fetchExcerpts(hits, topPages, text)
+        val extra = if (queries.size > 1) "（已自动拆分为 ${queries.size} 个查询）" else ""
+        return ToolOutcome(
+            "必应搜索「" + text + "」" + extra + "共 " + hits.size + " 条结果，已去重并重排：\n\n" +
+                formatHitsBody(hits, excerpts),
         )
-        val fromRss = WebSearchParser.parseBingRss(rss, limit)
+    }
+
+    private suspend fun searchGithub(text: String, count: Int, topPages: Int): ToolOutcome {
+        val candidateLimit = (count * 2).coerceIn(5, 20)
+        val url = "https://api.github.com/search/repositories?q=" + encode(text) +
+            "&sort=stars&order=desc&per_page=" + candidateLimit
+        val json = try {
+            fetchPublicTextRetry(
+                url = url,
+                headers = mapOf(
+                    "Accept" to "application/vnd.github+json",
+                    "User-Agent" to "RioluVPN",
+                ),
+            )
+        } catch (error: Throwable) {
+            return ToolOutcome(
+                "GitHub 搜索失败：" + (error.message ?: "未知原因") +
+                    "。未认证的 GitHub Search API 约每分钟 10 次，请稍后再试；普通仓库访问可改用网页搜索。",
+                true,
+            )
+        }
+        val hits = WebSearchOptimizer.rank(text, listOf(WebSearchParser.parseGitHub(json, candidateLimit)), count)
+        if (hits.isEmpty()) {
+            return ToolOutcome("在 GitHub 开源搜索没有找到「" + text + "」的相关仓库，可以换个关键词再试。")
+        }
+        val excerpts = fetchExcerpts(hits, topPages, text)
+        return ToolOutcome(
+            "GitHub 开源搜索「" + text + "」共 " + hits.size + " 条结果，已去重并重排：\n\n" +
+                formatHitsBody(hits, excerpts),
+        )
+    }
+
+    private suspend fun searchDouyin(
+        text: String,
+        site: String,
+        count: Int,
+        topPages: Int,
+    ): ToolOutcome {
+        val candidateLimit = (count * 2).coerceIn(5, 20)
+        val page = runCatching {
+            fetchPublicTextRetry(
+                url = "https://www.douyin.com/search/" + encode(text),
+                headers = mapOf("User-Agent" to mobileUserAgent, "Accept" to "text/html,application/xhtml+xml"),
+            )
+        }.getOrNull().orEmpty()
+        val directHits = WebSearchOptimizer.rank(
+            text,
+            listOf(WebSearchParser.parseDouyinHtml(page, candidateLimit)),
+            count,
+        )
+        if (directHits.isNotEmpty()) {
+            val excerpts = fetchExcerpts(directHits, topPages, text)
+            return ToolOutcome(
+                "抖音搜索「" + text + "」共 " + directHits.size + " 条结果，已去重并重排：\n\n" +
+                    formatHitsBody(directHits, excerpts),
+            )
+        }
+        val fallbackQuery = "site:" + site.ifBlank { "douyin.com" } + " " + text
+        val fallback = runCatching { bingSearch(fallbackQuery, candidateLimit) }.getOrElse { emptyList() }
+        val hits = WebSearchOptimizer.rank(text, listOf(fallback), count)
+        if (hits.isEmpty()) {
+            return ToolOutcome(
+                "抖音网页端当前需要登录/风控校验，没有拿到搜索结果。可以改用 bing 搜索引擎搜索「" +
+                    text + " 抖音」相关内容。",
+                true,
+            )
+        }
+        val excerpts = fetchExcerpts(hits, topPages, text)
+        return ToolOutcome(
+            "抖音网页端需要登录校验，未直接返回结果；以下是必应对抖音内容的站内检索（共 " +
+                hits.size + " 条，已去重并重排）：\n\n" + formatHitsBody(hits, excerpts),
+        )
+    }
+
+    private suspend fun bingSearch(query: String, limit: Int): List<WebSearchHit> {
+        val rss = runCatching {
+            fetchPublicTextRetry(
+                url = "https://www.bing.com/search?q=" + encode(query) + "&format=rss&count=" + limit +
+                    "&setmkt=zh-CN&setlang=zh-CN",
+                headers = mapOf(
+                    "User-Agent" to mobileUserAgent,
+                    "Accept" to "application/rss+xml, application/xml, text/xml, */*",
+                ),
+            )
+        }.getOrNull()
+        val fromRss = rss?.let { WebSearchParser.parseBingRss(it, limit) }.orEmpty()
         if (fromRss.isNotEmpty()) return fromRss
-        val html = fetchPublicText(
+        val html = fetchPublicTextRetry(
             url = "https://www.bing.com/search?q=" + encode(query) + "&setlang=zh-hans",
             headers = mapOf(
                 "User-Agent" to mobileUserAgent,
@@ -660,18 +814,72 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         return WebSearchParser.parseBingHtml(html, limit)
     }
 
-    private fun formatSearchHits(engineLabel: String, query: String, hits: List<WebSearchHit>): ToolOutcome {
-        if (hits.isEmpty()) {
-            return ToolOutcome("在 " + engineLabel + " 没有找到「" + query + "」的相关结果，可以换个关键词再试。")
+    /** 抓取排在前面的结果网页，并只提取与查询相关的少量正文 */
+    private suspend fun fetchExcerpts(
+        hits: List<WebSearchHit>,
+        topPages: Int,
+        query: String,
+    ): Map<Int, String> {
+        if (topPages <= 0) return emptyMap()
+        val targets = hits.take(topPages)
+        val excerpts = coroutineScope {
+            targets.map { hit ->
+                async {
+                    runCatching {
+                        val html = fetchPublicTextRetry(
+                            url = hit.url,
+                            headers = mapOf(
+                                "User-Agent" to mobileUserAgent,
+                                "Accept" to "text/html,application/xhtml+xml",
+                            ),
+                            attempts = 1,
+                        )
+                        WebPageExtractor.extract(html, query, maxPassages = 2, maxChars = 600)
+                    }.getOrDefault("")
+                }
+            }.awaitAll()
         }
-        return ToolOutcome(engineLabel + "「" + query + "」共 " + hits.size + " 条结果：\n\n" + formatHitsBody(hits))
+        val result = linkedMapOf<Int, String>()
+        excerpts.forEachIndexed { index, excerpt ->
+            if (excerpt.isNotBlank()) result[index] = excerpt
+        }
+        return result
     }
 
-    private fun formatHitsBody(hits: List<WebSearchHit>): String =
+    private fun formatHitsBody(hits: List<WebSearchHit>, excerpts: Map<Int, String> = emptyMap()): String =
         hits.mapIndexed { index, hit ->
-            (index + 1).toString() + ". " + hit.title + "\n   " + hit.url +
-                if (hit.snippet.isNotBlank()) "\n   " + hit.snippet else ""
-        }.joinToString("\n\n").take(outputLimit)
+            val meta = buildList {
+                if (hit.source.isNotBlank()) add("来源 " + hit.source)
+                val domain = WebSearchOptimizer.domainOf(hit.url)
+                if (domain.isNotBlank()) add("域名 " + domain)
+                if (hit.published.isNotBlank()) add("时间 " + hit.published)
+            }.joinToString(" · ")
+            buildString {
+                append("[").append(index + 1).append("] ").append(hit.title)
+                append("\n   ").append(hit.url)
+                if (meta.isNotBlank()) append("\n   ").append(meta)
+                if (hit.snippet.isNotBlank()) append("\n   ").append(hit.snippet)
+                excerpts[index]?.takeIf { it.isNotBlank() }?.let { append("\n   正文摘录: ").append(it) }
+            }
+        }.joinToString("\n\n").take(searchOutputLimit)
+
+    private suspend fun fetchPublicTextRetry(
+        url: String,
+        headers: Map<String, String>,
+        attempts: Int = 2,
+    ): String {
+        var last: Throwable? = null
+        val total = attempts.coerceAtLeast(1)
+        for (index in 0 until total) {
+            try {
+                return fetchPublicText(url, headers)
+            } catch (error: Throwable) {
+                last = error
+                if (index < total - 1) delay(700L)
+            }
+        }
+        throw last ?: IllegalStateException("请求失败")
+    }
 
     private suspend fun fetchPublicText(url: String, headers: Map<String, String>): String {
         var current = parseHttpUri(url) ?: throw IllegalArgumentException("地址不合法")
@@ -693,6 +901,35 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
             } else {
                 return response.body
             }
+        }
+    }
+
+    private fun searchCacheKey(parts: List<String>): String {
+        val raw = parts.joinToString("\u001f")
+        return MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    /** 从容器缓存目录读取仍在有效期内的搜索结果 */
+    private suspend fun readSearchCache(key: String, ttlSeconds: Long): String? {
+        val path = searchCacheDir + "/" + key + ".txt"
+        val quoted = ContainerFiles.quote(path)
+        val script = "f=$quoted; [ -f \"\$f\" ] || exit 5; " +
+            "now=\$(date +%s 2>/dev/null || echo 0); m=\$(stat -c %Y \"\$f\" 2>/dev/null || echo 0); " +
+            "age=\$((now - m)); [ \"\$age\" -ge 0 ] && [ \"\$age\" -le $ttlSeconds ] || exit 4; " +
+            "cat -- \"\$f\""
+        val result = linux.run(script, 10_000L)
+        if (result.exitCode == 0 && result.output.isNotBlank()) return result.output.trimEnd()
+        return null
+    }
+
+    /** 把搜索结果写入容器缓存目录 */
+    private suspend fun writeSearchCache(key: String, text: String) {
+        val path = searchCacheDir + "/" + key + ".txt"
+        for (command in ContainerFiles.writeCommands(path, text.take(searchOutputLimit), append = false)) {
+            val result = linux.run(command, 10_000L)
+            if (result.exitCode != 0) return
         }
     }
 

@@ -21,6 +21,11 @@ object ContainerFiles {
     /** 单次写入内容的最大字节数，超过请分几次写或用 shell */
     const val WRITE_MAX_BYTES = 2 * 1024 * 1024
 
+    /** 编辑工具一次读取并替换的最大文件字节数，避免命令输出超过捕获上限 */
+    const val EDIT_MAX_BYTES = 32 * 1024
+
+    data class EditResult(val content: String?, val count: Int, val error: String? = null)
+
     /** 只读场景：允许读取沙箱内的系统文件，相对路径仍然限定在 /root */
     fun resolveReadPath(raw: String): String? {
         val trimmed = raw.trim()
@@ -70,6 +75,43 @@ object ContainerFiles {
 
     fun readCommand(path: String): String =
         "/usr/bin/head -c $READ_MAX_BYTES -- ${quote(path)} 2>&1"
+
+    /** 读取可编辑文件：检查存在与大小后用 base64 输出，避免中文分块解码损坏 */
+    fun editReadCommand(path: String): String {
+        val q = quote(path)
+        val missing = quote("文件不存在：" + path)
+        val notFile = quote("不是普通文件：" + path)
+        val tooLarge = quote("文件过大（超过 " + EDIT_MAX_BYTES + " 字节），edit_file 只适合改中小型文本文件，请用 shell 处理。")
+        return "if [ ! -e $q ]; then echo $missing; exit 2; fi; " +
+            "if [ ! -f $q ]; then echo $notFile; exit 2; fi; " +
+            "size=\$(/usr/bin/wc -c < $q 2>/dev/null || echo 0); " +
+            "if [ \"\$size\" -gt $EDIT_MAX_BYTES ]; then echo $tooLarge; exit 3; fi; " +
+            "/bin/base64 -- $q 2>&1"
+    }
+
+    /**
+     * 在文本中做精确替换。
+     *
+     * oldText 必须非空并完全匹配；默认要求只出现一次，replaceAll 为真时替换全部出现位置。
+     */
+    fun applyEdit(content: String, oldText: String, newText: String, replaceAll: Boolean): EditResult {
+        if (oldText.isEmpty()) return EditResult(null, 0, "old_text 不能为空")
+        if (oldText == newText) return EditResult(null, 0, "old_text 和 new_text 相同，没有需要修改的内容")
+        var count = 0
+        var index = content.indexOf(oldText)
+        while (index >= 0) {
+            count++
+            index = content.indexOf(oldText, index + oldText.length)
+        }
+        if (count == 0) {
+            return EditResult(null, 0, "没有找到与 old_text 完全匹配的文本，请先用 read_file 确认原文（含空格和换行）")
+        }
+        if (count > 1 && !replaceAll) {
+            return EditResult(null, count, "old_text 在文件中出现了 $count 次，请补充更多上下文使其唯一，或把 replace_all 设为 true")
+        }
+        val updated = if (replaceAll) content.replace(oldText, newText) else content.replaceFirst(oldText, newText)
+        return EditResult(updated, if (replaceAll) count else 1)
+    }
 
     fun listCommand(path: String): String =
         "/bin/ls -la -- ${quote(path)} 2>&1"

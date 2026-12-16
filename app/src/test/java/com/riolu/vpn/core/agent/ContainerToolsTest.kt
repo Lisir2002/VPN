@@ -88,6 +88,7 @@ class ContainerToolsTest {
             override suspend fun runShell(command: String) = ToolOutcome("")
             override suspend fun readFile(path: String) = ToolOutcome("")
             override suspend fun writeFile(path: String, content: String, append: Boolean) = ToolOutcome("")
+            override suspend fun editFile(path: String, oldText: String, newText: String, replaceAll: Boolean) = ToolOutcome("")
             override suspend fun listDir(path: String) = ToolOutcome("")
             override suspend fun makeDir(path: String) = ToolOutcome("")
             override suspend fun copyPath(source: String, destination: String, recursive: Boolean) = ToolOutcome("")
@@ -97,19 +98,49 @@ class ContainerToolsTest {
             override suspend fun apkTool(action: String, packages: String) = ToolOutcome("")
             override suspend fun memoryTool(action: String, content: String, query: String, id: Long, limit: Int, kind: String, minScore: Double) = ToolOutcome("")
             override suspend fun memoryStoreBatch(drafts: List<MemoryDraft>) = ToolOutcome("")
-            override suspend fun webSearch(query: String, engine: String, limit: Int) = ToolOutcome("")
+            override suspend fun webSearch(query: String, engine: String, limit: Int, site: String, fetchTop: Int) = ToolOutcome("")
         }
         val tools = AgentTools.registry(host).associateBy { it.spec.name }
-        val fileTools = listOf("list_dir", "make_dir", "copy_path", "move_path", "delete_path")
+        val fileTools = listOf("list_dir", "make_dir", "copy_path", "move_path", "delete_path", "edit_file")
         fileTools.forEach { name -> assertTrue("缺少工具 $name", tools.containsKey(name)) }
-        listOf("make_dir", "copy_path", "move_path", "delete_path", "write_file").forEach { name ->
+        listOf("make_dir", "copy_path", "move_path", "delete_path", "write_file", "edit_file").forEach { name ->
             assertTrue("$name 需要审批", tools[name]!!.requiresApproval(JSONObject()))
         }
         assertFalse(tools["read_file"]!!.requiresApproval(JSONObject()))
         assertFalse(tools["list_dir"]!!.requiresApproval(JSONObject("{\"path\":\".\"}")))
+        val editProps = tools["edit_file"]!!.spec.parameters.getJSONObject("properties")
+        listOf("path", "old_text", "new_text", "replace_all").forEach { key ->
+            assertTrue("edit_file 缺少参数 $key", editProps.has(key))
+        }
         val http = tools["http_request"]!!
         val props = http.spec.parameters.getJSONObject("properties")
         assertTrue(props.has("headers"))
         assertTrue(http.requiresApproval(JSONObject()))
+        val searchProps = tools["web_search"]!!.spec.parameters.getJSONObject("properties")
+        assertTrue(searchProps.has("site"))
+        assertTrue(searchProps.has("fetch_top"))
+    }
+
+    @Test
+    fun 编辑工具精确替换并校验唯一性() {
+        val unique = ContainerFiles.applyEdit("第一行\nhello world\n最后一行", "hello world", "hello Kotlin", false)
+        assertEquals(1, unique.count)
+        assertEquals("第一行\nhello Kotlin\n最后一行", unique.content)
+
+        val duplicated = ContainerFiles.applyEdit("foo foo foo", "foo", "bar", false)
+        assertEquals(3, duplicated.count)
+        assertNotNull(duplicated.error)
+
+        val all = ContainerFiles.applyEdit("foo foo foo", "foo", "bar", true)
+        assertEquals(3, all.count)
+        assertEquals("bar bar bar", all.content)
+
+        val missing = ContainerFiles.applyEdit("abc", "not-found", "x", false)
+        assertTrue(missing.error != null)
+        val same = ContainerFiles.applyEdit("abc", "abc", "abc", false)
+        assertTrue(same.error != null)
+        val command = ContainerFiles.editReadCommand("/root/note.txt")
+        assertTrue(command.contains("/bin/base64"))
+        assertTrue(command.contains("EDIT_MAX_BYTES") || command.contains(ContainerFiles.EDIT_MAX_BYTES.toString()))
     }
 }

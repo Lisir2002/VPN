@@ -45,6 +45,9 @@ interface ToolHost {
     /** 在容器内写入工作目录里的文件；append 为真时追加而不是覆盖 */
     suspend fun writeFile(path: String, content: String, append: Boolean = false): ToolOutcome
 
+    /** 在容器内对文本文件做精确替换编辑 */
+    suspend fun editFile(path: String, oldText: String, newText: String, replaceAll: Boolean = false): ToolOutcome
+
     /** 在容器内列出目录内容 */
     suspend fun listDir(path: String): ToolOutcome
 
@@ -85,8 +88,14 @@ interface ToolHost {
     /** 一次数据库会话内批量写入记忆审计结果，自动去重合并 */
     suspend fun memoryStoreBatch(drafts: List<MemoryDraft>): ToolOutcome
 
-    /** 用内置搜索引擎检索网页 */
-    suspend fun webSearch(query: String, engine: String, limit: Int): ToolOutcome
+    /** 用内置搜索引擎检索网页，支持域名限制与可选正文摘录 */
+    suspend fun webSearch(
+        query: String,
+        engine: String,
+        limit: Int,
+        site: String = "",
+        fetchTop: Int = 0,
+    ): ToolOutcome
 }
 
 /**
@@ -94,7 +103,7 @@ interface ToolHost {
  *
  * 所有涉及容器资源的操作（文件、命令、网络请求、软件包、记忆库、网页搜索）
  * 都在本地 Linux 容器内执行，不落到应用宿主侧。
- * 跑命令、写文件、创建/复制/移动/删除路径、发请求、安装软件包和执行破坏性记忆操作前必须让用户点头；
+ * 跑命令、写文件、编辑文件、创建/复制/移动/删除路径、发请求、安装软件包和执行破坏性记忆操作前必须让用户点头；
  * 查看工具列表、读取文件、列出目录、搜索软件包、回忆记忆和网页搜索不改动状态，直接执行。
  */
 object AgentTools {
@@ -104,6 +113,7 @@ object AgentTools {
         shell(host),
         readFile(host),
         writeFile(host),
+        editFile(host),
         listDir(host),
         makeDir(host),
         copyPath(host),
@@ -173,7 +183,7 @@ object AgentTools {
         spec = AiToolSpec(
             name = "write_file",
             title = "写入文件",
-            description = "在容器内把文本写进工作目录里的一个文件，存在则覆盖；append=true 时追加到文件末尾。",
+            description = "在容器内把文本写进工作目录里的一个文件，存在则覆盖；append=true 时追加到文件末尾。只改文件中的一小段时优先用 edit_file，避免整篇重写。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -196,6 +206,49 @@ object AgentTools {
         ),
         needsApproval = true,
         run = { args -> host.writeFile(args.optString("path"), args.optString("content"), args.optBoolean("append", false)) },
+    )
+
+
+    private fun editFile(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "edit_file",
+            title = "编辑文件",
+            description = "在容器内对文本文件做精确替换：把文件中完全匹配的 old_text 换成 new_text。" +
+                "默认要求 old_text 只出现一次；需要替换所有出现位置时把 replace_all 设为 true。" +
+                "修改前先 read_file 确认原文，old_text 要包含足够上下文，保留缩进和换行；只适合 32KB 以内的文本文件。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "path",
+                            JSONObject().put("type", "string").put("description", "要编辑的文件路径，相对容器 /root 或 /root/ 下的绝对路径"),
+                        )
+                        .put(
+                            "old_text",
+                            JSONObject().put("type", "string").put("description", "要被替换的原文，必须与文件内容完全一致"),
+                        )
+                        .put(
+                            "new_text",
+                            JSONObject().put("type", "string").put("description", "替换后的新文本；传空字符串表示删除 old_text"),
+                        )
+                        .put(
+                            "replace_all",
+                            JSONObject().put("type", "boolean").put("description", "可选，true 时替换全部匹配位置，默认 false 只允许唯一匹配"),
+                        ),
+                )
+                .put("required", JSONArray().put("path").put("old_text").put("new_text")),
+        ),
+        needsApproval = true,
+        run = { args ->
+            host.editFile(
+                path = args.optString("path"),
+                oldText = args.optString("old_text"),
+                newText = args.optString("new_text"),
+                replaceAll = args.optBoolean("replace_all", false),
+            )
+        },
     )
 
     private fun listDir(host: ToolHost) = AgentTool(
@@ -457,9 +510,10 @@ object AgentTools {
         spec = AiToolSpec(
             name = "web_search",
             title = "网页搜索",
-            description = "在容器内联网搜索网页资料。engine 可选 bing（必应网页搜索，默认）、" +
-                "github（GitHub 开源仓库搜索，适合找代码与项目）、douyin（抖音内容搜索）。" +
-                "返回标题、链接和摘要，适合查最新资料、开源项目和短视频话题。",
+            description = "在容器内联网搜索网页资料。engine 可选 auto（默认，按问题自动选择）、" +
+                "bing（必应网页搜索，默认主搜索源）、github（GitHub 开源仓库搜索）、douyin（抖音内容搜索）。" +
+                "复杂问题会自动拆分查询，多路结果会按规范化 URL 去重并用相关性融合重排；" +
+                "可用 site 限定域名，用 fetch_top 抓取前几条结果的正文摘录。返回带编号的标题、链接、来源和摘要，回答时请引用对应编号。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -468,17 +522,27 @@ object AgentTools {
                         .put(
                             "query",
                             JSONObject().put("type", "string")
-                                .put("description", "搜索关键词"),
+                                .put("description", "搜索问题或关键词，尽量简洁明确，2000 字符以内"),
                         )
                         .put(
                             "engine",
                             JSONObject().put("type", "string")
-                                .put("description", "搜索引擎：bing、github 或 douyin，默认 bing"),
+                                .put("description", "搜索引擎：auto、bing、github 或 douyin，默认 auto"),
                         )
                         .put(
                             "limit",
                             JSONObject().put("type", "integer")
                                 .put("description", "返回结果条数，默认 5，范围 1-10"),
+                        )
+                        .put(
+                            "site",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，只搜索指定域名，例如 github.com 或 docs.python.org"),
+                        )
+                        .put(
+                            "fetch_top",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，抓取前几条结果网页正文并附上相关摘录，默认 0，范围 0-3；需要读细节时再用"),
                         ),
                 )
                 .put("required", JSONArray().put("query")),
@@ -486,8 +550,10 @@ object AgentTools {
         run = { args ->
             host.webSearch(
                 query = args.optString("query"),
-                engine = args.optString("engine").ifBlank { "bing" },
+                engine = args.optString("engine").ifBlank { "auto" },
                 limit = args.optInt("limit", 5),
+                site = args.optString("site"),
+                fetchTop = args.optInt("fetch_top", 0),
             )
         },
     )
