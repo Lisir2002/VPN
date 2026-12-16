@@ -60,6 +60,48 @@ class CoreApi(private val secret: String) {
         call(request) { response -> response.isSuccessful } ?: false
     }
 
+    /** 读取内核的全部分组与节点结构；控制接口不可用时返回 null */
+    internal suspend fun proxies(): Map<String, NodeGroupPlanner.ProxyInfo>? = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(BASE.toHttpUrl().newBuilder().addPathSegment("proxies").build())
+            .get()
+            .build()
+        call(request) { response ->
+            if (!response.isSuccessful) return@call null
+            NodeGroupPlanner.parseProxies(response.body?.string().orEmpty())
+        }
+    }
+
+    /**
+     * 选中节点：按控制接口里的实际分组结构找到承载该节点的选择分组并切换。
+     * 分组可能嵌套（主分组 -> 子分组 -> 节点），由内向外依次写入；
+     * 切换后关闭已有连接，避免长连接继续走旧节点。
+     */
+    suspend fun selectNode(mainGroup: String?, name: String): Boolean = withContext(Dispatchers.IO) {
+        val map = proxies()
+        if (map == null) {
+            // 拿不到分组结构时退回默认分组名
+            return@withContext select(DEFAULT_GROUP, name)
+        }
+        val path = NodeGroupPlanner.plan(map, mainGroup, name) ?: return@withContext false
+        for (index in path.indices.reversed()) {
+            val group = path[index]
+            val target = if (index == path.lastIndex) name else path[index + 1]
+            if (!select(group, target)) return@withContext false
+        }
+        closeConnections()
+        true
+    }
+
+    /** 关闭内核当前已有的连接，让新的选节点/规则立即生效 */
+    suspend fun closeConnections(): Boolean = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(BASE.toHttpUrl().newBuilder().addPathSegment("connections").build())
+            .delete()
+            .build()
+        call(request) { response -> response.isSuccessful } ?: false
+    }
+
     /** 订阅实时速率，回调参数为每秒上下行字节数 */
     fun traffic(onSpeed: (up: Long, down: Long) -> Unit): WebSocket {
         val request = Request.Builder()
@@ -195,6 +237,7 @@ class CoreApi(private val secret: String) {
         const val CONTROLLER = "127.0.0.1:9099"
         const val BASE = "http://$CONTROLLER"
         const val DELAY_TEST_URL = "http://www.gstatic.com/generate_204"
+        const val DEFAULT_GROUP = "Proxies"
         val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
 }

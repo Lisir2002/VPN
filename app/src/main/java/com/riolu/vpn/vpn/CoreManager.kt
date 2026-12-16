@@ -22,9 +22,6 @@ data class CoreStartResult(val ok: Boolean, val error: String? = null)
  */
 object CoreManager {
 
-    /** 订阅里承载全部节点的选择分组 */
-    const val GROUP = "Proxies"
-
     private const val CONTROLLER = "127.0.0.1:9099"
     private const val SECRET_KEY = "core_secret"
     private const val TAG = "CoreManager"
@@ -174,11 +171,50 @@ object CoreManager {
         controllerSecret: String,
     ): Boolean = runCatching {
         val cleaned = SubscriptionSanitizer.sanitize(source.readText())
-        target.writeText(cleaned + controlSection(controllerSecret) + tunSection(tunFd))
+        target.writeText(composeRuntimeConfig(cleaned, controllerSecret, tunFd))
         true
     }.getOrElse {
         RioluLogger.e(TAG, "写入运行配置失败", it)
         false
+    }
+
+    /** 拼装交给内核的完整运行配置：订阅净化结果 + 受控控制面、DNS 与隧道段 */
+    internal fun composeRuntimeConfig(cleaned: String, controllerSecret: String, tunFd: Int): String {
+        val head = if (cleaned.endsWith("\n")) cleaned else cleaned + "\n"
+        return head + controlSection(controllerSecret) + dnsSection() + tunSection(tunFd) + "\n"
+    }
+
+    /**
+     * 订阅 rules 段里兜底 MATCH 规则指向的分组名，也就是通常承载全部流量的主分组。
+     * 读取失败或规则里没有 MATCH 时返回 null，由调用方回退到默认分组名。
+     */
+    suspend fun mainGroup(context: Context): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!configFile(context).exists()) return@runCatching null
+            mainGroupFromYaml(SubscriptionSanitizer.sanitize(configFile(context).readText()))
+        }.getOrNull()
+    }
+
+    internal fun mainGroupFromYaml(yaml: String): String? {
+        var target: String? = null
+        var inRules = false
+        for (line in yaml.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            if (!line.first().isWhitespace()) {
+                inRules = line.startsWith("rules:")
+                continue
+            }
+            if (!inRules) continue
+            val body = line.trim().removePrefix("-").trim().trim('\'', '"')
+            if (!body.startsWith("MATCH", ignoreCase = true)) continue
+            val rest = body.substring(5).trimStart()
+            if (!rest.startsWith(",")) continue
+            val name = rest.removePrefix(",").substringBefore('#').trim()
+                .trim('\'', '"').substringBefore(',').trim()
+            if (name.isNotEmpty()) target = name
+        }
+        return target
     }
 
     /**
@@ -190,6 +226,46 @@ object CoreManager {
         allow-lan: false
         secret: $secret
 
+    """.trimIndent() + "\n"
+
+    /**
+     * 域名解析段：订阅里的 DNS 段会被过滤掉，由应用强制写入受控配置。
+     *
+     * 隧道接管了所有 53 端口查询，内核的 DNS 必须打开；关闭时内核会直接拒绝
+     * 应用发来的域名查询，表现就是「节点测速正常但网页打不开」。
+     * 用 fake-ip 返回占位地址，域名交给代理节点侧解析，既避开本地污染，
+     * 也能让规则继续按域名匹配；国内 DNS 只用于解析节点域名与少量例外域名。
+     */
+    private fun dnsSection(): String = """
+        dns:
+          enable: true
+          ipv6: false
+          enhanced-mode: fake-ip
+          fake-ip-range: 198.18.0.1/16
+          fake-ip-filter:
+            - '*.lan'
+            - '*.local'
+            - '*.arpa'
+            - 'localhost.ptlogin2.qq.com'
+            - '+.msftconnecttest.com'
+            - '+.msftncsi.com'
+            - 'time.*.com'
+            - 'ntp.*.com'
+            - '+.time.edu.cn'
+            - '+.ntp.org.cn'
+            - '+.pool.ntp.org'
+            - '+.market.xiaomi.com'
+          default-nameserver:
+            - 223.5.5.5
+            - 119.29.29.29
+          nameserver:
+            - https://doh.pub/dns-query
+            - https://dns.alidns.com/dns-query
+            - 223.5.5.5
+            - 119.29.29.29
+          proxy-server-nameserver:
+            - 223.5.5.5
+            - 119.29.29.29
     """.trimIndent() + "\n"
 
     /**

@@ -194,13 +194,12 @@ class NodeRepository(
         subscribedAt.value = if (file.exists()) file.lastModified() else 0L
     }
 
-    /** 单个节点延迟：TCP 握手耗时，单位毫秒；失败记为超时，不保留旧值 */
+    /** 单个节点延迟，单位毫秒；失败记为超时，不保留旧值 */
     suspend fun measure(name: String) {
         if (name in measuringNames.value) return
         measuringNames.value = measuringNames.value + name
         try {
-            val endpoint = loadEndpoints()[name] ?: return
-            val value = withContext(Dispatchers.IO) { handshakeDelay(endpoint) }
+            val value = measureNode(name)
             if (value != null) {
                 delays.value = delays.value + (name to value)
                 timeouts.value = timeouts.value + (name to false)
@@ -227,7 +226,7 @@ class NodeRepository(
             testProgress.value = TestProgress(done = 0, total = targets.size)
             targets.chunked(6).forEach { chunk ->
                 val results = chunk.map { endpoint ->
-                    scope.async(Dispatchers.IO) { endpoint.name to handshakeDelay(endpoint) }
+                    scope.async(Dispatchers.IO) { endpoint.name to measureNode(endpoint.name, endpoint) }
                 }.awaitAll()
                 val ok = results.filter { it.second != null }
                     .associate { it.first to it.second!! }
@@ -258,7 +257,10 @@ class NodeRepository(
         RioluLogger.i("Repository", "选择节点：$name")
         selected.value = name
         if (CoreManager.running()) {
-            coreApi.select(CoreManager.GROUP, name)
+            val group = CoreManager.mainGroup(context)
+            if (!coreApi.selectNode(group, name)) {
+                RioluLogger.w("Repository", "内核节点选择未生效：$name")
+            }
         }
     }
 
@@ -316,12 +318,14 @@ class NodeRepository(
     }
 
     suspend fun measureCurrent(name: String) {
-        val value = coreApi.delay(name)
-            ?: withContext(Dispatchers.IO) { loadEndpoints()[name]?.let { handshakeDelay(it) } }
-            ?: return
-        delays.value = delays.value + (name to value)
-        // 当前节点能测通，说明之前记下的超时已经失效
-        if (timeouts.value[name] == true) timeouts.value = timeouts.value + (name to false)
+        val value = measureNode(name)
+        if (value != null) {
+            delays.value = delays.value + (name to value)
+            // 当前节点能测通，说明之前记下的超时已经失效
+            if (timeouts.value[name] == true) timeouts.value = timeouts.value + (name to false)
+        } else if (CoreManager.running()) {
+            timeouts.value = timeouts.value + (name to true)
+        }
     }
 
     /** 退出登录时清节点侧会话态；收藏是用户本地偏好，保留 */
@@ -345,6 +349,19 @@ class NodeRepository(
             .getOrDefault(emptyList())
         endpoints = parsed.associateBy { it.name }
         return endpoints
+    }
+
+    /**
+     * 测一个节点的延迟：内核运行时走控制接口的真实代理延迟测试，
+     * 能反映节点是否真的可用；内核未运行时只能退回 TCP 握手，仅代表端口可达。
+     */
+    private suspend fun measureNode(
+        name: String,
+        endpoint: SubscriptionParser.Endpoint? = null,
+    ): Int? {
+        if (CoreManager.running()) return coreApi.delay(name)
+        val target = endpoint ?: withContext(Dispatchers.IO) { loadEndpoints()[name] } ?: return null
+        return withContext(Dispatchers.IO) { handshakeDelay(target) }
     }
 
     private fun handshakeDelay(endpoint: SubscriptionParser.Endpoint): Int? = runCatching {
