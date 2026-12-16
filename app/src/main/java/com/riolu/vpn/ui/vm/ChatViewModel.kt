@@ -13,6 +13,8 @@ import com.riolu.vpn.core.agent.ContextCompressionEngine
 import com.riolu.vpn.core.agent.ContextCompressionPlan
 import com.riolu.vpn.core.agent.ToolOutcome
 import com.riolu.vpn.core.agent.normalizeLegacyCancellationMessage
+import com.riolu.vpn.core.agent.prompt.AgentPromptBuilder
+import com.riolu.vpn.core.agent.prompt.AgentPromptContext
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AiToolCall
 import com.riolu.vpn.core.model.AiToolResult
@@ -252,11 +254,21 @@ class ChatViewModel(
         val toolRounds = mutableListOf<AiToolRound>()
         val callHistory = mutableMapOf<String, CallHistory>()
         val lastUserText = initialHistory.lastOrNull { it.role == ChatRole.User }?.text.orEmpty()
-        val agentPrompt = repo.buildAgentPrompt(model, lastUserText)
+        val promptStarted = System.currentTimeMillis()
+        val agentPrompt = runCatching { repo.buildAgentPrompt(model, lastUserText) }.getOrElse { error ->
+            RioluLogger.w(TOOL_LOG_TAG, "构建提示词失败，退回内置规则：" + (error.message ?: "未知原因"))
+            AgentPromptBuilder().build(
+                AgentPromptContext(
+                    model = model,
+                    toolNames = repo.agentTools.map { it.spec.name }.toSet(),
+                ),
+            )
+        }
         RioluLogger.i(
             TOOL_LOG_TAG,
             "Agent 提示词：静态 " + agentPrompt.staticChars + " 字（hash " + agentPrompt.staticHash + "），动态 " +
-                agentPrompt.dynamicChars + " 字，区块 " + agentPrompt.sectionIds.joinToString(","),
+                agentPrompt.dynamicChars + " 字，区块 " + agentPrompt.sectionIds.joinToString(",") +
+                "，耗时 " + (System.currentTimeMillis() - promptStarted) + " ms",
         )
         var history = initialHistory
         var round = 0
@@ -278,6 +290,7 @@ class ChatViewModel(
             liveThinking = StringBuilder()
             liveReply = StringBuilder()
             liveReplyKind = ChatReplyKind.Intermediate
+            liveThinkingStart = System.currentTimeMillis()
             liveThinkingDone = 0L
             liveReplyStart = 0L
             dirty = true

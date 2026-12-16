@@ -141,7 +141,8 @@ class AgentToolHost(
             return ToolOutcome("获取容器工具列表失败：" + reason, true)
         }
         val header = "容器内可用工具（" + names.size + " 个）。提示：列表已获取，同一对话中不要再次调用 list_tools，" +
-            "直接从已有工具开始任务；确认单个命令是否存在可在 shell 里执行 command -v 名称。\n"
+            "直接从已有工具开始任务；默认未安装 python3、node、git，也没有 httpd，需要时用 apk_tool 安装；" +
+            "确认单个命令是否存在可在 shell 里执行 command -v 名称。\n"
         val outcome = ToolOutcome((header + names.joinToString("  ")).take(outputLimit))
         cachedContainerTools = outcome
         cachedContainerToolsAt = now
