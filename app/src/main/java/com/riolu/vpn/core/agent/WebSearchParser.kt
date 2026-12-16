@@ -116,6 +116,85 @@ object WebSearchParser {
         return hits.distinctBy { it.url }
     }
 
+    /** 解析 SearXNG 的 JSON 搜索结果 */
+    fun parseSearxngJson(json: String, limit: Int): List<WebSearchHit> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val items = root.optJSONArray("results") ?: return emptyList()
+        val hits = mutableListOf<WebSearchHit>()
+        for (index in 0 until items.length()) {
+            if (hits.size >= limit) break
+            val item = items.optJSONObject(index) ?: continue
+            val title = cleanText(item.optString("title"))
+            val url = item.optString("url").trim()
+            if (title.isBlank() || !url.startsWith("http")) continue
+            val snippet = cleanText(item.optString("content").ifBlank { item.optString("snippet") })
+            val published = item.optString("publishedDate").takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+            val engine = item.optString("engine").takeIf { it.isNotBlank() && it != "null" }
+            hits += WebSearchHit(
+                title = title,
+                url = url,
+                snippet = snippet.take(360),
+                source = engine?.let { "searxng/$it" } ?: "searxng",
+                published = published.take(40),
+            )
+        }
+        return hits
+    }
+
+    /** 解析 Tavily 的 JSON 搜索结果 */
+    fun parseTavilyJson(json: String, limit: Int): List<WebSearchHit> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val items = root.optJSONArray("results") ?: return emptyList()
+        val hits = mutableListOf<WebSearchHit>()
+        for (index in 0 until items.length()) {
+            if (hits.size >= limit) break
+            val item = items.optJSONObject(index) ?: continue
+            val title = cleanText(item.optString("title"))
+            val url = item.optString("url").trim()
+            if (title.isBlank() || !url.startsWith("http")) continue
+            val snippet = cleanText(item.optString("content"))
+            val published = item.optString("published_date").takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+            hits += WebSearchHit(
+                title = title,
+                url = url,
+                snippet = snippet.take(360),
+                source = "tavily",
+                published = published.take(40),
+            )
+        }
+        return hits
+    }
+
+    /** 解析博查 Web Search API 的 JSON 搜索结果 */
+    fun parseBochaJson(json: String, limit: Int): List<WebSearchHit> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val data = root.optJSONObject("data") ?: root
+        val pages = data.optJSONObject("webPages") ?: root.optJSONObject("webPages") ?: return emptyList()
+        val items = pages.optJSONArray("value") ?: return emptyList()
+        val hits = mutableListOf<WebSearchHit>()
+        for (index in 0 until items.length()) {
+            if (hits.size >= limit) break
+            val item = items.optJSONObject(index) ?: continue
+            val title = cleanText(item.optString("name").ifBlank { item.optString("title") })
+            val url = item.optString("url").trim()
+            if (title.isBlank() || !url.startsWith("http")) continue
+            val rawSnippet = item.optString("summary").takeIf { it.isNotBlank() && it != "null" }
+                ?: item.optString("snippet")
+            val snippet = cleanText(rawSnippet)
+            val published = item.optString("datePublished").ifBlank { item.optString("dateLastCrawled") }
+                .takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+            val site = item.optString("siteName").takeIf { it.isNotBlank() && it != "null" }
+            hits += WebSearchHit(
+                title = title,
+                url = url,
+                snippet = (if (site != null) "[$site] " else "") + snippet,
+                source = "bocha",
+                published = published.take(40),
+            )
+        }
+        return hits
+    }
+
     /** 去掉 HTML 标签并解码实体的通用文本清洗 */
     fun cleanText(value: String): String {
         val noTags = value

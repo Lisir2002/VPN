@@ -96,6 +96,18 @@ interface ToolHost {
         site: String = "",
         fetchTop: Int = 0,
     ): ToolOutcome
+
+    /** 抓取单个网页并提取可读正文，可按查询选片段并分段续读 */
+    suspend fun webFetch(url: String, query: String, offset: Int, maxChars: Int): ToolOutcome
+
+    /** 一次完成搜索与顶部结果正文抓取，适合需要直接读细节的问题 */
+    suspend fun searchAndFetch(
+        query: String,
+        engine: String,
+        limit: Int,
+        site: String = "",
+        fetchTop: Int = 3,
+    ): ToolOutcome
 }
 
 /**
@@ -123,6 +135,8 @@ object AgentTools {
         apkTool(host),
         memory(host),
         webSearch(host),
+        webFetch(host),
+        searchAndFetch(host),
         contextCompress(),
     )
 
@@ -511,7 +525,8 @@ object AgentTools {
             name = "web_search",
             title = "网页搜索",
             description = "在容器内联网搜索网页资料。engine 可选 auto（默认，按问题自动选择）、" +
-                "bing（必应网页搜索，默认主搜索源）、github（GitHub 开源仓库搜索）、douyin（抖音内容搜索）。" +
+                "bing（必应网页搜索）、searxng（自建或第三方 SearXNG 实例）、tavily、bocha（博查）、" +
+                "github（GitHub 开源仓库搜索）、douyin（抖音内容搜索）；外部服务需先在「我的 → 搜索服务」配置，未配置或失败时回退必应。" +
                 "复杂问题会自动拆分查询，多路结果会按规范化 URL 去重并用相关性融合重排；" +
                 "可用 site 限定域名，用 fetch_top 抓取前几条结果的正文摘录。返回带编号的标题、链接、来源和摘要，回答时请引用对应编号。",
             parameters = JSONObject()
@@ -527,7 +542,7 @@ object AgentTools {
                         .put(
                             "engine",
                             JSONObject().put("type", "string")
-                                .put("description", "搜索引擎：auto、bing、github 或 douyin，默认 auto"),
+                                .put("description", "搜索引擎：auto、bing、searxng、tavily、bocha、github 或 douyin，默认 auto；外部服务需在 我的 → 搜索服务 配置"),
                         )
                         .put(
                             "limit",
@@ -558,6 +573,102 @@ object AgentTools {
         },
     )
 
+
+    private fun webFetch(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "web_fetch",
+            title = "抓取网页正文",
+            description = "在容器内访问一个网页，去掉脚本、样式和导航后提取可读正文。" +
+                "可用于核对搜索结果、读技术文档或查看页面细节；传 query 时只返回与问题最相关的正文片段；" +
+                "不传 query 时返回正文的第 offset 到 offset+max_chars 段，内容较长可按 offset 继续读取。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "url",
+                            JSONObject().put("type", "string")
+                                .put("description", "要抓取的网页地址，以 http:// 或 https:// 开头"),
+                        )
+                        .put(
+                            "query",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，关注的问题或关键词；填写后按相关性返回正文摘录"),
+                        )
+                        .put(
+                            "offset",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，从正文第几个字符开始读取，默认 0；继续读取时传上次返回的 next_offset"),
+                        )
+                        .put(
+                            "max_chars",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，最多返回多少字符，默认 4000，范围 500-12000"),
+                        ),
+                )
+                .put("required", JSONArray().put("url")),
+        ),
+        run = { args ->
+            host.webFetch(
+                url = args.optString("url"),
+                query = args.optString("query"),
+                offset = args.optInt("offset", 0),
+                maxChars = args.optInt("max_chars", 4000),
+            )
+        },
+    )
+
+    private fun searchAndFetch(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "search_and_fetch",
+            title = "搜索并读正文",
+            description = "在容器内完成搜索，并抓取排名靠前结果的网页正文，只保留与问题相关的摘录。" +
+                "适合需要根据文档细节、版本说明、价格或新闻内容回答的问题，一次调用就能同时拿到来源和正文；" +
+                "只需要快速看搜索结果时用 web_search，要深入读某一个链接时用 web_fetch。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "query",
+                            JSONObject().put("type", "string")
+                                .put("description", "搜索问题或关键词，尽量简洁明确，2000 字符以内"),
+                        )
+                        .put(
+                            "engine",
+                            JSONObject().put("type", "string")
+                                .put("description", "搜索引擎：auto、bing、searxng、tavily、bocha、github 或 douyin，默认 auto"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "返回结果条数，默认 3，范围 1-8"),
+                        )
+                        .put(
+                            "site",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，只搜索指定域名，例如 docs.python.org"),
+                        )
+                        .put(
+                            "fetch_top",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，抓取前几条结果网页正文，默认 3，范围 1-3"),
+                        ),
+                )
+                .put("required", JSONArray().put("query")),
+        ),
+        run = { args ->
+            host.searchAndFetch(
+                query = args.optString("query"),
+                engine = args.optString("engine").ifBlank { "auto" },
+                limit = args.optInt("limit", 3),
+                site = args.optString("site"),
+                fetchTop = args.optInt("fetch_top", 3),
+            )
+        },
+    )
 
     private fun contextCompress() = AgentTool(
         spec = AiToolSpec(

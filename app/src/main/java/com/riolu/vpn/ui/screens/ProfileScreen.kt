@@ -60,6 +60,7 @@ import com.riolu.vpn.ui.screens.profile.KernelScreen
 import com.riolu.vpn.ui.screens.profile.LineSheet
 import com.riolu.vpn.ui.screens.profile.LogsScreen
 import com.riolu.vpn.ui.screens.profile.PermissionsScreen
+import com.riolu.vpn.ui.screens.profile.SearchSettingsScreen
 import com.riolu.vpn.ui.screens.profile.TerminalScreen
 import com.riolu.vpn.ui.screens.profile.UpdateScreen
 import com.riolu.vpn.ui.screens.profile.ProfilePage
@@ -101,6 +102,7 @@ fun ProfileScreen(
     val routingDenied = state.routingDenied
     val routingSummary = AppRouting.summary(routingMode, routingAllowed, routingDenied)
     val aiProviders = state.aiProviders
+    val searchConfig by repo.searchProviders.config.collectAsState()
     val context = LocalContext.current
     val t = LocalTokens.current
     // 主题摘要里的字体名要跟着资源包目录走，目录里加了字体这里也能显示对
@@ -147,6 +149,10 @@ fun ProfileScreen(
                 onOpenUpdate = { page = ProfilePage.Update.name },
             )
             ProfilePage.AiProviders -> AiProvidersScreen(
+                repo = repo,
+                onBack = { page = null },
+            )
+            ProfilePage.Search -> SearchSettingsScreen(
                 repo = repo,
                 onBack = { page = null },
             )
@@ -311,6 +317,12 @@ fun ProfileScreen(
                             else -> "已启用 ${aiProviders.count { it.enabled }} / ${aiProviders.size}"
                         },
                         onClick = { page = ProfilePage.AiProviders.name },
+                    )
+                    RioluDivider()
+                    RioluNavRow(
+                        title = "搜索服务",
+                        value = searchConfig.primaryLabel(),
+                        onClick = { page = ProfilePage.Search.name },
                     )
                     RioluDivider()
                     RioluNavRow(

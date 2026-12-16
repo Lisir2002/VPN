@@ -73,8 +73,11 @@ class Repository(
     /** 本地 Linux 环境：模型的命令在这里跑 */
     val linuxEnv: LinuxEnv = LinuxEnv(appContext)
 
+    /** 可选搜索服务的本机配置，供搜索工具与设置页共用 */
+    val searchProviders = SearchProviderStore(appContext)
+
     /** 工具宿主：工具调用与后台记忆审计共用同一个实例，数据库访问统一串行 */
-    private val toolHost = AgentToolHost(linuxEnv)
+    private val toolHost = AgentToolHost(linuxEnv, searchProviders)
 
     /** 模型可以调用的工具清单 */
     val agentTools: List<AgentTool> = AgentTools.registry(toolHost)

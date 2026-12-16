@@ -5,6 +5,7 @@ import com.riolu.vpn.core.agent.ContainerHttp
 import com.riolu.vpn.core.agent.ContainerHttpResponse
 import com.riolu.vpn.core.agent.MemoryDraft
 import com.riolu.vpn.core.agent.MemoryRanking
+import com.riolu.vpn.core.agent.SearchProviderConfig
 import com.riolu.vpn.core.agent.MemoryRecord
 import com.riolu.vpn.core.agent.MemoryVector
 import com.riolu.vpn.core.agent.ToolHost
@@ -27,6 +28,8 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * 工具宿主实现。
@@ -35,7 +38,10 @@ import java.util.Locale
  * 命令、HTTP 与网页搜索、软件包安装和记忆库操作都在容器内完成；
  * 应用进程只做参数校验、命令构造和结果整理，不再使用宿主文件 API 或宿主 OkHttp 代替工具执行。
  */
-class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
+class AgentToolHost(
+    private val linux: LinuxEnv,
+    private val searchProviders: SearchProviderStore,
+) : ToolHost {
 
     /** 记忆库每次操作都会启停 PostgreSQL，串行执行避免并发读写互相打断 */
     private val memoryDbMutex = Mutex()
@@ -656,13 +662,30 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
             ?: return ToolOutcome("site 不合法：" + site + "，请填写域名，例如 github.com", true)
         val count = limit.coerceIn(1, 10)
         val topPages = fetchTop.coerceIn(0, 3)
-        val requested = engine.trim().lowercase(Locale.ROOT).ifEmpty { "auto" }
-        val mode = WebSearchOptimizer.detectEngine(requested, text)
-        if (mode != "bing" && mode != "github" && mode != "douyin") {
-            return ToolOutcome("不支持的 engine：" + engine + "，可用 auto / bing / douyin / github", true)
+        val config = searchProviders.current().normalized()
+        val provider = resolveSearchProvider(engine, text, config)
+        if (provider !in ALL_SEARCH_PROVIDERS) {
+            return ToolOutcome("不支持的 engine：" + engine + "，可用 auto / bing / searxng / tavily / bocha / douyin / github", true)
         }
-        val cacheKey = searchCacheKey(listOf(mode, text, cleanSite, count.toString(), topPages.toString()))
-        val ttlSeconds = when (mode) {
+        if (provider == SearchProviderConfig.PRIMARY_SEARXNG && config.searxngUrl.isBlank()) {
+            return ToolOutcome("尚未配置 SearXNG 地址，请先在「我的 → 搜索服务」填写实例地址。", true)
+        }
+        if (provider == SearchProviderConfig.PRIMARY_TAVILY && config.tavilyKey.isBlank()) {
+            return ToolOutcome("尚未配置 Tavily API Key，请先在「我的 → 搜索服务」填写。", true)
+        }
+        if (provider == SearchProviderConfig.PRIMARY_BOCHA && config.bochaKey.isBlank()) {
+            return ToolOutcome("尚未配置博查 API Key，请先在「我的 → 搜索服务」填写。", true)
+        }
+        val configFingerprint = when (provider) {
+            SearchProviderConfig.PRIMARY_SEARXNG -> "searxng:" + config.searxngUrl
+            SearchProviderConfig.PRIMARY_TAVILY -> "tavily:" + if (config.tavilyKey.isNotBlank()) "1" else "0"
+            SearchProviderConfig.PRIMARY_BOCHA -> "bocha:" + if (config.bochaKey.isNotBlank()) "1" else "0"
+            else -> provider
+        }
+        val cacheKey = searchCacheKey(
+            listOf(provider, text, cleanSite, count.toString(), topPages.toString(), configFingerprint),
+        )
+        val ttlSeconds = when (provider) {
             "douyin" -> 300L
             "github" -> 600L
             else -> 900L
@@ -671,18 +694,121 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
             return ToolOutcome(cached)
         }
         return try {
-            val outcome = when (mode) {
-                "github" -> searchGithub(text, count, topPages)
-                "douyin" -> searchDouyin(text, cleanSite, count, topPages)
+            val outcome = when (provider) {
+                SearchProviderConfig.PRIMARY_GITHUB -> searchGithub(text, count, topPages)
+                SearchProviderConfig.PRIMARY_DOUYIN -> searchDouyin(text, cleanSite, count, topPages)
+                SearchProviderConfig.PRIMARY_SEARXNG -> searchSearxng(text, cleanSite, count, topPages, config)
+                SearchProviderConfig.PRIMARY_TAVILY -> searchTavily(text, cleanSite, count, topPages, config)
+                SearchProviderConfig.PRIMARY_BOCHA -> searchBocha(text, cleanSite, count, topPages, config)
                 else -> searchBing(text, cleanSite, count, topPages)
             }
-            if (!outcome.isError && topPages == 0 && outcome.output.isNotBlank()) {
-                writeSearchCache(cacheKey, outcome.output)
+            val finalOutcome = if (outcome.isError && provider in OPTIONAL_WEB_PROVIDERS) {
+                val fallback = searchBing(text, cleanSite, count, topPages)
+                if (!fallback.isError) {
+                    ToolOutcome(
+                        outcome.output.lineSequence().firstOrNull().orEmpty() +
+                            "\n" + SearchProviderConfig.labelOf(provider) + "不可用，已自动回退必应搜索：\n\n" +
+                            fallback.output,
+                    )
+                } else {
+                    outcome
+                }
+            } else {
+                outcome
             }
-            outcome
+            if (!finalOutcome.isError && topPages == 0 && finalOutcome.output.isNotBlank()) {
+                writeSearchCache(cacheKey, finalOutcome.output)
+            }
+            finalOutcome
         } catch (error: Throwable) {
             ToolOutcome("网页搜索失败：" + (error.message ?: "未知原因"), true)
         }
+    }
+
+    override suspend fun webFetch(
+        url: String,
+        query: String,
+        offset: Int,
+        maxChars: Int,
+    ): ToolOutcome {
+        val cleaned = url.trim()
+        if (cleaned.isEmpty()) return ToolOutcome("url 不能为空", true)
+        val uri = parseHttpUri(cleaned) ?: return ToolOutcome("地址不合法：" + url, true)
+        if (!isAllowedHttpUri(uri)) return ToolOutcome("不允许访问本机或内网地址：" + (uri.host ?: url), true)
+        val limit = maxChars.coerceIn(500, 12_000)
+        val start = offset.coerceAtLeast(0)
+        val html = try {
+            fetchPublicTextRetry(cleaned, mapOf("User-Agent" to mobileUserAgent, "Accept" to "text/html,application/xhtml+xml"))
+        } catch (error: Throwable) {
+            return ToolOutcome("网页抓取失败：" + (error.message ?: "未知原因"), true)
+        }
+        if (html.indexOf('\u0000') >= 0) {
+            return ToolOutcome("目标地址返回的内容不是可读文本网页，无法提取正文。", true)
+        }
+        val readable = WebPageExtractor.readableText(html)
+        if (readable.isBlank()) {
+            return ToolOutcome("网页没有提取到可读正文（可能需要登录、由脚本动态渲染或禁止抓取）。", true)
+        }
+        val title = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+            .find(html)?.groupValues?.get(1)?.let { WebSearchParser.cleanText(it) }.orEmpty()
+        val focus = query.replace(Regex("\\s+"), " ").trim()
+        if (focus.isNotEmpty()) {
+            val excerpt = WebPageExtractor.extract(html, focus, maxPassages = 3, maxChars = limit)
+            if (excerpt.isNotBlank()) {
+                return ToolOutcome(
+                    "网页：" + cleaned + (if (title.isNotBlank()) "\n标题：" + title else "") +
+                        "\n正文共 " + readable.length + " 字符（已按问题提取相关片段）：\n\n" + excerpt,
+                )
+            }
+        }
+        if (start >= readable.length) {
+            return ToolOutcome("offset=$start 已超出正文长度（共 ${readable.length} 字符）。")
+        }
+        val end = (start + limit).coerceAtMost(readable.length)
+        val chunk = readable.substring(start, end)
+        val remaining = readable.length - end
+        val header = buildString {
+            append("网页：").append(cleaned)
+            if (title.isNotBlank()) append("\n标题：").append(title)
+            append("\n正文位置：").append(start).append("-").append(end).append(" / ").append(readable.length).append(" 字符")
+            if (remaining > 0) append("（还有 ").append(remaining).append(" 字符，继续读取请传 offset=").append(end).append("）")
+        }
+        return ToolOutcome(header + "\n\n" + chunk)
+    }
+
+    override suspend fun searchAndFetch(
+        query: String,
+        engine: String,
+        limit: Int,
+        site: String,
+        fetchTop: Int,
+    ): ToolOutcome {
+        val top = fetchTop.coerceIn(1, 3)
+        val count = limit.coerceIn(1, 8)
+        val outcome = webSearch(
+            query = query,
+            engine = engine,
+            limit = count,
+            site = site,
+            fetchTop = top,
+        )
+        if (outcome.isError) return outcome
+        return ToolOutcome("搜索并读取正文：\n" + outcome.output)
+    }
+
+    private fun resolveSearchProvider(requestedRaw: String, text: String, config: SearchProviderConfig): String {
+        val requested = requestedRaw.trim().lowercase(Locale.ROOT).ifEmpty { SearchProviderConfig.PRIMARY_AUTO }
+        if (requested != SearchProviderConfig.PRIMARY_AUTO) return requested
+        val vertical = WebSearchOptimizer.detectEngine(SearchProviderConfig.PRIMARY_AUTO, text)
+        if (vertical == SearchProviderConfig.PRIMARY_GITHUB || vertical == SearchProviderConfig.PRIMARY_DOUYIN) {
+            return vertical
+        }
+        val primary = config.normalized().primary
+        if (primary == SearchProviderConfig.PRIMARY_SEARXNG && config.searxngUrl.isNotBlank()) return primary
+        if (primary == SearchProviderConfig.PRIMARY_TAVILY && config.tavilyKey.isNotBlank()) return primary
+        if (primary == SearchProviderConfig.PRIMARY_BOCHA && config.bochaKey.isNotBlank()) return primary
+        if (primary == SearchProviderConfig.PRIMARY_BING) return primary
+        return config.preferredConfiguredProvider() ?: SearchProviderConfig.PRIMARY_BING
     }
 
     private suspend fun searchBing(
@@ -716,6 +842,135 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         return ToolOutcome(
             "必应搜索「" + text + "」" + extra + "共 " + hits.size + " 条结果，已去重并重排：\n\n" +
                 formatHitsBody(hits, excerpts),
+        )
+    }
+
+    private suspend fun searchSearxng(
+        text: String,
+        site: String,
+        count: Int,
+        topPages: Int,
+        config: SearchProviderConfig,
+    ): ToolOutcome {
+        val base = config.searxngUrl.trim().trimEnd('/').let { if (it.endsWith("/search")) it else "$it/search" }
+        val baseUri = parseHttpUri(base) ?: return ToolOutcome("SearXNG 地址不合法：" + config.searxngUrl, true)
+        if (!isAllowedHttpUri(baseUri)) return ToolOutcome("SearXNG 地址不在允许范围：" + (baseUri.host ?: ""), true)
+        val queries = WebSearchOptimizer.buildQueries(text).map { WebSearchOptimizer.applySite(it, site) }.distinct()
+        val candidateLimit = (count * 2).coerceIn(5, 20)
+        val headers = buildMap {
+            put("Accept", "application/json")
+            put("User-Agent", mobileUserAgent)
+            if (config.searxngKey.isNotBlank()) put("Authorization", "Bearer " + config.searxngKey)
+        }
+        val attempts = coroutineScope {
+            queries.map { item ->
+                async {
+                    runCatching {
+                        val url = base + "?q=" + encode(item) + "&format=json&language=zh-CN&safesearch=1"
+                        val json = fetchPublicTextRetry(url, headers)
+                        WebSearchParser.parseSearxngJson(json, candidateLimit)
+                    }
+                }
+            }.awaitAll()
+        }
+        val lists = attempts.mapNotNull { it.getOrNull() }
+        if (lists.isEmpty() && attempts.any { it.isFailure }) {
+            val detail = attempts.firstNotNullOfOrNull { it.exceptionOrNull()?.message } ?: "未知原因"
+            val hint = if (detail.contains("403")) {
+                "（SearXNG 实例可能未启用 JSON 格式，请在 settings.yml 的 search.formats 中加入 json）"
+            } else {
+                ""
+            }
+            return ToolOutcome("SearXNG 搜索失败：$detail$hint", true)
+        }
+        val hits = WebSearchOptimizer.rank(text, lists, count)
+        if (hits.isEmpty()) {
+            return ToolOutcome("在 SearXNG 没有找到「$text」的相关结果，可以换关键词或检查实例配置。")
+        }
+        val excerpts = fetchExcerpts(hits, topPages, text)
+        return ToolOutcome(
+            "SearXNG 搜索「$text」共 ${hits.size} 条结果，已去重并重排：\n\n" + formatHitsBody(hits, excerpts),
+        )
+    }
+
+    private suspend fun searchTavily(
+        text: String,
+        site: String,
+        count: Int,
+        topPages: Int,
+        config: SearchProviderConfig,
+    ): ToolOutcome {
+        val payload = JSONObject()
+            .put("query", text)
+            .put("search_depth", "basic")
+            .put("max_results", count)
+            .put("topic", "general")
+            .put("include_answer", false)
+            .put("include_raw_content", false)
+            .put("include_published_date", true)
+        if (site.isNotBlank()) payload.put("include_domains", JSONArray().put(site))
+        val json = try {
+            fetchPublicTextRetry(
+                url = "https://api.tavily.com/search",
+                headers = mapOf(
+                    "Authorization" to "Bearer " + config.tavilyKey,
+                    "Content-Type" to "application/json",
+                    "Accept" to "application/json",
+                    "User-Agent" to "RioluVPN",
+                ),
+                method = "POST",
+                body = payload.toString(),
+                attempts = 1,
+            )
+        } catch (error: Throwable) {
+            return ToolOutcome("Tavily 搜索失败：" + (error.message ?: "未知原因") + "（请检查 API Key、额度或网络）", true)
+        }
+        val hits = WebSearchOptimizer.rank(text, listOf(WebSearchParser.parseTavilyJson(json, count)), count)
+        if (hits.isEmpty()) {
+            return ToolOutcome("Tavily 没有找到「$text」的相关结果，或 API Key/额度异常。")
+        }
+        val excerpts = fetchExcerpts(hits, topPages, text)
+        return ToolOutcome(
+            "Tavily 搜索「$text」共 ${hits.size} 条结果，已去重并重排：\n\n" + formatHitsBody(hits, excerpts),
+        )
+    }
+
+    private suspend fun searchBocha(
+        text: String,
+        site: String,
+        count: Int,
+        topPages: Int,
+        config: SearchProviderConfig,
+    ): ToolOutcome {
+        val query = WebSearchOptimizer.applySite(text, site)
+        val payload = JSONObject()
+            .put("query", query)
+            .put("count", count)
+            .put("freshness", "noLimit")
+            .put("summary", true)
+        val json = try {
+            fetchPublicTextRetry(
+                url = "https://api.bocha.cn/v1/web-search",
+                headers = mapOf(
+                    "Authorization" to "Bearer " + config.bochaKey,
+                    "Content-Type" to "application/json",
+                    "Accept" to "application/json",
+                    "User-Agent" to "RioluVPN",
+                ),
+                method = "POST",
+                body = payload.toString(),
+                attempts = 1,
+            )
+        } catch (error: Throwable) {
+            return ToolOutcome("博查搜索失败：" + (error.message ?: "未知原因") + "（请检查 API Key、额度或网络）", true)
+        }
+        val hits = WebSearchOptimizer.rank(text, listOf(WebSearchParser.parseBochaJson(json, count)), count)
+        if (hits.isEmpty()) {
+            return ToolOutcome("博查没有找到「$text」的相关结果，或 API Key/额度异常。")
+        }
+        val excerpts = fetchExcerpts(hits, topPages, text)
+        return ToolOutcome(
+            "博查搜索「$text」共 ${hits.size} 条结果，已去重并重排：\n\n" + formatHitsBody(hits, excerpts),
         )
     }
 
@@ -779,7 +1034,7 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         val hits = WebSearchOptimizer.rank(text, listOf(fallback), count)
         if (hits.isEmpty()) {
             return ToolOutcome(
-                "抖音网页端当前需要登录/风控校验，没有拿到搜索结果。可以改用 bing 搜索引擎搜索「" +
+                "抖音网页端当前需要登录/风控校验，没有拿到搜索结果。可以改用 web_search 搜索「" +
                     text + " 抖音」相关内容。",
                 true,
             )
@@ -866,13 +1121,15 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
     private suspend fun fetchPublicTextRetry(
         url: String,
         headers: Map<String, String>,
+        method: String = "GET",
+        body: String? = null,
         attempts: Int = 2,
     ): String {
         var last: Throwable? = null
         val total = attempts.coerceAtLeast(1)
         for (index in 0 until total) {
             try {
-                return fetchPublicText(url, headers)
+                return fetchPublicText(url, headers, method, body)
             } catch (error: Throwable) {
                 last = error
                 if (index < total - 1) delay(700L)
@@ -881,12 +1138,22 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         throw last ?: IllegalStateException("请求失败")
     }
 
-    private suspend fun fetchPublicText(url: String, headers: Map<String, String>): String {
+    private suspend fun fetchPublicText(
+        url: String,
+        headers: Map<String, String>,
+        method: String = "GET",
+        body: String? = null,
+    ): String {
+        ContainerHttp.validateHeaders(headers)?.let { throw IllegalArgumentException(it) }
+        val bodyBytes = body?.toByteArray(Charsets.UTF_8)?.size ?: 0
+        if (bodyBytes > ContainerHttp.MAX_REQUEST_BODY_BYTES) throw IllegalArgumentException("请求正文过大")
         var current = parseHttpUri(url) ?: throw IllegalArgumentException("地址不合法")
         if (!isAllowedHttpUri(current)) throw IllegalArgumentException("地址不在允许范围")
+        var currentMethod = method.trim().uppercase(Locale.ROOT).ifEmpty { "GET" }
+        var currentBody = body
         var hops = 0
         while (true) {
-            val (response, error) = containerHttpOnce(current.toString(), "GET", null, headers)
+            val (response, error) = containerHttpOnce(current.toString(), currentMethod, currentBody, headers)
             if (response == null) throw IllegalStateException(error.ifEmpty { "请求失败" })
             val location = response.location
             if (response.status in redirectCodes && !location.isNullOrBlank()) {
@@ -894,6 +1161,10 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
                 val next = runCatching { current.resolve(location.trim()) }.getOrNull()
                     ?: throw IllegalStateException("重定向地址无效")
                 if (!isAllowedHttpUri(next)) throw IllegalStateException("重定向目标不在允许范围")
+                if (response.status == 303 || (response.status in 301..302 && currentMethod == "POST")) {
+                    currentMethod = "GET"
+                    currentBody = null
+                }
                 current = next
                 hops++
             } else if (response.status !in 200..299) {
@@ -936,4 +1207,20 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     private fun sqlLiteral(value: String): String = "'" + value.replace("'", "''") + "'"
+
+    private companion object {
+        val OPTIONAL_WEB_PROVIDERS = setOf(
+            SearchProviderConfig.PRIMARY_SEARXNG,
+            SearchProviderConfig.PRIMARY_TAVILY,
+            SearchProviderConfig.PRIMARY_BOCHA,
+        )
+        val ALL_SEARCH_PROVIDERS = setOf(
+            SearchProviderConfig.PRIMARY_BING,
+            SearchProviderConfig.PRIMARY_GITHUB,
+            SearchProviderConfig.PRIMARY_DOUYIN,
+            SearchProviderConfig.PRIMARY_SEARXNG,
+            SearchProviderConfig.PRIMARY_TAVILY,
+            SearchProviderConfig.PRIMARY_BOCHA,
+        )
+    }
 }

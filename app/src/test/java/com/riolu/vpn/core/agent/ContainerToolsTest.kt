@@ -99,6 +99,8 @@ class ContainerToolsTest {
             override suspend fun memoryTool(action: String, content: String, query: String, id: Long, limit: Int, kind: String, minScore: Double) = ToolOutcome("")
             override suspend fun memoryStoreBatch(drafts: List<MemoryDraft>) = ToolOutcome("")
             override suspend fun webSearch(query: String, engine: String, limit: Int, site: String, fetchTop: Int) = ToolOutcome("")
+            override suspend fun webFetch(url: String, query: String, offset: Int, maxChars: Int) = ToolOutcome("")
+            override suspend fun searchAndFetch(query: String, engine: String, limit: Int, site: String, fetchTop: Int) = ToolOutcome("")
         }
         val tools = AgentTools.registry(host).associateBy { it.spec.name }
         val fileTools = listOf("list_dir", "make_dir", "copy_path", "move_path", "delete_path", "edit_file")
@@ -119,6 +121,18 @@ class ContainerToolsTest {
         val searchProps = tools["web_search"]!!.spec.parameters.getJSONObject("properties")
         assertTrue(searchProps.has("site"))
         assertTrue(searchProps.has("fetch_top"))
+        val fetchTool = tools["web_fetch"]!!
+        val fetchProps = fetchTool.spec.parameters.getJSONObject("properties")
+        listOf("url", "query", "offset", "max_chars").forEach { key ->
+            assertTrue("web_fetch 缺少参数 $key", fetchProps.has(key))
+        }
+        assertFalse(fetchTool.requiresApproval(JSONObject()))
+        val searchFetch = tools["search_and_fetch"]!!
+        val searchFetchProps = searchFetch.spec.parameters.getJSONObject("properties")
+        listOf("query", "engine", "limit", "site", "fetch_top").forEach { key ->
+            assertTrue("search_and_fetch 缺少参数 $key", searchFetchProps.has(key))
+        }
+        assertFalse(searchFetch.requiresApproval(JSONObject()))
     }
 
     @Test
