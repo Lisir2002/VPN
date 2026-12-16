@@ -409,94 +409,97 @@ private fun AiProviderEditScreen(
                         SectionTitle(text = "基本信息")
         Spacer(modifier = Modifier.height(RioluSpace.xs))
         RioluCard(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(RioluSpace.sm)) {
-                RioluTextField(
-                    value = name,
-                    onValueChange = { name = it; error = null },
-                    placeholder = "名称",
-                )
-                Spacer(modifier = Modifier.height(RioluSpace.xs))
-                RioluTextField(
-                    value = apiKey,
-                    onValueChange = { apiKey = it },
-                    placeholder = "API Key",
-                    visualTransformation = if (keyVisible) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    trailing = {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(RioluShape.pill)
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                ) { keyVisible = !keyVisible },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = if (keyVisible) RioluIcons.eyeOff else RioluIcons.eye,
-                                contentDescription = if (keyVisible) "隐藏 API Key" else "显示 API Key",
-                                tint = t.textSecondary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    },
-                )
-                Spacer(modifier = Modifier.height(RioluSpace.xs))
-                RioluTextField(
-                    value = baseUrl,
-                    onValueChange = { baseUrl = it; error = null },
-                    placeholder = protocol.defaultBaseUrl,
-                    keyboardType = KeyboardType.Uri,
-                )
-                Spacer(modifier = Modifier.height(RioluSpace.xs))
-                Text(
-                    text = "实际请求地址：$endpoint",
-                    style = RioluType.caption,
-                    color = t.textTertiary,
-                )
-                if (protocol == AiProtocol.Gemini && !interactionsApi && !fullUrl && previewModel == null) {
-                    Spacer(modifier = Modifier.height(4.dp))
+            // 卡片内部是 Box，所有内容必须收在同一个 Column 里，否则各块会叠在一起
+            Column {
+                Column(modifier = Modifier.padding(RioluSpace.sm)) {
+                    RioluTextField(
+                        value = name,
+                        onValueChange = { name = it; error = null },
+                        placeholder = "名称",
+                    )
+                    Spacer(modifier = Modifier.height(RioluSpace.xs))
+                    RioluTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        placeholder = "API Key",
+                        visualTransformation = if (keyVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailing = {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RioluShape.pill)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) { keyVisible = !keyVisible },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (keyVisible) RioluIcons.eyeOff else RioluIcons.eye,
+                                    contentDescription = if (keyVisible) "隐藏 API Key" else "显示 API Key",
+                                    tint = t.textSecondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        },
+                    )
+                    Spacer(modifier = Modifier.height(RioluSpace.xs))
+                    RioluTextField(
+                        value = baseUrl,
+                        onValueChange = { baseUrl = it; error = null },
+                        placeholder = protocol.defaultBaseUrl,
+                        keyboardType = KeyboardType.Uri,
+                    )
+                    Spacer(modifier = Modifier.height(RioluSpace.xs))
                     Text(
-                        text = "${AiEndpoints.MODEL_PLACEHOLDER} 会替换成所选模型名",
-                        style = RioluType.footnote,
+                        text = "实际请求地址：$endpoint",
+                        style = RioluType.caption,
                         color = t.textTertiary,
                     )
+                    if (protocol == AiProtocol.Gemini && !interactionsApi && !fullUrl && previewModel == null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "${AiEndpoints.MODEL_PLACEHOLDER} 会替换成所选模型名",
+                            style = RioluType.footnote,
+                            color = t.textTertiary,
+                        )
+                    }
                 }
-            }
-            RioluDivider()
-            RioluNavRow(
-                title = "自定义请求头",
-                subtitle = "完全覆盖该供应商请求的同名默认头",
-                value = if (headers.isEmpty()) "添加请求头" else "已添加 ${headers.size} 项",
-                onClick = { headersOpen = true },
-            )
-            RioluDivider()
-            Column(modifier = Modifier.padding(RioluSpace.sm)) {
-                Text(text = "上游格式", style = RioluType.body, color = t.textPrimary)
-                Spacer(modifier = Modifier.height(RioluSpace.xs))
-                RioluSegmented(
-                    options = AiProtocol.entries.map { it.label },
-                    selectedIndex = protocol.ordinal,
-                    onSelect = { index ->
-                        val next = AiProtocol.entries[index]
-                        if (next != protocol) {
-                            // 没改过 Base URL 时跟着协议切换默认地址，填过自定义地址则保留
-                            if (baseUrl.isBlank() || baseUrl.trim() == protocol.defaultBaseUrl) {
-                                baseUrl = next.defaultBaseUrl
-                            }
-                            protocol = next
-                            // 换协议后旧协议的模型名不再适用，清掉避免误选
-                            models = emptyList()
-                            defaultModel = ""
-                            fetchError = null
-                            error = null
-                        }
-                    },
+                RioluDivider()
+                RioluNavRow(
+                    title = "自定义请求头",
+                    subtitle = "完全覆盖该供应商请求的同名默认头",
+                    value = if (headers.isEmpty()) "添加请求头" else "已添加 ${headers.size} 项",
+                    onClick = { headersOpen = true },
                 )
+                RioluDivider()
+                Column(modifier = Modifier.padding(RioluSpace.sm)) {
+                    Text(text = "上游格式", style = RioluType.body, color = t.textPrimary)
+                    Spacer(modifier = Modifier.height(RioluSpace.xs))
+                    RioluSegmented(
+                        options = AiProtocol.entries.map { it.label },
+                        selectedIndex = protocol.ordinal,
+                        onSelect = { index ->
+                            val next = AiProtocol.entries[index]
+                            if (next != protocol) {
+                                // 没改过 Base URL 时跟着协议切换默认地址，填过自定义地址则保留
+                                if (baseUrl.isBlank() || baseUrl.trim() == protocol.defaultBaseUrl) {
+                                    baseUrl = next.defaultBaseUrl
+                                }
+                                protocol = next
+                                // 换协议后旧协议的模型名不再适用，清掉避免误选
+                                models = emptyList()
+                                defaultModel = ""
+                                fetchError = null
+                                error = null
+                            }
+                        },
+                    )
+                }
             }
         }
 

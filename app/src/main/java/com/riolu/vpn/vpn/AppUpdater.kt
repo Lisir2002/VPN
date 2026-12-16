@@ -78,7 +78,28 @@ object AppUpdater {
 
     /** 发布页订阅流：版本号与发布时间 */
     private suspend fun fetchAtom(): List<Pair<String, Long>> {
-        val xml = get(ATOM)
+        var failure: Throwable = IOException("无法连接发布页")
+        for (source in GithubMirror.ordered(KernelManifest.candidates(ATOM))) {
+            val result = runCatching {
+                val xml = download(source, "发布页").toString(Charsets.UTF_8)
+                // 前缀代理可能把订阅流重定向到别的页面并回 200 的 HTML，
+                // 不校验就拿去解析会得到 0 条版本，看起来像发布页没有安装包
+                if (!isAtomFeed(xml)) throw IOException("线路返回的不是发布页订阅流")
+                parseAtom(xml)
+            }
+            result.onSuccess { return it }
+            failure = result.exceptionOrNull() ?: failure
+            RioluLogger.w(TAG, "线路失败：${GithubMirror.label(source)}，${failure.message}")
+        }
+        throw IOException(failure.message ?: "连不上发布页，请稍后重试")
+    }
+
+    /** 订阅流必须成对出现 feed 标签；广告页、错误页这类 HTML 不算订阅流 */
+    internal fun isAtomFeed(xml: String): Boolean =
+        xml.contains("<feed") && xml.contains("</feed>")
+
+    /** 把订阅流拆成版本号与发布时间，按出现顺序返回 */
+    internal fun parseAtom(xml: String): List<Pair<String, Long>> {
         val blocks = Regex("""<entry>(.*?)</entry>""", RegexOption.DOT_MATCHES_ALL)
             .findAll(xml)
             .map { it.groupValues[1] }
@@ -134,28 +155,6 @@ object AppUpdater {
             if (!response.isSuccessful) throw IOException("${label}返回 HTTP ${response.code}")
             return response.body?.bytes() ?: throw IOException("${label}为空")
         }
-    }
-
-    /** 逐条线路取文本，全部失败时抛出最后一条的原因 */
-    private suspend fun get(url: String): String {
-        var failure: Throwable = IOException("无法连接发布页")
-        for (source in GithubMirror.ordered(KernelManifest.candidates(url))) {
-            val result = runCatching {
-                val request = Request.Builder()
-                    .url(source)
-                    .header("User-Agent", "RioluVPN-Updater")
-                    .get()
-                    .build()
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) throw IOException("发布页返回 HTTP ${response.code}")
-                    response.body?.string().orEmpty()
-                }
-            }
-            result.onSuccess { return it }
-            failure = result.exceptionOrNull() ?: failure
-            RioluLogger.w(TAG, "线路失败：${GithubMirror.label(source)}，${failure.message}")
-        }
-        throw IOException(failure.message ?: "连不上发布页，请稍后重试")
     }
 
     private fun parseTime(raw: String): Long = runCatching {
