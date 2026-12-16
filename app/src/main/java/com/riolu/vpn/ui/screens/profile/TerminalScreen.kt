@@ -35,6 +35,7 @@ import java.nio.charset.StandardCharsets
  * 终端渲染交给 xterm.js，页面就一个 WebView；
  * 输入输出都经隔离服务里的会话，与模型跑命令用的是同一套。
  */
+@SuppressLint("SetJavaScriptEnabled")
 @Composable
 internal fun TerminalScreen(
     repo: Repository,

@@ -50,6 +50,7 @@ import com.riolu.vpn.ui.components.RioluTag
 import com.riolu.vpn.ui.components.RioluTopBar
 import com.riolu.vpn.ui.components.SectionTitle
 import com.riolu.vpn.ui.icons.RioluIcons
+import com.riolu.vpn.ui.screens.profile.LinuxEnvScreen
 import com.riolu.vpn.ui.screens.profile.AboutScreen
 import com.riolu.vpn.ui.screens.profile.AccountScreen
 import com.riolu.vpn.ui.screens.profile.AiProvidersScreen
@@ -58,6 +59,7 @@ import com.riolu.vpn.ui.screens.profile.KernelScreen
 import com.riolu.vpn.ui.screens.profile.LineSheet
 import com.riolu.vpn.ui.screens.profile.LogsScreen
 import com.riolu.vpn.ui.screens.profile.PermissionsScreen
+import com.riolu.vpn.ui.screens.profile.TerminalScreen
 import com.riolu.vpn.ui.screens.profile.UpdateScreen
 import com.riolu.vpn.ui.screens.profile.ProfilePage
 import com.riolu.vpn.ui.screens.profile.expiryText

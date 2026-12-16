@@ -17,6 +17,9 @@ internal object TarReader {
 
     private const val BLOCK = 512
 
+    /** 可执行位的三个位：属主、属组、其它 */
+    private const val EXEC_BITS = 0b001_001_001
+
     /** 解包到 [target]，返回解出的文件数 */
     fun extract(input: InputStream, target: File): Int {
         var count = 0
@@ -24,10 +27,12 @@ internal object TarReader {
         var paxPath: String? = null
         while (true) {
             val header = readBlock(input) ?: break
-            if (header.isEmpty()) continue
-            val name = longName ?: paxPath ?: header.name
+            if (longName != null || paxPath != null) {
+                header.name = longName ?: paxPath ?: header.name
+            }
             longName = null
             paxPath = null
+            val name = header.name
             val size = header.size
             val type = header.type
             val payload = readPayload(input, size)
@@ -84,7 +89,7 @@ internal object TarReader {
                     FileOutputStream(outFile).use { output ->
                         output.write(payload)
                     }
-                    if (header.mode and 0o111 != 0) {
+                    if (header.mode and EXEC_BITS != 0) {
                         outFile.setExecutable(true, false)
                     }
                     outFile.setReadable(true, false)
@@ -95,31 +100,36 @@ internal object TarReader {
         return count
     }
 
+    /** 一个 tar 头 */
     private class Header(
-        val name: String,
+        var name: String,
         val size: Long,
         val mode: Int,
         val type: Char,
     )
 
-    private fun readBlock(input: InputStream): ByteArray? {
-        val block = ByteArray(BLOCK)
-        var read = 0
-        while (read < BLOCK) {
-            val count = input.read(block, read, BLOCK - read)
-            if (count <= 0) return null
-            read += count
+    /** 读一个 512 字节的头；遇到全零块就跳过继续读 */
+    private fun readBlock(input: InputStream): Header? {
+        while (true) {
+            val block = ByteArray(BLOCK)
+            var read = 0
+            while (read < BLOCK) {
+                val count = input.read(block, read, BLOCK - read)
+                if (count <= 0) return null
+                read += count
+            }
+            if (block.all { it == 0.toByte() }) continue
+            val name = field(block, 0, 100)
+            val mode = field(block, 100, 8).toIntOrNull(8) ?: 0
+            val size = field(block, 124, 12).toLongOrNull(8) ?: 0L
+            val type = block[156].toInt().toChar()
+            val prefix = field(block, 345, 155)
+            val full = if (prefix.isEmpty()) name else prefix.trimEnd('\u0000') + "/" + name
+            return Header(full.trimEnd('\u0000'), size, mode, type)
         }
-        if (block.all { it == 0.toByte() }) return ByteArray(0)
-        val name = field(block, 0, 100)
-        val mode = field(block, 100, 8).toIntOrNull(8) ?: 0
-        val size = field(block, 124, 12).toLongOrNull(8) ?: 0L
-        val type = block[156].toInt().toChar()
-        val prefix = field(block, 345, 155)
-        val full = if (prefix.isEmpty()) name else prefix.trimEnd('\u0000') + "/" + name
-        return Header(full.trimEnd('\u0000'), size, mode, type)
     }
 
+    /** 读出内容并跳过块对齐的填充 */
     private fun readPayload(input: InputStream, size: Long): ByteArray {
         if (size <= 0) return ByteArray(0)
         val data = ByteArray(size.toInt())
@@ -129,7 +139,6 @@ internal object TarReader {
             if (count <= 0) break
             read += count
         }
-        // 补齐到块边界
         val padding = (BLOCK - (data.size % BLOCK)) % BLOCK
         if (padding > 0) {
             var skip = padding

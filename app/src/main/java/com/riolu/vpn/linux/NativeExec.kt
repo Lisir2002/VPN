@@ -149,11 +149,9 @@ object NativeExec {
 
     private external fun installChildSandbox(reserved: Int): Boolean
 
-    companion object {
-        /** 原生库名，对应 CMake 里的 riolu_exec 目标 */
-        private const val LIBRARY_NAME = "riolu_exec"
+    /** 原生库名，对应 CMake 里的 riolu_exec 目标 */
+    private const val LIBRARY_NAME = "riolu_exec"
 
-        /** 原生方法的保留参数，当前固定为 0 */
-        private const val RESERVED = 0
-    }
+    /** 原生方法的保留参数，当前固定为 0 */
+    private const val RESERVED = 0
 }

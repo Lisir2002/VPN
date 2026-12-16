@@ -24,6 +24,10 @@ extern int riolu_install_sandbox(void);
 /* 伪终端从设备路径的长度上限 */
 #define PTY_PATH_MAX 256
 
+/* 从设备状态不明时的重试间隔与次数 */
+#define EIO_RETRY_MS 20
+#define EIO_RETRY_TIMES 3
+
 /*
  * 子进程启动失败时把原因写到终端里。
  * 标准错误已经接到伪终端从端，调用方能直接看到失败原因。
@@ -66,7 +70,7 @@ static void run_child(const char *slave_path, const char *cwd,
      * setsid 只在不是进程组组长时才能成功，失败时退化成只换进程组，
      * 两种情况子进程都是独立的进程组，父进程才能用 kill(-pid, sig) 整组收掉。
      */
-    if (setsid() != 0) {
+    if (setsid() == -1) {
         setpgid(0, 0);
     }
 
@@ -316,6 +320,52 @@ Java_com_riolu_vpn_linux_NativeExec_write(JNIEnv *env, jobject thiz, jint fd,
 }
 
 /*
+ * 从伪终端主端读一次数据。
+ *
+ * 返回读到的字节数，超时返回 -1，流结束返回 -2，
+ * 从设备状态不明时返回 -3，交给调用方决定要不要再等。
+ */
+static jint read_once(int fd, char *buffer, size_t length, int timeout_ms) {
+    /*
+     * 先等可读再读：终端没有数据时不能一直阻塞着，
+     * 调用方要能按超时决定是继续等还是先去做别的事。
+     */
+    struct pollfd descriptor;
+    descriptor.fd = fd;
+    descriptor.events = POLLIN;
+    descriptor.revents = 0;
+
+    int ready;
+    do {
+        ready = poll(&descriptor, 1, timeout_ms);
+    } while (ready < 0 && errno == EINTR);
+
+    if (ready <= 0) {
+        return -1;
+    }
+
+    ssize_t got = read(fd, buffer, length);
+    if (got > 0) {
+        return (jint)got;
+    }
+    if (got == 0) {
+        /* 对端已经关闭，终端流结束 */
+        return -2;
+    }
+    if (errno == EINTR) {
+        return -1;
+    }
+    if (errno == EIO) {
+        /*
+         * 伪终端有个坑：从设备还没打开或者已经关闭时，主端读出来是 EIO，
+         * 不是读到 0。子进程刚起来时可能正处在"还没打开从设备"这个窗口里。
+         */
+        return -3;
+    }
+    return -1;
+}
+
+/*
  * 从伪终端主端读数据，最多阻塞 timeout_ms 毫秒。
  * 超时返回 -1，读到流末尾返回 -2，读到数据返回字节数。
  */
@@ -342,39 +392,26 @@ Java_com_riolu_vpn_linux_NativeExec_read(JNIEnv *env, jobject thiz, jint fd,
         return -1;
     }
 
-    /*
-     * 先等可读再读：终端没有数据时不能一直阻塞着，
-     * 调用方要能按超时决定是继续等还是先去做别的事。
-     */
-    struct pollfd descriptor;
-    descriptor.fd = fd;
-    descriptor.events = POLLIN;
-    descriptor.revents = 0;
-
-    int ready;
-    do {
-        ready = poll(&descriptor, 1, timeout_ms);
-    } while (ready < 0 && errno == EINTR);
-
-    if (ready <= 0) {
-        free(temporary);
-        return -1;
+    jint got = -1;
+    for (int attempt = 0; attempt <= EIO_RETRY_TIMES; attempt++) {
+        got = read_once(fd, temporary, (size_t)length,
+                        attempt == 0 ? timeout_ms : EIO_RETRY_MS);
+        if (got != -3) {
+            break;
+        }
     }
-
-    ssize_t got = read(fd, temporary, (size_t)length);
-    if (got < 0) {
-        free(temporary);
-        return -1;
+    if (got == -3) {
+        /* 从设备一直没出现：子进程已经退出，终端流结束 */
+        got = -2;
     }
-    if (got == 0) {
-        /* 对端已经关闭，终端流结束 */
+    if (got <= 0) {
         free(temporary);
-        return -2;
+        return got;
     }
 
     (*env)->SetByteArrayRegion(env, buffer, offset, (jsize)got, (const jbyte *)temporary);
     free(temporary);
-    return (jint)got;
+    return got;
 }
 
 /*
