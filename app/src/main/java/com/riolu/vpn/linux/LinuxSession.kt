@@ -1,9 +1,9 @@
 package com.riolu.vpn.linux
 
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** 会话里发生的事 */
@@ -29,10 +29,17 @@ class LinuxSession internal constructor(
     private val transport: SessionTransport,
     /** 这个会话跑在哪里：隔离进程还是宿主进程 */
     val mode: String = MODE_ISOLATED,
+    /** 是否把输出同时攒成一份文本，供 waitFor 取回 */
+    private val capture: Boolean = true,
 ) {
 
-    private val _events = MutableSharedFlow<LinuxEvent>(extraBufferCapacity = 512)
-    val events: SharedFlow<LinuxEvent> = _events.asSharedFlow()
+    /*
+     * 事件放进无界通道而不是 SharedFlow：
+     * 会话刚开时 shell 的启动输出就在路上，订阅者还没来得及收集，
+     * 共享流没订阅时会直接丢掉这些事件，终端就会停在空屏。
+     */
+    private val eventChannel = Channel<LinuxEvent>(Channel.UNLIMITED)
+    val events: Flow<LinuxEvent> = eventChannel.receiveAsFlow()
 
     private val finished = CompletableDeferred<Int>()
     private val collected = StringBuilder()
@@ -49,6 +56,7 @@ class LinuxSession internal constructor(
 
     /** 关掉会话 */
     fun close() {
+        eventChannel.close()
         transport.close(id)
     }
 
@@ -56,20 +64,24 @@ class LinuxSession internal constructor(
     internal fun deliver(event: LinuxEvent) {
         when (event) {
             is LinuxEvent.Output -> {
-                synchronized(collected) {
-                    collected.append(String(event.bytes, Charsets.UTF_8))
+                if (capture) {
+                    synchronized(collected) {
+                        collected.append(String(event.bytes, Charsets.UTF_8))
+                    }
                 }
-                _events.tryEmit(event)
+                eventChannel.trySend(event)
             }
 
             is LinuxEvent.Exit -> {
                 finished.complete(event.code)
-                _events.tryEmit(event)
+                eventChannel.trySend(event)
+                eventChannel.close()
             }
 
             is LinuxEvent.Failure -> {
                 finished.complete(-1)
-                _events.tryEmit(event)
+                eventChannel.trySend(event)
+                eventChannel.close()
             }
         }
     }

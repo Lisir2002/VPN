@@ -51,10 +51,34 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
     override fun writeFile(path: String, content: String): ToolOutcome {
         val file = resolve(path) ?: return ToolOutcome("路径不合法：" + path, true)
         return runCatching {
-            file.parentFile?.mkdirs()
+            shareParents(file)
             file.writeText(content)
+            // 终端与命令跑在隔离进程里（另一个 uid），写出的文件要允许它读写
+            file.setReadable(true, false)
+            file.setWritable(true, false)
             ToolOutcome("已写入 " + path + "（" + content.length + " 字符）")
         }.getOrElse { ToolOutcome("写入失败：" + path, true) }
+    }
+
+    /** 工作目录及其下新建的父目录都放开给隔离进程读写 */
+    private fun shareParents(file: File) {
+        val root = linux.workDir.canonicalFile
+        root.mkdirs()
+        root.setReadable(true, false)
+        root.setWritable(true, false)
+        root.setExecutable(true, false)
+        val dirs = mutableListOf<File>()
+        var current = file.parentFile?.canonicalFile
+        while (current != null && current.path.startsWith(root.path + File.separator)) {
+            dirs.add(current)
+            current = current.parentFile
+        }
+        dirs.forEach { dir ->
+            dir.mkdirs()
+            dir.setReadable(true, false)
+            dir.setWritable(true, false)
+            dir.setExecutable(true, false)
+        }
     }
 
     override suspend fun httpRequest(

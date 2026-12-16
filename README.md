@@ -17,7 +17,7 @@ Android VPN 客户端，包名 `com.riolu.vpn`。界面用 Kotlin + Jetpack Comp
 - 对话聊天：进入对话可接入已启用的 AI 供应商模型流式对话，思考过程单独成块并可折叠，回复支持 Markdown、代码块与数学公式；列表首位有只读的内置「对话流演示」
 - AI 供应商设置：支持 OpenAI、Anthropic 与 Gemini 三种上游格式，可配名称、API Key、Base URL、自定义请求头、并发上限与新版接口开关，密钥加密存本机；编辑页底栏可切到「模型」一键拉取模型列表并选默认模型
 - 本地 Linux 环境：应用内置一套真正的 Linux 用户态（Alpine），模型可以在里面执行命令、读写文件；环境按需下载安装，命令跑在独立进程身份的隔离服务里
-- 终端：完整可用的终端页，人和模型可以共用同一个会话
+- 终端：完整可用的终端页，交互 shell 直接跑在本地 Linux 环境里，和模型共用工作目录
 - 工具调用：模型可以调用运行命令、读取文件、写入文件与发送请求，执行前会先问过你；调用的参数、输出与耗时都留在时间线里
 
 ## 技术栈
@@ -74,7 +74,7 @@ keyPassword=...
 
 - 内核：`kernel.json` 给出版本、地址、大小与 SHA-256；下载把直连与公共代理线路放在一起抢答式探测，哪条先应答先用哪条并缓存几分钟，支持分段的线路分块并行取回再拼装，断线换线续传，落盘前核对摘要。
 - 字体：`fonts/fonts.json` 给出包名、地址、摘要与说明。新增字体只需把压缩包放进 `fonts/`、跑一次 `python3 scripts/fonts-manifest.py`、补上中文名与说明后提交，无需改代码或发版。
-- Linux 用户态：rootfs 不随包分发，首次使用时从 Alpine 官方镜像下载，校验 SHA-256 后解包；随包的运行时（proot 与 loader）取自 Termux 的 aarch64 包，依赖名改写脚本见 `scripts/patch-elf-needed.py`，取包脚本见 `scripts/fetch-linux-env.sh`。
+- Linux 用户态：rootfs 不随包分发，首次使用时从 Alpine 镜像下载（清单里配置了官方源与国内镜像，会自动切换），支持断点续传，校验 SHA-256 后解包到暂存目录再替换正式目录；随包的运行时（proot 与 loader）取自 Termux 的 aarch64 包，依赖名改写脚本见 `scripts/patch-elf-needed.py`，取包脚本见 `scripts/fetch-linux-env.sh`。
 
 ## 发版
 

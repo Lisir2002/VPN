@@ -27,7 +27,7 @@ object NativeExec {
      * 返回 [子进程 pid, 伪终端主端描述符]，
      * 主端就是读写子进程终端数据的那个描述符。
      */
-    fun spawn(argv: Array<String>, envp: Array<String>, cwd: String, cols: Int, rows: Int): IntArray {
+    fun spawn(argv: Array<String>, envp: Array<String>, cwd: String, cols: Int, rows: Int): IntArray? {
         ensureLoaded()
         return spawn(argv, envp, cwd, cols, rows, RESERVED)
     }
@@ -120,7 +120,7 @@ object NativeExec {
         cols: Int,
         rows: Int,
         reserved: Int,
-    ): IntArray
+    ): IntArray?
 
     private external fun write(
         fd: Int,

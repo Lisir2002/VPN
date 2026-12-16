@@ -4,7 +4,17 @@
     "version": "3.25.1",
     "url": "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz",
     "sha256": "ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964",
-    "size": 3801984
+    "size": 3801984,
+    "mirrors": [
+      {
+        "name": "清华镜像",
+        "url": "https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz"
+      },
+      {
+        "name": "阿里云镜像",
+        "url": "https://mirrors.aliyun.com/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz"
+      }
+    ]
   },
   "runtime": {
     "proot": {

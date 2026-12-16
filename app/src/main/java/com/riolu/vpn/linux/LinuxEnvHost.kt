@@ -18,14 +18,21 @@ internal class LinuxEnvHost(private val context: Context, private val store: Lin
      * 组出 proot 的命令行与环境。
      *
      * [command] 是要在 rootfs 里执行的程序与参数。
+     * 宿主工作目录与临时目录分别绑到 guest 的 /root 与 /tmp：
+     * 终端里写的文件模型也能读到，guest 里也有可写的家目录与临时目录。
      */
     fun buildCommand(command: List<String>): Pair<List<String>, Map<String, String>> {
         val proot = File(nativeDir, "libproot.so").absolutePath
+        val workDir = store.workDir.absolutePath
+        val tmpDir = store.tmpDir.absolutePath
         val argv = listOf(
             proot,
             "--rootfs=" + store.rootfsDir.absolutePath,
             "--bind=/dev",
+            "--bind=/proc",
             "--bind=/sys",
+            "--bind=" + workDir + ":/root",
+            "--bind=" + tmpDir + ":/tmp",
             // 以 root 身份进入，用户态里权限判断才正常
             "-0",
             "-w", "/root",
@@ -34,7 +41,9 @@ internal class LinuxEnvHost(private val context: Context, private val store: Lin
             // loader 决定 guest 程序怎么被装载起来
             "PROOT_LOADER" to File(nativeDir, "libproot-loader.so").absolutePath,
             "LD_LIBRARY_PATH" to store.libDir.absolutePath + ":" + nativeDir,
-            "PROOT_TMP_DIR" to store.tmpDir.absolutePath,
+            "PROOT_TMP_DIR" to tmpDir,
+            // 关掉 proot 的 seccomp 加速：Android 的进程过滤与它叠加时容易起不来，慢一点但稳
+            "PROOT_NO_SECCOMP" to "1",
             "HOME" to "/root",
             "PATH" to "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "TERM" to "xterm-256color",

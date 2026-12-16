@@ -33,7 +33,8 @@ internal class LocalSessionHost(
         val envp = env.entries.map { (key, value) -> key + "=" + value }.toTypedArray()
         val started = runCatching {
             NativeExec.spawn(prootArgv.toTypedArray(), envp, cwd, cols, rows)
-        }.getOrNull() ?: return false
+        }.getOrNull()
+        if (started == null || started.size < 2) return false
         val local = Local(id, started[0], started[1])
         sessions[id] = local
         Thread({ pump(local, onEvent) }, "linux-env-local").start()

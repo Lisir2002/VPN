@@ -20,6 +20,9 @@ internal object TarReader {
     /** 可执行位的三个位：属主、属组、其它 */
     private const val EXEC_BITS = 0b001_001_001
 
+    /** 其它用户的写权限位：只有原本就对所有人可写的目录（如 /tmp）才放开 */
+    private const val OTHER_WRITE_BIT = 0b000_010
+
     /** 解包到 [target]，返回解出的文件数 */
     fun extract(input: InputStream, target: File): Int {
         var count = 0
@@ -47,32 +50,40 @@ internal object TarReader {
                     continue
                 }
             }
-            val outFile = File(target, name)
+            // 拒绝带上一级目录或绝对路径的条目，防止压缩包把文件写到 rootfs 之外
+            val cleaned = name.removePrefix("./")
+            if (cleaned.isEmpty() || cleaned == ".") {
+                continue
+            }
+            if (cleaned.startsWith("/") || cleaned.split("/").contains("..")) {
+                continue
+            }
+            val outFile = File(target, cleaned)
             when (type) {
                 '5' -> {
                     outFile.mkdirs()
+                    // 隔离进程拿着另一个 uid，目录必须允许它进入和读取
+                    outFile.setReadable(true, false)
+                    outFile.setExecutable(true, false)
+                    if (header.mode and OTHER_WRITE_BIT != 0) {
+                        outFile.setWritable(true, false)
+                    }
                 }
 
                 '2' -> {
-                    // 符号链接：目标可能是相对路径，按软链接所在的目录解析
+                    // 符号链接：目标原样保留（如 /bin/busybox 或相对路径），由 proot 在 guest 根里解析
                     outFile.parentFile?.mkdirs()
                     val link = String(payload, 0, payload.size - 1).trimEnd('\u0000')
-                    val resolved = if (link.startsWith("/")) {
-                        link
-                    } else {
-                        val parent = outFile.parentFile ?: target
-                        File(parent, link).path
-                    }
                     runCatching {
                         Files.deleteIfExists(outFile.toPath())
-                        Files.createSymbolicLink(outFile.toPath(), Paths.get(resolved))
+                        Files.createSymbolicLink(outFile.toPath(), Paths.get(link))
                     }
                 }
 
                 '1' -> {
                     // 硬链接：目标已在前面解出，直接建链接
                     outFile.parentFile?.mkdirs()
-                    val link = String(payload, 0, payload.size - 1).trimEnd('\u0000')
+                    val link = String(payload, 0, payload.size - 1).trimEnd('\u0000').removePrefix("./")
                     val source = File(target, link)
                     runCatching {
                         Files.deleteIfExists(outFile.toPath())

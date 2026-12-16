@@ -13,6 +13,7 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <sys/ptrace.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
@@ -94,6 +95,12 @@ static void run_child(int slave, const char *cwd,
     }
 
     close_inherited_fds();
+
+    /*
+     * 默认 umask 会把新文件建成只有属主可读，隔离进程里建的文件
+     * 应用进程就读不到了；统一放开到 022，让两边能共享工作目录里的文件。
+     */
+    umask(0022);
 
     /* 工作目录：目标程序默认在 rootfs 的根目录，这里切到调用方指定的位置 */
     if (cwd != NULL && cwd[0] != '\0') {

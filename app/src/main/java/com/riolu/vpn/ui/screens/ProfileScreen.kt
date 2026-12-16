@@ -157,6 +157,7 @@ fun ProfileScreen(
             ProfilePage.Terminal -> TerminalScreen(
                 repo = repo,
                 onBack = { page = null },
+                onOpenLinuxEnv = { page = ProfilePage.LinuxEnv.name },
             )
         }
         return
@@ -308,9 +309,10 @@ fun ProfileScreen(
                         title = "Linux 环境",
                         value = when (val envState = linuxEnvState) {
                             is LinuxEnvState.Absent -> "未安装"
-                            is LinuxEnvState.Installing -> "安装中"
+                            is LinuxEnvState.Paused -> "已暂停"
+                            is LinuxEnvState.Installing -> "安装中 " + envState.progress + "%"
                             is LinuxEnvState.Ready -> "已就绪"
-                            is LinuxEnvState.Failed -> "出错"
+                            is LinuxEnvState.Failed -> "安装失败"
                         },
                         onClick = { page = ProfilePage.LinuxEnv.name },
                     )
