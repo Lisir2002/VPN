@@ -191,14 +191,14 @@ class LinuxEnvStore(private val context: Context) {
         workDir.setReadable(true, false)
         workDir.setWritable(true, false)
         workDir.setExecutable(true, false)
-        libDir.setReadable(true, false)
-        // 库目录里是会被执行的 proot 运行时，只允许应用自己写，其它身份只能读与执行
+        // 运行时库直接使用安装包的原生库目录（只读且受签名保护），数据目录里不再存放可执行副本
+        libDir.setReadable(true, true)
         libDir.setWritable(true, true)
-        libDir.setExecutable(true, false)
+        libDir.setExecutable(true, true)
+        clearLegacyRuntimeLibs()
         tmpDir.setReadable(true, false)
         tmpDir.setWritable(true, false)
         tmpDir.setExecutable(true, false)
-        copyRuntimeLibs()
         true
     }.getOrElse {
         RioluLogger.e(TAG, "环境目录准备失败", it)
@@ -206,42 +206,13 @@ class LinuxEnvStore(private val context: Context) {
         false
     }
 
-    /**
-     * 把随包的运行时库复制到可写的库里。
-     *
-     * 原件在 nativeLibraryDir，动态链接器按名字找依赖，
-     * 复制一份出来才能用 LD_LIBRARY_PATH 指过去。
-     */
-    private fun copyRuntimeLibs() {
-        val nativeDir = context.applicationInfo.nativeLibraryDir
-        val manifest = manifest() ?: return
-        manifest.runtime.values.forEach { asset ->
-            val name = asset.file
-            val source = File(nativeDir, name)
-            val target = File(libDir, name)
-            if (!source.exists()) return@forEach
-            if (target.exists() && target.length() == source.length() && matchesDigest(target, asset)) {
-                target.setReadable(true, false)
-                target.setExecutable(true, false)
-                return@forEach
-            }
+    /** 清掉旧版本复制到数据目录的运行时副本，避免被动态链接器优先加载 */
+    private fun clearLegacyRuntimeLibs() {
+        libDir.listFiles()?.forEach { file ->
             runCatching {
-                source.copyTo(target, overwrite = true)
-                if (!matchesDigest(target, asset)) {
-                    target.delete()
-                    RioluLogger.e(TAG, "运行时库校验不通过，已丢弃：$name")
-                    return@forEach
-                }
-                target.setReadable(true, false)
-                target.setExecutable(true, false)
+                if (file.isDirectory) file.deleteRecursively() else file.delete()
             }
         }
-    }
-
-    /** 清单里写了摘要就必须对得上；没写摘要时不做额外判断 */
-    private fun matchesDigest(file: File, asset: LinuxEnvAsset): Boolean {
-        if (asset.sha256.isBlank()) return true
-        return runCatching { sha256(file).equals(asset.sha256, ignoreCase = true) }.getOrDefault(false)
     }
 
     /** 老版本把压缩包直接落在 rootfs.tar.gz，升级后接着用它 */

@@ -46,7 +46,8 @@ internal class LinuxEnvHost(private val context: Context, private val store: Lin
         val env = mapOf(
             // loader 决定 guest 程序怎么被装载起来
             "PROOT_LOADER" to File(nativeDir, "libproot-loader.so").absolutePath,
-            "LD_LIBRARY_PATH" to store.libDir.absolutePath + ":" + nativeDir,
+            // 原生库只从安装包的可执行原生库目录加载，不把数据目录放进搜索路径
+            "LD_LIBRARY_PATH" to nativeDir,
             "PROOT_TMP_DIR" to tmpDir,
             // 关掉 proot 的 seccomp 加速：Android 的进程过滤与它叠加时容易起不来，慢一点但稳
             "PROOT_NO_SECCOMP" to "1",
