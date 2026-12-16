@@ -1,7 +1,10 @@
 package com.riolu.vpn.data
 
+import com.riolu.vpn.core.agent.AgentTool
+import com.riolu.vpn.core.agent.AgentTools
 import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.AiModel
+import com.riolu.vpn.core.model.AiTurn
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AuthState
@@ -12,6 +15,7 @@ import com.riolu.vpn.core.model.TestProgress
 import com.riolu.vpn.core.model.UserSummary
 import com.riolu.vpn.core.model.VpnStatus
 import com.riolu.vpn.core.tunnel.TunnelStateHolder
+import com.riolu.vpn.linux.LinuxEnv
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.AiChatClient
 import com.riolu.vpn.net.AiChatEvent
@@ -39,6 +43,8 @@ import okhttp3.WebSocket
  * 以及留在 facade 的 UI 反馈三态与流量观察。
  */
 class Repository(
+    /** 应用上下文：本地 Linux 环境与工具执行要用到私有目录 */
+    appContext: android.content.Context,
     /** UI 反馈三态由容器持有并注入各域，facade 直接暴露同一引用 */
     val notice: MutableStateFlow<String?>,
     val lastError: MutableStateFlow<String?>,
@@ -55,6 +61,12 @@ class Repository(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var trafficSocket: WebSocket? = null
+
+    /** 本地 Linux 环境：模型的命令在这里跑 */
+    val linuxEnv: LinuxEnv = LinuxEnv(appContext)
+
+    /** 模型可以调用的工具清单 */
+    val agentTools: List<AgentTool> = AgentTools.registry(AgentToolHost(linuxEnv))
 
     // —— 流量观察（facade 持有：写 TunnelStateHolder 与 UI 三字段映射同源）——
     val speed = MutableStateFlow(Speed())
@@ -220,6 +232,13 @@ class Repository(
         model: String,
         history: List<ChatMessage>,
     ): Flow<AiChatEvent> = AiChatClient.stream(provider, model, history)
+
+    /** 带工具的一轮对话请求：模型可以请求工具，调用结果按协议回填 */
+    fun streamAiChat(
+        provider: AiProvider,
+        model: String,
+        turn: AiTurn,
+    ): Flow<AiChatEvent> = AiChatClient.stream(provider, model, turn)
 
     // —— UI 反馈 ——
     fun postNotice(text: String) {

@@ -50,6 +50,13 @@
                 android:value="vpn_tunnel" />
         </service>
 
+        <!-- 本地 Linux 环境：跑在独立进程身份里，拿不到应用的权限与私有数据 -->
+        <service
+            android:name=".linux.LinuxEnvService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":linux" />
+
         <!-- 安装包只放在缓存目录，交给系统安装器时临时授权读取 -->
         <provider
             android:name="androidx.core.content.FileProvider"

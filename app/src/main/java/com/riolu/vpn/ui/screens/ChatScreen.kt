@@ -268,6 +268,7 @@ fun ChatScreen(
                                 message = message,
                                 streaming = message.id == streamingId,
                                 toggles = toggles,
+                                onDecision = { allow, trust -> vm.respondApproval(allow, trust) },
                             )
                         }
                     }

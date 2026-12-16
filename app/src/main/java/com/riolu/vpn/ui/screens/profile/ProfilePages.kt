@@ -37,6 +37,8 @@ internal enum class ProfilePage(val title: String) {
     Logs("运行日志"),
     About("关于精灵VPN"),
     AiProviders("AI 供应商"),
+    LinuxEnv("Linux 环境"),
+    Terminal("终端"),
 }
 
 /**

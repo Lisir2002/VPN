@@ -31,6 +31,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.riolu.vpn.BuildConfig
 import com.riolu.vpn.data.Repository
+import com.riolu.vpn.linux.LinuxEnvState
 import com.riolu.vpn.vpn.AppRouting
 import com.riolu.vpn.core.model.trafficText
 import com.riolu.vpn.system.AppPermissions
@@ -108,6 +109,7 @@ fun ProfileScreen(
     var lineSheetOpen by remember { mutableStateOf(false) }
     var needsPermission by remember { mutableStateOf(AppPermissions.missing(context) != null) }
     val current = page?.let { name -> ProfilePage.entries.firstOrNull { it.name == name } }
+    val linuxEnvState by repo.linuxEnv.state.collectAsState()
     val fraction = trafficFraction(user)
 
     // 子页面与弹层占满整屏，底栏不再出现
@@ -142,6 +144,15 @@ fun ProfileScreen(
                 onOpenUpdate = { page = ProfilePage.Update.name },
             )
             ProfilePage.AiProviders -> AiProvidersScreen(
+                repo = repo,
+                onBack = { page = null },
+            )
+            ProfilePage.LinuxEnv -> LinuxEnvScreen(
+                repo = repo,
+                onBack = { page = null },
+                onOpenTerminal = { page = ProfilePage.Terminal.name },
+            )
+            ProfilePage.Terminal -> TerminalScreen(
                 repo = repo,
                 onBack = { page = null },
             )
@@ -289,6 +300,22 @@ fun ProfileScreen(
                             else -> "已启用 ${aiProviders.count { it.enabled }} / ${aiProviders.size}"
                         },
                         onClick = { page = ProfilePage.AiProviders.name },
+                    )
+                    RioluDivider()
+                    RioluNavRow(
+                        title = "Linux 环境",
+                        value = when (val envState = linuxEnvState) {
+                            is LinuxEnvState.Absent -> "未安装"
+                            is LinuxEnvState.Installing -> "安装中"
+                            is LinuxEnvState.Ready -> "已就绪"
+                            is LinuxEnvState.Failed -> "出错"
+                        },
+                        onClick = { page = ProfilePage.LinuxEnv.name },
+                    )
+                    RioluDivider()
+                    RioluNavRow(
+                        title = "终端",
+                        onClick = { page = ProfilePage.Terminal.name },
                     )
                     RioluDivider()
                     RioluNavRow(

@@ -1,0 +1,45 @@
+package com.riolu.vpn.linux
+
+import android.content.Context
+import java.io.File
+
+/**
+ * 隔离进程里真正跑命令的地方。
+ *
+ * 用 proot 把宿主当成 Linux 用户态：proot 自己躺在可执行的原生库目录里，
+ * 真正被执行的 rootfs 程序交给 loader 装载，绕开 Android 的 W^X 限制。
+ */
+internal class LinuxEnvHost(private val context: Context, private val store: LinuxEnvStore) {
+
+    /** proot 的可执行位置与 loader 的位置都在原生库目录里 */
+    private val nativeDir: String get() = context.applicationInfo.nativeLibraryDir
+
+    /**
+     * 组出 proot 的命令行与环境。
+     *
+     * [command] 是要在 rootfs 里执行的程序与参数。
+     */
+    fun buildCommand(command: List<String>): Pair<List<String>, Map<String, String>> {
+        val proot = File(nativeDir, "libproot.so").absolutePath
+        val argv = listOf(
+            proot,
+            "--rootfs=" + store.rootfsDir.absolutePath,
+            "--bind=/dev",
+            "--bind=/sys",
+            // 以 root 身份进入，用户态里权限判断才正常
+            "-0",
+            "-w", "/root",
+        ) + command
+        val env = mapOf(
+            // loader 决定 guest 程序怎么被装载起来
+            "PROOT_LOADER" to File(nativeDir, "libproot-loader.so").absolutePath,
+            "LD_LIBRARY_PATH" to store.libDir.absolutePath + ":" + nativeDir,
+            "PROOT_TMP_DIR" to store.tmpDir.absolutePath,
+            "HOME" to "/root",
+            "PATH" to "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "TERM" to "xterm-256color",
+            "LANG" to "C.UTF-8",
+        )
+        return argv to env
+    }
+}

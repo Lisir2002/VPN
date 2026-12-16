@@ -1,0 +1,44 @@
+package com.riolu.vpn.core.model
+
+import org.json.JSONObject
+
+/**
+ * 模型可以调用的一个工具的声明。
+ *
+ * 四种上游协议的函数调用字段各不相同，这里先给一份中立的声明，
+ * 由客户端按协议翻译成 tools、functionDeclarations 等结构。
+ */
+data class AiToolSpec(
+    val name: String,
+    val title: String,
+    val description: String,
+    val parameters: JSONObject,
+)
+
+/** 模型在一轮里请求的一次工具调用 */
+data class AiToolCall(
+    val id: String,
+    val name: String,
+    val arguments: String,
+)
+
+/** 一次工具调用的执行结果 */
+data class AiToolResult(
+    val callId: String,
+    val name: String,
+    val output: String,
+    val isError: Boolean = false,
+)
+
+/**
+ * 一轮请求的完整输入。
+ *
+ * 除了历史消息，还要带上可用的工具，以及上一轮模型请求的工具调用和这些调用的结果；
+ * 协议回填工具结果的位置差别很大，统一用这份结构描述。
+ */
+data class AiTurn(
+    val history: List<ChatMessage> = emptyList(),
+    val tools: List<AiToolSpec> = emptyList(),
+    val toolCalls: List<AiToolCall> = emptyList(),
+    val toolResults: List<AiToolResult> = emptyList(),
+)

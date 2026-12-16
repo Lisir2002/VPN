@@ -3,6 +3,9 @@ package com.riolu.vpn.net
 import com.riolu.vpn.core.model.AiEndpoints
 import com.riolu.vpn.core.model.AiProtocol
 import com.riolu.vpn.core.model.AiProvider
+import com.riolu.vpn.core.model.AiToolCall
+import com.riolu.vpn.core.model.AiToolSpec
+import com.riolu.vpn.core.model.AiTurn
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.log.RioluLogger
@@ -24,10 +27,11 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
-/** 一次流式对话里收到的增量：思考、正文、结束或错误 */
+/** 一次流式对话里收到的增量：思考、正文、工具调用、结束或错误 */
 sealed interface AiChatEvent {
     data class Thinking(val delta: String) : AiChatEvent
     data class Text(val delta: String) : AiChatEvent
+    data class ToolCall(val call: AiToolCall) : AiChatEvent
     data object Done : AiChatEvent
     data class Error(val message: String) : AiChatEvent
 }
@@ -40,6 +44,10 @@ sealed interface AiChatEvent {
  *   开启 Response API 时读 response.output_text.delta 与推理摘要增量；
  * - Anthropic 读 content_block_delta 里的 thinking_delta 与 text_delta；
  * - Gemini 走 streamGenerateContent?alt=sse，按 part.thought 区分思考与正文。
+ *
+ * 带工具的一轮会按协议把工具声明写进请求，并把模型请求的工具调用合并成完整调用：
+ * OpenAI 分片在 delta.tool_calls，Anthropic 在 content_block 的 input_json_delta，
+ * Response API 在 response.function_call_arguments.delta，Gemini 直接给完整参数。
  *
  * 思考通常来自模型自身能力：OpenAI 推理模型带 reasoning_effort，
  * Anthropic 与 Gemini 开启对应的思考参数，模型不支持时不带这些字段，避免直接 400。
@@ -63,9 +71,21 @@ object AiChatClient {
         provider: AiProvider,
         model: String,
         history: List<ChatMessage>,
+    ): Flow<AiChatEvent> = stream(provider, model, AiTurn(history = history))
+
+    /**
+     * 一轮带工具的对话。
+     *
+     * 工具调用在各协议里都是分片到达的，这里先合并成完整调用，
+     * 在流结束前一次性交给上层执行，避免上层处理到半截的参数。
+     */
+    fun stream(
+        provider: AiProvider,
+        model: String,
+        turn: AiTurn,
     ): Flow<AiChatEvent> = callbackFlow {
         val request = try {
-            buildRequest(provider, model, history)
+            buildRequest(provider, model, turn)
         } catch (error: Throwable) {
             trySend(AiChatEvent.Error(error.message ?: "无法构建请求"))
             close()
@@ -84,6 +104,7 @@ object AiChatClient {
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
                     var errorSent = false
+                    val calls = ToolCallCollector()
                     fun emit(event: AiChatEvent) {
                         if (event is AiChatEvent.Error) errorSent = true
                         trySend(event)
@@ -102,12 +123,14 @@ object AiChatClient {
                                     provider = provider,
                                     responseApi = provider.responseApi && provider.protocol == AiProtocol.OpenAi,
                                     body = source.readUtf8(),
+                                    calls = calls,
                                     emit = { event -> emit(event) },
                                 )
                             } else {
-                                consumeStream(provider, source) { event -> emit(event) }
+                                consumeStream(provider, source, calls) { event -> emit(event) }
                             }
                         }
+                        calls.drain().forEach { emit(AiChatEvent.ToolCall(it)) }
                         if (!errorSent) emit(AiChatEvent.Done)
                     } catch (error: Throwable) {
                         RioluLogger.w(TAG, "读取对话响应失败：${provider.name}（${provider.protocol.label}），${error.javaClass.simpleName}")
@@ -126,7 +149,7 @@ object AiChatClient {
     private fun buildRequest(
         provider: AiProvider,
         model: String,
-        history: List<ChatMessage>,
+        turn: AiTurn,
     ): Request {
         val url: String
         val body: JSONObject
@@ -134,15 +157,15 @@ object AiChatClient {
             AiProtocol.OpenAi -> {
                 url = AiEndpoints.endpoint(provider, model)
                 body = if (provider.responseApi) {
-                    buildResponsesBody(model, history)
+                    buildResponsesBody(model, turn)
                 } else {
-                    buildOpenAiBody(model, history)
+                    buildOpenAiBody(model, turn)
                 }
             }
 
             AiProtocol.Anthropic -> {
                 url = AiEndpoints.endpoint(provider, model)
-                body = buildAnthropicBody(model, history)
+                body = buildAnthropicBody(model, turn)
             }
 
             AiProtocol.Gemini -> {
@@ -150,7 +173,7 @@ object AiChatClient {
                     throw ChatRequestException("当前供应商开启了 Interactions API，首版对话还不支持这个接口，请在 AI 供应商设置里关闭后再试")
                 }
                 url = geminiStreamUrl(provider, model)
-                body = buildGeminiBody(model, history)
+                body = buildGeminiBody(model, turn)
             }
         }
         val builder = Request.Builder()
@@ -179,9 +202,13 @@ object AiChatClient {
         return merged
     }
 
-    private fun buildOpenAiBody(model: String, history: List<ChatMessage>): JSONObject {
+    /** 模型给的参数是字符串，解析失败时按空对象处理 */
+    private fun parseArguments(raw: String): JSONObject =
+        runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+
+    private fun buildOpenAiBody(model: String, turn: AiTurn): JSONObject {
         val messages = JSONArray()
-        history.forEach { message ->
+        turn.history.forEach { message ->
             val text = message.text.trim()
             if (text.isEmpty()) return@forEach
             messages.put(
@@ -191,17 +218,76 @@ object AiChatClient {
                 },
             )
         }
+        if (turn.toolCalls.isNotEmpty()) {
+            messages.put(
+                JSONObject().apply {
+                    put("role", "assistant")
+                    put("content", JSONObject.NULL)
+                    put(
+                        "tool_calls",
+                        JSONArray().apply {
+                            turn.toolCalls.forEach { call ->
+                                put(
+                                    JSONObject().apply {
+                                        put("id", call.id)
+                                        put("type", "function")
+                                        put(
+                                            "function",
+                                            JSONObject().apply {
+                                                put("name", call.name)
+                                                put("arguments", call.arguments.ifBlank { "{}" })
+                                            },
+                                        )
+                                    },
+                                )
+                            }
+                        },
+                    )
+                },
+            )
+            turn.toolResults.forEach { result ->
+                messages.put(
+                    JSONObject().apply {
+                        put("role", "tool")
+                        put("tool_call_id", result.callId)
+                        put("content", result.output)
+                    },
+                )
+            }
+        }
         return JSONObject().apply {
             put("model", model)
             put("stream", true)
             put("messages", messages)
+            if (turn.tools.isNotEmpty()) {
+                put(
+                    "tools",
+                    JSONArray().apply {
+                        turn.tools.forEach { spec ->
+                            put(
+                                JSONObject().apply {
+                                    put("type", "function")
+                                    put(
+                                        "function",
+                                        JSONObject().apply {
+                                            put("name", spec.name)
+                                            put("description", spec.description)
+                                            put("parameters", spec.parameters)
+                                        },
+                                    )
+                                },
+                            )
+                        }
+                    },
+                )
+            }
             if (isOpenAiReasoningModel(model)) put("reasoning_effort", "high")
         }
     }
 
-    private fun buildResponsesBody(model: String, history: List<ChatMessage>): JSONObject {
+    private fun buildResponsesBody(model: String, turn: AiTurn): JSONObject {
         val input = JSONArray()
-        history.forEach { message ->
+        turn.history.forEach { message ->
             val text = message.text.trim()
             if (text.isEmpty()) return@forEach
             val isUser = message.role == ChatRole.User
@@ -220,10 +306,46 @@ object AiChatClient {
                 },
             )
         }
+        turn.toolCalls.forEach { call ->
+            input.put(
+                JSONObject().apply {
+                    put("type", "function_call")
+                    put("call_id", call.id)
+                    put("name", call.name)
+                    put("arguments", call.arguments.ifBlank { "{}" })
+                },
+            )
+        }
+        turn.toolResults.forEach { result ->
+            input.put(
+                JSONObject().apply {
+                    put("type", "function_call_output")
+                    put("call_id", result.callId)
+                    put("output", result.output)
+                },
+            )
+        }
         return JSONObject().apply {
             put("model", model)
             put("stream", true)
             put("input", input)
+            if (turn.tools.isNotEmpty()) {
+                put(
+                    "tools",
+                    JSONArray().apply {
+                        turn.tools.forEach { spec ->
+                            put(
+                                JSONObject().apply {
+                                    put("type", "function")
+                                    put("name", spec.name)
+                                    put("description", spec.description)
+                                    put("parameters", spec.parameters)
+                                },
+                            )
+                        }
+                    },
+                )
+            }
             if (isOpenAiReasoningModel(model)) {
                 put(
                     "reasoning",
@@ -236,8 +358,8 @@ object AiChatClient {
         }
     }
 
-    private fun buildAnthropicBody(model: String, history: List<ChatMessage>): JSONObject {
-        val merged = mergeHistory(history).toMutableList()
+    private fun buildAnthropicBody(model: String, turn: AiTurn): JSONObject {
+        val merged = mergeHistory(turn.history).toMutableList()
         if (merged.isNotEmpty() && merged.first().first == ChatRole.Assistant) {
             merged.add(0, ChatRole.User to "继续")
         }
@@ -250,11 +372,66 @@ object AiChatClient {
                 },
             )
         }
+        if (turn.toolCalls.isNotEmpty()) {
+            messages.put(
+                JSONObject().apply {
+                    put("role", "assistant")
+                    put(
+                        "content",
+                        JSONArray().apply {
+                            turn.toolCalls.forEach { call ->
+                                put(
+                                    JSONObject().apply {
+                                        put("type", "tool_use")
+                                        put("id", call.id)
+                                        put("name", call.name)
+                                        put("input", parseArguments(call.arguments))
+                                    },
+                                )
+                            }
+                        },
+                    )
+                },
+            )
+            turn.toolResults.forEach { result ->
+                messages.put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put(
+                            "content",
+                            JSONArray().put(
+                                JSONObject().apply {
+                                    put("type", "tool_result")
+                                    put("tool_use_id", result.callId)
+                                    put("content", result.output)
+                                },
+                            ),
+                        )
+                    },
+                )
+            }
+        }
         return JSONObject().apply {
             put("model", model)
             put("max_tokens", 4096)
             put("stream", true)
             put("messages", messages)
+            if (turn.tools.isNotEmpty()) {
+                put(
+                    "tools",
+                    JSONArray().apply {
+                        turn.tools.forEach { spec ->
+                            put(
+                                JSONObject().apply {
+                                    put("name", spec.name)
+                                    put("description", spec.description)
+                                    put("input_schema", spec.parameters)
+                                },
+                            )
+                        }
+                    },
+                )
+            }
             if (supportsAnthropicThinking(model)) {
                 put(
                     "thinking",
@@ -267,9 +444,9 @@ object AiChatClient {
         }
     }
 
-    private fun buildGeminiBody(model: String, history: List<ChatMessage>): JSONObject {
+    private fun buildGeminiBody(model: String, turn: AiTurn): JSONObject {
         val contents = JSONArray()
-        mergeHistory(history).forEach { (role, text) ->
+        mergeHistory(turn.history).forEach { (role, text) ->
             contents.put(
                 JSONObject().apply {
                     put("role", if (role == ChatRole.User) "user" else "model")
@@ -277,8 +454,71 @@ object AiChatClient {
                 },
             )
         }
+        turn.toolCalls.forEach { call ->
+            contents.put(
+                JSONObject().apply {
+                    put("role", "model")
+                    put(
+                        "parts",
+                        JSONArray().put(
+                            JSONObject().apply {
+                                put(
+                                    "functionCall",
+                                    JSONObject().apply {
+                                        put("name", call.name)
+                                        put("args", parseArguments(call.arguments))
+                                    },
+                                )
+                            },
+                        ),
+                    )
+                },
+            )
+        }
+        turn.toolResults.forEach { result ->
+            contents.put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put(
+                        "parts",
+                        JSONArray().put(
+                            JSONObject().apply {
+                                put(
+                                    "functionResponse",
+                                    JSONObject().apply {
+                                        put("name", result.name)
+                                        put("response", JSONObject().put("result", result.output))
+                                    },
+                                )
+                            },
+                        ),
+                    )
+                },
+            )
+        }
         return JSONObject().apply {
             put("contents", contents)
+            if (turn.tools.isNotEmpty()) {
+                put(
+                    "tools",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "functionDeclarations",
+                            JSONArray().apply {
+                                turn.tools.forEach { spec ->
+                                    put(
+                                        JSONObject().apply {
+                                            put("name", spec.name)
+                                            put("description", spec.description)
+                                            put("parameters", spec.parameters)
+                                        },
+                                    )
+                                }
+                            },
+                        ),
+                    ),
+                )
+            }
             if (supportsGeminiThinking(model)) {
                 put(
                     "generationConfig",
@@ -309,11 +549,12 @@ object AiChatClient {
     private fun consumeStream(
         provider: AiProvider,
         source: BufferedSource,
+        calls: ToolCallCollector,
         emit: (AiChatEvent) -> Unit,
     ) {
         val responseApi = provider.protocol == AiProtocol.OpenAi && provider.responseApi
         readSse(source) { event, payload ->
-            handleSse(provider.protocol, responseApi, event, payload, emit)
+            handleSse(provider.protocol, responseApi, event, payload, calls, emit)
         }
     }
 
@@ -351,20 +592,29 @@ object AiChatClient {
         responseApi: Boolean,
         event: String?,
         payload: String,
+        calls: ToolCallCollector,
         emit: (AiChatEvent) -> Unit,
     ): Boolean {
         if (payload.trim() == "[DONE]") return true
         val root = runCatching { JSONObject(payload) }.getOrNull() ?: return false
         return when (protocol) {
             AiProtocol.OpenAi ->
-                if (responseApi) handleResponsesEvent(event, root, emit) else handleOpenAiChunk(root, emit)
+                if (responseApi) {
+                    handleResponsesEvent(event, root, calls, emit)
+                } else {
+                    handleOpenAiChunk(root, calls, emit)
+                }
 
-            AiProtocol.Anthropic -> handleAnthropicEvent(event, root, emit)
-            AiProtocol.Gemini -> handleGeminiChunk(root, emit)
+            AiProtocol.Anthropic -> handleAnthropicEvent(event, root, calls, emit)
+            AiProtocol.Gemini -> handleGeminiChunk(root, calls, emit)
         }
     }
 
-    private fun handleOpenAiChunk(root: JSONObject, emit: (AiChatEvent) -> Unit): Boolean {
+    private fun handleOpenAiChunk(
+        root: JSONObject,
+        calls: ToolCallCollector,
+        emit: (AiChatEvent) -> Unit,
+    ): Boolean {
         root.optJSONObject("error")?.let { error ->
             emit(AiChatEvent.Error(error.optString("message").trim().ifBlank { "上游返回错误" }))
             return true
@@ -377,12 +627,34 @@ object AiChatClient {
             if (reasoning.isNotEmpty()) emit(AiChatEvent.Thinking(reasoning))
             val text = deltaContent(delta)
             if (text.isNotEmpty()) emit(AiChatEvent.Text(text))
+            readOpenAiToolCalls(delta, calls)
         }
         val finish = if (choice.isNull("finish_reason")) "" else choice.optString("finish_reason")
         return finish.isNotBlank() && finish != "null"
     }
 
-    private fun handleResponsesEvent(event: String?, root: JSONObject, emit: (AiChatEvent) -> Unit): Boolean {
+    /** OpenAI 的工具调用分片：序号定位同一次调用，函数名与参数分别累加 */
+    private fun readOpenAiToolCalls(delta: JSONObject, calls: ToolCallCollector) {
+        val items = delta.optJSONArray("tool_calls") ?: return
+        for (index in 0 until items.length()) {
+            val item = items.optJSONObject(index) ?: continue
+            val key = "idx" + item.optInt("index", index)
+            val id = item.optString("id")
+            if (id.isNotEmpty()) calls.open(key, id)
+            val function = item.optJSONObject("function") ?: continue
+            val name = function.optString("name")
+            if (name.isNotEmpty()) calls.appendName(key, name)
+            val arguments = function.optString("arguments")
+            if (arguments.isNotEmpty()) calls.appendArgs(key, arguments)
+        }
+    }
+
+    private fun handleResponsesEvent(
+        event: String?,
+        root: JSONObject,
+        calls: ToolCallCollector,
+        emit: (AiChatEvent) -> Unit,
+    ): Boolean {
         val type = root.optString("type").ifBlank { event.orEmpty() }
         when (type) {
             "response.output_text.delta" -> {
@@ -396,6 +668,31 @@ object AiChatClient {
             -> {
                 val delta = root.optString("delta")
                 if (delta.isNotEmpty()) emit(AiChatEvent.Thinking(delta))
+            }
+
+            "response.output_item.added" -> {
+                val item = root.optJSONObject("item") ?: return false
+                if (item.optString("type") != "function_call") return false
+                val id = item.optString("id")
+                if (id.isNotEmpty()) calls.open(id, id)
+                val name = item.optString("name")
+                if (name.isNotEmpty()) calls.appendName(id, name)
+            }
+
+            "response.function_call_arguments.delta" -> {
+                val id = root.optString("item_id")
+                val delta = root.optString("delta")
+                if (id.isNotEmpty() && delta.isNotEmpty()) calls.appendArgs(id, delta)
+            }
+
+            "response.output_item.done" -> {
+                val item = root.optJSONObject("item") ?: return false
+                if (item.optString("type") != "function_call") return false
+                val id = item.optString("id")
+                val arguments = item.optString("arguments")
+                if (id.isNotEmpty() && arguments.isNotEmpty()) calls.setArgs(id, arguments)
+                val call = calls.take(id)
+                if (call != null) emit(AiChatEvent.ToolCall(call))
             }
 
             "response.completed" -> return true
@@ -416,7 +713,12 @@ object AiChatClient {
         return false
     }
 
-    private fun handleAnthropicEvent(event: String?, root: JSONObject, emit: (AiChatEvent) -> Unit): Boolean {
+    private fun handleAnthropicEvent(
+        event: String?,
+        root: JSONObject,
+        calls: ToolCallCollector,
+        emit: (AiChatEvent) -> Unit,
+    ): Boolean {
         val type = root.optString("type").ifBlank { event.orEmpty() }
         when (type) {
             "content_block_delta" -> {
@@ -431,22 +733,32 @@ object AiChatClient {
                         val text = delta.optString("text")
                         if (text.isNotEmpty()) emit(AiChatEvent.Text(text))
                     }
+
+                    "input_json_delta" -> {
+                        val key = "idx" + root.optInt("index", 0)
+                        val partial = delta.optString("partial_json")
+                        if (partial.isNotEmpty()) calls.appendArgs(key, partial)
+                    }
                 }
             }
 
             "content_block_start" -> {
                 val block = root.optJSONObject("content_block") ?: return false
                 when (block.optString("type")) {
-                    "thinking" -> {
-                        val text = block.optString("thinking")
-                        if (text.isNotEmpty()) emit(AiChatEvent.Thinking(text))
-                    }
-
-                    "text" -> {
-                        val text = block.optString("text")
-                        if (text.isNotEmpty()) emit(AiChatEvent.Text(text))
+                    "tool_use" -> {
+                        val key = "idx" + root.optInt("index", 0)
+                        val id = block.optString("id")
+                        if (id.isNotEmpty()) calls.open(key, id)
+                        val name = block.optString("name")
+                        if (name.isNotEmpty()) calls.appendName(key, name)
                     }
                 }
+            }
+
+            "content_block_stop" -> {
+                val key = "idx" + root.optInt("index", 0)
+                val call = calls.take(key)
+                if (call != null) emit(AiChatEvent.ToolCall(call))
             }
 
             "error" -> {
@@ -461,7 +773,11 @@ object AiChatClient {
         return false
     }
 
-    private fun handleGeminiChunk(root: JSONObject, emit: (AiChatEvent) -> Unit): Boolean {
+    private fun handleGeminiChunk(
+        root: JSONObject,
+        calls: ToolCallCollector,
+        emit: (AiChatEvent) -> Unit,
+    ): Boolean {
         root.optJSONObject("error")?.let { error ->
             emit(AiChatEvent.Error(error.optString("message").trim().ifBlank { "上游返回错误" }))
             return true
@@ -471,6 +787,19 @@ object AiChatClient {
         if (parts != null) {
             for (index in 0 until parts.length()) {
                 val part = parts.optJSONObject(index) ?: continue
+                val call = part.optJSONObject("functionCall")
+                if (call != null) {
+                    // Gemini 直接给完整参数，不需要分片合并
+                    val name = call.optString("name")
+                    val key = "gem" + index + "-" + name
+                    calls.open(key, key)
+                    calls.appendName(key, name)
+                    val args = call.optJSONObject("args")
+                    if (args != null) calls.setArgs(key, args.toString())
+                    val built = calls.take(key)
+                    if (built != null) emit(AiChatEvent.ToolCall(built))
+                    continue
+                }
                 val text = part.optString("text")
                 if (text.isEmpty()) continue
                 if (part.optBoolean("thought", false)) {
@@ -484,11 +813,12 @@ object AiChatClient {
         return finish.isNotBlank() && finish != "null"
     }
 
-    /** 上游没有按流式返回时，把整段 JSON 当成一次增量  读取 */
+    /** 上游没有按流式返回时，把整段 JSON 当成一次增量读取 */
     private fun consumeJson(
         provider: AiProvider,
         responseApi: Boolean,
         body: String,
+        calls: ToolCallCollector,
         emit: (AiChatEvent) -> Unit,
     ) {
         val root = runCatching { JSONObject(body) }.getOrNull()
@@ -533,6 +863,17 @@ object AiChatClient {
                                     }
                                 }
                             }
+
+                            "function_call" -> {
+                                val id = item.optString("call_id").ifBlank { item.optString("id") }
+                                val name = item.optString("name")
+                                if (id.isNotEmpty()) calls.open(id, id)
+                                if (name.isNotEmpty()) calls.appendName(id, name)
+                                val arguments = item.optString("arguments")
+                                if (arguments.isNotEmpty()) calls.setArgs(id, arguments)
+                                val call = calls.take(id)
+                                if (call != null) emit(AiChatEvent.ToolCall(call))
+                            }
                         }
                     }
                 }
@@ -543,6 +884,7 @@ object AiChatClient {
                     if (reasoning.isNotEmpty()) emit(AiChatEvent.Thinking(reasoning))
                     val text = deltaContent(message)
                     if (text.isNotEmpty()) emit(AiChatEvent.Text(text))
+                    readOpenAiToolCalls(message, calls)
                 }
             }
 
@@ -561,12 +903,23 @@ object AiChatClient {
                                 val text = block.optString("text")
                                 if (text.isNotEmpty()) emit(AiChatEvent.Text(text))
                             }
+
+                            "tool_use" -> {
+                                val id = block.optString("id")
+                                val name = block.optString("name")
+                                if (id.isNotEmpty()) calls.open(id, id)
+                                if (name.isNotEmpty()) calls.appendName(id, name)
+                                val input = block.optJSONObject("input")
+                                if (input != null) calls.setArgs(id, input.toString())
+                                val call = calls.take(id)
+                                if (call != null) emit(AiChatEvent.ToolCall(call))
+                            }
                         }
                     }
                 }
             }
 
-            AiProtocol.Gemini -> handleGeminiChunk(root, emit)
+            AiProtocol.Gemini -> handleGeminiChunk(root, calls, emit)
         }
     }
 
@@ -618,6 +971,72 @@ object AiChatClient {
     private fun supportsGeminiThinking(model: String): Boolean {
         val name = model.lowercase()
         return name.contains("2.5") || name.contains("gemini-3") || name.contains("thinking")
+    }
+
+    // —— 工具调用合并 ——
+
+    /**
+     * 合并一轮里模型请求的工具调用。
+     *
+     * 各协议的分片方式不同：OpenAI 按序号给片段，Anthropic 按内容块给增量 JSON，
+     * Response API 按条目 id 给增量，Gemini 直接给完整参数。
+     * 这里统一按 key 累积，最后一次性取出。
+     */
+    private class ToolCallCollector {
+
+        private val order = mutableListOf<String>()
+        private val items = mutableMapOf<String, MutableCall>()
+
+        private fun builder(key: String): MutableCall =
+            items.getOrPut(key) {
+                order += key
+                MutableCall()
+            }
+
+        fun open(key: String, id: String) {
+            val item = builder(key)
+            if (item.id.isEmpty()) item.id = id
+        }
+
+        fun appendName(key: String, name: String) {
+            val item = builder(key)
+            if (item.name.isEmpty()) item.name = name
+        }
+
+        fun appendArgs(key: String, delta: String) {
+            builder(key).args.append(delta)
+        }
+
+        fun setArgs(key: String, args: String) {
+            builder(key).args = StringBuilder(args)
+        }
+
+        /** 取出并移除某个 key 上的调用 */
+        fun take(key: String): AiToolCall? {
+            val call = build(key) ?: return null
+            order.remove(key)
+            items.remove(key)
+            return call
+        }
+
+        /** 把还没取走的调用按出现顺序交出去 */
+        fun drain(): List<AiToolCall> = order.mapNotNull { build(it) }
+
+        private fun build(key: String): AiToolCall? {
+            val item = items[key] ?: return null
+            if (item.name.isEmpty()) return null
+            return AiToolCall(
+                id = item.id.ifEmpty { "call_" + key },
+                name = item.name,
+                arguments = item.args.toString(),
+            )
+        }
+
+        private class MutableCall {
+            var id: String = ""
+            var name: String = ""
+            var args: StringBuilder = StringBuilder()
+        }
     }
 
     // —— 错误说明 ——

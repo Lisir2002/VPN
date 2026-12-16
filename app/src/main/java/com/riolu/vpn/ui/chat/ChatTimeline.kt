@@ -49,11 +49,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.riolu.vpn.core.model.ChatBlock
 import com.riolu.vpn.core.model.ChatMessage
+import com.riolu.vpn.core.model.ChatApproval
 import com.riolu.vpn.core.model.ChatOp
 import com.riolu.vpn.core.model.ChatOpKind
 import com.riolu.vpn.core.model.ChatOpState
 import com.riolu.vpn.core.model.ChatReplyKind
 import com.riolu.vpn.core.model.ChatThinking
+import com.riolu.vpn.ui.components.RioluButton
+import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluType
@@ -76,6 +79,7 @@ internal fun AssistantTimeline(
     message: ChatMessage,
     streaming: Boolean,
     toggles: SnapshotStateMap<String, Boolean>,
+    onDecision: (Boolean, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val blocks = message.blocks
@@ -104,6 +108,7 @@ internal fun AssistantTimeline(
                         numbering = numbering,
                         defaultExpanded = finalSegment.reply == null,
                         toggles = toggles,
+                        onDecision = onDecision,
                     )
                 }
             } else {
@@ -120,7 +125,7 @@ internal fun AssistantTimeline(
                         }
 
                         is ChatBlock.Operations -> TimelineRow(icon = RioluIcons.layers, isLast = isLast) {
-                            OpsCard(ops = block, toggles = toggles, nested = false)
+                            OpsCard(ops = block, toggles = toggles, nested = false, onDecision = onDecision)
                         }
                     }
                 }
@@ -207,6 +212,7 @@ private fun ProcessGroup(
     numbering: Map<String, Int>,
     defaultExpanded: Boolean,
     toggles: SnapshotStateMap<String, Boolean>,
+    onDecision: (Boolean, Boolean) -> Unit,
 ) {
     val t = LocalTokens.current
     val key = "process_" + blockId(blocks.first())
@@ -286,7 +292,7 @@ private fun ProcessGroup(
                             nested = true,
                         )
 
-                        is ChatBlock.Operations -> OpsCard(ops = block, toggles = toggles, nested = true)
+                        is ChatBlock.Operations -> OpsCard(ops = block, toggles = toggles, nested = true, onDecision = onDecision)
                     }
                 }
             }
@@ -541,6 +547,7 @@ private fun OpsCard(
     ops: ChatBlock.Operations,
     toggles: SnapshotStateMap<String, Boolean>,
     nested: Boolean,
+    onDecision: (Boolean, Boolean) -> Unit,
 ) {
     val t = LocalTokens.current
     val cardBackground = if (nested) t.bgBase else t.bgSurface
@@ -609,78 +616,137 @@ private fun OpsCard(
                     .padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                ops.items.forEach { item -> OpRow(item = item, background = rowBackground) }
+                ops.items.forEach { item ->
+                    OpRow(item = item, background = rowBackground, onDecision = onDecision)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun OpRow(item: ChatOp, background: Color) {
+private fun OpRow(
+    item: ChatOp,
+    background: Color,
+    onDecision: (Boolean, Boolean) -> Unit,
+) {
     val t = LocalTokens.current
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(background)
             .padding(horizontal = 10.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            imageVector = iconFor(item.kind),
-            contentDescription = null,
-            tint = t.textSecondary,
-            modifier = Modifier.size(15.dp),
-        )
-        Spacer(modifier = Modifier.width(7.dp))
-        Text(
-            text = item.kind.label,
-            style = RioluType.caption,
-            color = t.textTertiary,
-            maxLines = 1,
-            modifier = Modifier.width(28.dp),
-        )
-        Spacer(modifier = Modifier.width(4.dp))
-        Text(
-            text = item.name,
-            style = RioluType.captionLarge,
-            color = t.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        when (item.state) {
-            ChatOpState.Done -> Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = RioluIcons.check,
-                    contentDescription = null,
-                    tint = t.successColor,
-                    modifier = Modifier.size(12.dp),
-                )
-                Spacer(modifier = Modifier.width(3.dp))
-                Text(text = "已完成", style = RioluType.caption, color = t.successColor)
-            }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = iconFor(item.kind),
+                contentDescription = null,
+                tint = t.textSecondary,
+                modifier = Modifier.size(15.dp),
+            )
+            Spacer(modifier = Modifier.width(7.dp))
+            Text(
+                text = item.kind.label,
+                style = RioluType.caption,
+                color = t.textTertiary,
+                maxLines = 1,
+                modifier = Modifier.width(28.dp),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = item.name,
+                style = RioluType.captionLarge,
+                color = t.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            when (item.state) {
+                ChatOpState.Done -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = RioluIcons.check,
+                        contentDescription = null,
+                        tint = t.successColor,
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(text = "已完成", style = RioluType.caption, color = t.successColor)
+                }
 
-            ChatOpState.Running -> Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(10.dp),
-                    strokeWidth = 1.5.dp,
-                    color = t.textTertiary,
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(text = "执行中", style = RioluType.caption, color = t.textSecondary)
-            }
+                ChatOpState.Running -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(10.dp),
+                        strokeWidth = 1.5.dp,
+                        color = t.textTertiary,
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(text = "执行中", style = RioluType.caption, color = t.textSecondary)
+                }
 
-            ChatOpState.Failed -> Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = RioluIcons.warning,
-                    contentDescription = null,
-                    tint = t.dangerColor,
-                    modifier = Modifier.size(12.dp),
+                ChatOpState.Failed -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = RioluIcons.warning,
+                        contentDescription = null,
+                        tint = t.dangerColor,
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(text = "失败", style = RioluType.caption, color = t.dangerColor)
+                }
+            }
+        }
+        if (item.detail.isNotBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = item.detail,
+                style = RioluType.caption,
+                color = t.textSecondary,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (item.output.isNotBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = item.output,
+                style = RioluType.caption,
+                color = t.textTertiary,
+                maxLines = 6,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (item.approval == ChatApproval.Pending) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "这次调用需要你确认",
+                style = RioluType.caption,
+                color = t.textSecondary,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                RioluButton(
+                    text = "允许一次",
+                    onClick = { onDecision(true, false) },
+                    style = RioluButtonStyle.Primary,
+                    modifier = Modifier.weight(1f),
                 )
-                Spacer(modifier = Modifier.width(3.dp))
-                Text(text = "失败", style = RioluType.caption, color = t.dangerColor)
+                RioluButton(
+                    text = "本次会话允许",
+                    onClick = { onDecision(true, true) },
+                    style = RioluButtonStyle.Secondary,
+                    modifier = Modifier.weight(1f),
+                )
+                RioluButton(
+                    text = "拒绝",
+                    onClick = { onDecision(false, false) },
+                    style = RioluButtonStyle.Outline,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
     }
