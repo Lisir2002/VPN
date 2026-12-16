@@ -2,10 +2,12 @@ package com.riolu.vpn.data
 
 import com.riolu.vpn.core.agent.AgentTool
 import com.riolu.vpn.core.agent.AgentTools
+import com.riolu.vpn.core.agent.MemoryAudit
 import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.AiModel
 import com.riolu.vpn.core.model.AiTurn
 import com.riolu.vpn.core.model.ChatMessage
+import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AuthState
 import com.riolu.vpn.core.model.FlowRecord
@@ -33,10 +35,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.WebSocket
 
 /**
@@ -68,8 +73,14 @@ class Repository(
     /** 本地 Linux 环境：模型的命令在这里跑 */
     val linuxEnv: LinuxEnv = LinuxEnv(appContext)
 
+    /** 工具宿主：工具调用与后台记忆审计共用同一个实例，数据库访问统一串行 */
+    private val toolHost = AgentToolHost(linuxEnv)
+
     /** 模型可以调用的工具清单 */
-    val agentTools: List<AgentTool> = AgentTools.registry(AgentToolHost(linuxEnv))
+    val agentTools: List<AgentTool> = AgentTools.registry(toolHost)
+
+    /** 串行执行每轮记忆审计，保证多轮快速发送时写入顺序稳定 */
+    private val memoryAuditMutex = Mutex()
 
     /** 公共下载镜像是否开启：关闭后所有下载只直连官方源 */
     private val _downloadMirrorsEnabled = MutableStateFlow(DownloadMirrors.enabled)
@@ -256,6 +267,81 @@ class Repository(
         model: String,
         turn: AiTurn,
     ): Flow<AiChatEvent> = AiChatClient.stream(provider, model, turn)
+
+    /**
+     * 每轮对话完成后，后台让模型审计本轮内容并自动写入高价值记忆。
+     *
+     * 使用同一个供应商与模型单独发一次审计请求，不阻塞界面回复；
+     * 失败只写日志，不影响正常聊天，也不会向对话里插入工具卡片。
+     */
+    fun scheduleMemoryAudit(
+        provider: AiProvider,
+        model: String,
+        userText: String,
+        assistantText: String,
+        recentContext: String = "",
+    ) {
+        if (userText.isBlank() && assistantText.isBlank()) return
+        scope.launch(Dispatchers.IO) {
+            memoryAuditMutex.withLock {
+                runMemoryAudit(provider, model, userText, assistantText, recentContext)
+            }
+        }
+    }
+
+    private suspend fun runMemoryAudit(
+        provider: AiProvider,
+        model: String,
+        userText: String,
+        assistantText: String,
+        recentContext: String,
+    ) {
+        if (!linuxEnv.isReady()) {
+            RioluLogger.i("MemoryAudit", "跳过自动记忆审计：本地 Linux 环境尚未安装")
+            return
+        }
+        val prompt = MemoryAudit.buildPrompt(recentContext, userText, assistantText)
+        val turn = AiTurn(
+            history = listOf(
+                ChatMessage(
+                    id = "__memory_audit__",
+                    role = ChatRole.User,
+                    createdAt = System.currentTimeMillis(),
+                    text = prompt,
+                ),
+            ),
+        )
+        val reply = StringBuilder()
+        var failure: String? = null
+        try {
+            streamAiChat(provider, model, turn).collect { event ->
+                when (event) {
+                    is AiChatEvent.Text -> reply.append(event.delta)
+                    is AiChatEvent.Error -> failure = event.message
+                    else -> Unit
+                }
+            }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            failure = error.message ?: "记忆审计请求异常"
+        }
+        if (failure != null) {
+            RioluLogger.w("MemoryAudit", "记忆审计请求失败：" + failure.take(200))
+            return
+        }
+        val drafts = MemoryAudit.parseResponse(reply.toString())
+        if (drafts.isEmpty()) {
+            RioluLogger.i("MemoryAudit", "本轮没有高价值记忆，跳过写入")
+            return
+        }
+        val outcome = toolHost.memoryStoreBatch(drafts)
+        if (outcome.isError) {
+            RioluLogger.w("MemoryAudit", "自动记忆写入失败：" + outcome.output.take(300))
+        } else {
+            RioluLogger.i("MemoryAudit", outcome.output + "（本轮审计出 ${drafts.size} 条）")
+        }
+    }
 
     // —— UI 反馈 ——
     fun postNotice(text: String) {

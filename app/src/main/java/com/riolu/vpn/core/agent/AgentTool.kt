@@ -67,6 +67,9 @@ interface ToolHost {
         minScore: Double,
     ): ToolOutcome
 
+    /** 一次数据库会话内批量写入记忆审计结果，自动去重合并 */
+    suspend fun memoryStoreBatch(drafts: List<MemoryDraft>): ToolOutcome
+
     /** 用内置搜索引擎检索网页 */
     suspend fun webSearch(query: String, engine: String, limit: Int): ToolOutcome
 }
@@ -250,7 +253,7 @@ object AgentTools {
             name = "memory",
             title = "容器记忆库",
             description = "连接容器内的 PostgreSQL 向量数据库，保存和检索跨对话的长期记忆。" +
-                "遇到用户偏好、重要事实、任务结论时用 store 写入（相似内容会自动去重合并）；" +
+                "每轮对话结束后系统会自动审计并写入高价值信息；用户明确要求立刻记住时也可以主动 store（相似内容会自动去重合并）；" +
                 "开始新任务或需要回忆以前内容时用 search 做语义 + 关键词混合检索；" +
                 "recent 查看最近记忆，status 查看记忆数量，delete 按 id 删除。",
             parameters = JSONObject()

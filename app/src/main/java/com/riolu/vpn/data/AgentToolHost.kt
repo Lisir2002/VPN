@@ -1,5 +1,6 @@
 package com.riolu.vpn.data
 
+import com.riolu.vpn.core.agent.MemoryDraft
 import com.riolu.vpn.core.agent.MemoryRanking
 import com.riolu.vpn.core.agent.MemoryRecord
 import com.riolu.vpn.core.agent.MemoryVector
@@ -11,6 +12,8 @@ import com.riolu.vpn.core.agent.WebSearchParser
 import com.riolu.vpn.linux.ContainerProvision
 import com.riolu.vpn.linux.LinuxEnv
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.HttpUrl
@@ -34,6 +37,9 @@ import java.util.concurrent.TimeUnit
  * 并且只允许访问公网地址，重定向也逐跳重新校验。
  */
 class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
+
+    /** 记忆库每次操作都会启停 PostgreSQL，串行执行避免并发读写互相打断 */
+    private val memoryDbMutex = Mutex()
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -356,42 +362,7 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
                 val vec = MemoryVector.literal(text)
                 val hash = MemoryRanking.contentHash(text)
                 val imp = String.format(Locale.US, "%.3f", storedImportance)
-                // 一次 SQL 完成去重：同指纹或高相似度记忆合并强化，否则插入新记录
-                sql = """
-                    WITH candidate AS (
-                      SELECT id, sim FROM (
-                        (SELECT id, (1 - (embedding <=> '$vec'::vector))::float8 AS sim
-                           FROM riolu_memories WHERE active
-                          ORDER BY embedding <=> '$vec'::vector LIMIT 3)
-                        UNION
-                        (SELECT id, 1.0::float8 AS sim FROM riolu_memories
-                          WHERE active AND content_hash = '$hash' LIMIT 1)
-                      ) c LIMIT 4
-                    ),
-                    updated AS (
-                      UPDATE riolu_memories m
-                         SET content = CASE WHEN char_length($lit) > char_length(m.content) THEN $lit ELSE m.content END,
-                             embedding = CASE WHEN char_length($lit) > char_length(m.content) THEN '$vec'::vector ELSE m.embedding END,
-                             content_hash = CASE WHEN char_length($lit) > char_length(m.content) THEN '$hash' ELSE m.content_hash END,
-                             kind = CASE WHEN char_length($lit) > char_length(m.content) THEN '$storedKind' ELSE m.kind END,
-                             importance = LEAST(1.0, GREATEST(m.importance, $imp) + 0.05),
-                             access_count = m.access_count + 1,
-                             last_accessed = now(),
-                             updated_at = now()
-                        FROM candidate c
-                       WHERE m.id = c.id AND (m.content_hash = '$hash' OR c.sim >= 0.94)
-                    RETURNING m.id
-                    ),
-                    inserted AS (
-                      INSERT INTO riolu_memories(content, embedding, kind, importance, content_hash)
-                      SELECT $lit, '$vec'::vector, '$storedKind', $imp, '$hash'
-                       WHERE NOT EXISTS (SELECT 1 FROM updated)
-                    RETURNING id
-                    )
-                    SELECT id || E'\t' || 'merged' AS info FROM updated
-                    UNION ALL
-                    SELECT id || E'\t' || 'inserted' AS info FROM inserted;
-                """.trimIndent()
+                sql = buildStoreSql(text, storedKind, storedImportance)
             }
 
             "search" -> {
@@ -426,7 +397,9 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
 
             else -> return ToolOutcome("不支持的 action：" + action + "，可用 store / search / recent / status / delete", true)
         }
-        val result = linux.runUnprivileged(ContainerProvision.queryScript(sql, tupleOnly), 60_000L)
+        val result = memoryDbMutex.withLock {
+            linux.runUnprivileged(ContainerProvision.queryScript(sql, tupleOnly), 60_000L)
+        }
         if (result.exitCode != 0) {
             val detail = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
             return ToolOutcome("记忆库操作失败：" + detail.take(1200), true)
@@ -504,6 +477,81 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
                 ToolOutcome("最近 ${rows.size} 条记忆：\n" + text.take(outputLimit))
             }
         }
+    }
+
+    override suspend fun memoryStoreBatch(drafts: List<MemoryDraft>): ToolOutcome {
+        if (!linux.isReady()) {
+            return ToolOutcome("本地 Linux 环境还没装好，暂时无法写入记忆。", true)
+        }
+        if (!linux.ensureProvisioned()) {
+            return ToolOutcome(
+                "容器记忆库还没准备好：" + (linux.provisionError() ?: "PostgreSQL 初始化未完成。"),
+                true,
+            )
+        }
+        val statements = drafts.take(20).mapNotNull { draft ->
+            val text = MemoryRanking.normalizeContent(draft.content)
+            if (text.isEmpty() || text.length > 4000) return@mapNotNull null
+            val kind = MemoryRanking.normalizeKind(draft.kind, text)
+            val importance = draft.importance.coerceIn(0.1, 1.0)
+            buildStoreSql(text, kind, importance)
+        }
+        if (statements.isEmpty()) return ToolOutcome("没有需要写入的有效记忆。", true)
+        val batchSql = statements.joinToString("\n")
+        val result = memoryDbMutex.withLock {
+            linux.runUnprivileged(ContainerProvision.queryScript(batchSql, true), 90_000L)
+        }
+        if (result.exitCode != 0) {
+            val detail = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+            return ToolOutcome("写入记忆失败：" + detail.take(1200), true)
+        }
+        val rows = result.output.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val inserted = rows.count { it.substringAfterLast('\t') == "inserted" }
+        val merged = rows.count { it.substringAfterLast('\t') == "merged" }
+        return ToolOutcome("自动记忆写入完成：新增 $inserted 条，合并强化 $merged 条。")
+    }
+
+    /** 单条记忆写入 SQL：同指纹或高相似度记忆合并强化，否则插入新记录 */
+    private fun buildStoreSql(text: String, kind: String, importance: Double): String {
+        val lit = sqlLiteral(text)
+        val vec = MemoryVector.literal(text)
+        val hash = MemoryRanking.contentHash(text)
+        val imp = String.format(Locale.US, "%.3f", importance.coerceIn(0.1, 1.0))
+        return """
+            WITH candidate AS (
+              SELECT id, sim FROM (
+                (SELECT id, (1 - (embedding <=> '$vec'::vector))::float8 AS sim
+                   FROM riolu_memories WHERE active
+                  ORDER BY embedding <=> '$vec'::vector LIMIT 3)
+                UNION
+                (SELECT id, 1.0::float8 AS sim FROM riolu_memories
+                  WHERE active AND content_hash = '$hash' LIMIT 1)
+              ) c LIMIT 4
+            ),
+            updated AS (
+              UPDATE riolu_memories m
+                 SET content = CASE WHEN char_length($lit) > char_length(m.content) THEN $lit ELSE m.content END,
+                     embedding = CASE WHEN char_length($lit) > char_length(m.content) THEN '$vec'::vector ELSE m.embedding END,
+                     content_hash = CASE WHEN char_length($lit) > char_length(m.content) THEN '$hash' ELSE m.content_hash END,
+                     kind = CASE WHEN char_length($lit) > char_length(m.content) THEN '$kind' ELSE m.kind END,
+                     importance = LEAST(1.0, GREATEST(m.importance, $imp) + 0.05),
+                     access_count = m.access_count + 1,
+                     last_accessed = now(),
+                     updated_at = now()
+                FROM candidate c
+               WHERE m.id = c.id AND (m.content_hash = '$hash' OR c.sim >= 0.94)
+            RETURNING m.id
+            ),
+            inserted AS (
+              INSERT INTO riolu_memories(content, embedding, kind, importance, content_hash)
+              SELECT $lit, '$vec'::vector, '$kind', $imp, '$hash'
+               WHERE NOT EXISTS (SELECT 1 FROM updated)
+            RETURNING id
+            )
+            SELECT id || E'\t' || 'merged' AS info FROM updated
+            UNION ALL
+            SELECT id || E'\t' || 'inserted' AS info FROM inserted;
+        """.trimIndent()
     }
 
     override suspend fun webSearch(query: String, engine: String, limit: Int): ToolOutcome {

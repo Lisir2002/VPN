@@ -96,7 +96,7 @@ SQL
               /usr/bin/pg_ctl -D "${'$'}PGDATA" -m fast -w stop >/dev/null 2>&1 || true
             }
             trap cleanup EXIT
-            PGOPTIONS='-c hnsw.ef_search=80' /usr/bin/psql -h /tmp -p $PGPORT -U postgres -d $DATABASE -v ON_ERROR_STOP=1 $flags ${shellQuote(sql)}
+            PGOPTIONS='-c hnsw.ef_search=80' /usr/bin/psql -h /tmp -p $PGPORT -U postgres -d $DATABASE -v ON_ERROR_STOP=1 $flags -c ${shellQuote(sql)}
         """.trimIndent()
     }
 

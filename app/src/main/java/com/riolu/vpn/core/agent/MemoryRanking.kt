@@ -73,7 +73,15 @@ object MemoryRanking {
 
     fun normalizeKind(kind: String, content: String = ""): String {
         val cleaned = kind.trim().lowercase(Locale.ROOT)
-        if (cleaned in ALLOWED_KINDS) return cleaned
+        val mapped = when (cleaned) {
+            "preference", "偏好", "喜好", "习惯" -> "preference"
+            "task", "任务", "待办", "目标" -> "task"
+            "conclusion", "结论", "决定", "方案" -> "conclusion"
+            "general", "其他", "其它" -> "general"
+            "fact", "事实", "info", "information" -> "fact"
+            else -> cleaned
+        }
+        if (mapped in ALLOWED_KINDS) return mapped
         if (cleaned.isNotEmpty()) return "fact"
         val lower = content.lowercase(Locale.ROOT)
         return when {

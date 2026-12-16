@@ -77,6 +77,8 @@ class ChatViewModel(
     private var liveMessageId: String? = null
     private var liveCreatedAt = 0L
     private var liveModel = ""
+    private var liveProvider: AiProvider? = null
+    private var liveUserMessageId: String? = null
     private val liveBlocks = mutableListOf<ChatBlock>()
     private var currentSegmentId: String? = null
     private var liveThinking: StringBuilder? = null
@@ -139,6 +141,8 @@ class ChatViewModel(
         val history = autoCompressHistory(rawHistory)
 
         liveMessageId = assistantId
+        liveUserMessageId = userMessage.id
+        liveProvider = active.provider
         liveCreatedAt = now
         liveModel = active.model
         liveBlocks.clear()
@@ -649,6 +653,24 @@ class ChatViewModel(
             )
             if (!builtIn) {
                 repo.saveConversationMessages(conversationId, messages)
+                if (!stopped && finalFailure == null) {
+                    val assistant = messages.firstOrNull { it.id == id }
+                    val assistantText = assistant?.finalReplyText()?.trim().orEmpty().ifBlank {
+                        assistant?.let { fallbackReplyContext(it) }.orEmpty()
+                    }
+                    val userId = liveUserMessageId
+                    val userText = messages.firstOrNull { it.id == userId }?.text.orEmpty()
+                    val provider = liveProvider
+                    if (provider != null && userText.isNotBlank() && assistantText.isNotBlank()) {
+                        repo.scheduleMemoryAudit(
+                            provider = provider,
+                            model = liveModel,
+                            userText = userText,
+                            assistantText = assistantText,
+                            recentContext = buildMemoryAuditContext(messages, userId),
+                        )
+                    }
+                }
             }
         } else {
             _uiState.value = _uiState.value.copy(
@@ -657,6 +679,8 @@ class ChatViewModel(
             )
         }
         liveMessageId = null
+        liveUserMessageId = null
+        liveProvider = null
         currentSegmentId = null
         liveThinking = null
         liveReply = null
@@ -709,6 +733,20 @@ class ChatViewModel(
             }
         }
         return history
+    }
+
+    /** 给记忆审计提供最近几轮对话的简短上下文，帮助理解代词和前后文 */
+    private fun buildMemoryAuditContext(messages: List<ChatMessage>, currentUserId: String?): String {
+        val cut = messages.indexOfFirst { it.id == currentUserId }.let { if (it < 0) messages.size else it }
+        val lines = messages.subList(0, cut)
+            .filter { it.role == ChatRole.User || it.finalReplyText().isNotBlank() }
+            .takeLast(4)
+            .map { message ->
+                val body = if (message.role == ChatRole.User) message.text else message.finalReplyText()
+                val label = if (message.role == ChatRole.User) "用户：" else "助手："
+                label + body.replace(Regex("\\s+"), " ").trim().take(350)
+            }
+        return lines.joinToString("\n").take(1400)
     }
 
     companion object {
