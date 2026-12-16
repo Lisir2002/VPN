@@ -24,6 +24,18 @@ object ContainerFiles {
     /** 编辑工具一次读取并替换的最大文件字节数，避免命令输出超过捕获上限 */
     const val EDIT_MAX_BYTES = 32 * 1024
 
+    /** apply_patch 单个文件的最大字节数，避免整文件读回占用过多内存 */
+    const val PATCH_MAX_BYTES = 128 * 1024
+
+    /** 文件搜索与列目录一次最多扫描的候选条目数 */
+    const val SCAN_CANDIDATE_LIMIT = 5000
+
+    /** 下载工具单个文件的字节上限 */
+    const val DOWNLOAD_MAX_BYTES = 50L * 1024 * 1024
+
+    /** 导出工具单个文件的字节上限 */
+    const val EXPORT_MAX_BYTES = 4 * 1024 * 1024
+
     data class EditResult(val content: String?, val count: Int, val error: String? = null)
 
     /** 只读场景：允许读取沙箱内的系统文件，相对路径仍然限定在 /root */
@@ -162,5 +174,104 @@ object ContainerFiles {
         val copy = if (recursive) "/bin/cp -a -- $src $dst 2>&1" else "/bin/cp -- $src $dst 2>&1"
         return "if [ ! -e $src ] && [ ! -L $src ]; then echo ${quote("源路径不存在：" + source)}; exit 1; fi; " +
             "/bin/mkdir -p -- ${quote(parentPath(destination))} 2>&1 && $copy"
+    }
+
+    /** 读取指定行范围：先打印总行数标记，再输出该范围内容 */
+    fun readRangeCommand(path: String, startLine: Int, endLine: Int): String {
+        val q = quote(path)
+        val missing = quote("文件不存在：" + path)
+        val notFile = quote("不是普通文件：" + path)
+        val binary = quote("这是二进制文件，read_file 只读取文本；请用 shell 或其他工具处理。")
+        val start = startLine.coerceAtLeast(1)
+        val end = endLine.coerceAtLeast(start)
+        return "if [ ! -e $q ]; then echo $missing; exit 2; fi; " +
+            "if [ ! -f $q ]; then echo $notFile; exit 2; fi; " +
+            "if /usr/bin/od -An -tx1 -N 4096 $q 2>/dev/null | /bin/grep -q ' 00'; then echo $binary; exit 3; fi; " +
+            "total=\$(/usr/bin/awk 'END{print NR+0}' $q 2>/dev/null); " +
+            "printf '__RIOLU_TOTAL__%s\\n' \"\$total\"; " +
+            "/bin/sed -n '${start},${end}p' -- $q 2>&1"
+    }
+
+    /** 导出文件时从容器读取内容，限制大小后以 base64 输出 */
+    fun exportReadCommand(path: String): String = limitedBase64ReadCommand(
+        path = path,
+        maxBytes = EXPORT_MAX_BYTES,
+        tooLargeText = "文件过大（超过 " + EXPORT_MAX_BYTES + " 字节），export_file 单次最多导出 4MB。",
+    )
+
+    /** 读取 apply_patch 需要修改的文件，限制大小并做 UTF-8 与二进制检查 */
+    fun patchReadCommand(path: String): String = limitedBase64ReadCommand(
+        path = path,
+        maxBytes = PATCH_MAX_BYTES,
+        tooLargeText = "文件过大（超过 " + PATCH_MAX_BYTES + " 字节），apply_patch 只适合中小型文本文件，请拆分或用 edit_file/shell 处理。",
+    )
+
+    private fun limitedBase64ReadCommand(path: String, maxBytes: Int, tooLargeText: String): String {
+        val q = quote(path)
+        val missing = quote("文件不存在：" + path)
+        val notFile = quote("不是普通文件：" + path)
+        val tooLarge = quote(tooLargeText)
+        return "if [ ! -e $q ]; then echo $missing; exit 2; fi; " +
+            "if [ ! -f $q ]; then echo $notFile; exit 2; fi; " +
+            "size=\$(/usr/bin/wc -c < $q 2>/dev/null || echo 0); " +
+            "if [ \"\$size\" -gt $maxBytes ]; then echo $tooLarge; exit 3; fi; " +
+            "/bin/base64 -- $q 2>&1"
+    }
+
+    /** 查找文件或目录并批量输出 stat 信息，供 find_files 与递归列目录使用 */
+    fun findStatCommand(root: String, maxDepth: Int, type: String, includeHidden: Boolean): String {
+        val depth = maxDepth.coerceIn(1, 30)
+        val prunes = buildList {
+            add("-name .git")
+            add("-name node_modules")
+            if (!includeHidden) add("-name '.*'")
+        }.joinToString(" -o ")
+        val typeFilter = when (type) {
+            "file" -> "-type f "
+            "dir" -> "-type d "
+            else -> ""
+        }
+        return "/usr/bin/find ${quote(root)} -mindepth 1 -maxdepth $depth " +
+            "\\( $prunes \\) -prune -o ${typeFilter}-exec /bin/stat -c '%Y|%F|%s|%a|%n' {} + 2>/dev/null | " +
+            "/usr/bin/head -n ${SCAN_CANDIDATE_LIMIT + 1}"
+    }
+
+    /** 列出候选普通文件路径，供内容搜索先筛选再用 grep 批量查 */
+    fun findFilesCommand(root: String, maxDepth: Int, includeHidden: Boolean): String {
+        val depth = maxDepth.coerceIn(1, 30)
+        val prunes = buildList {
+            add("-name .git")
+            add("-name node_modules")
+            if (!includeHidden) add("-name '.*'")
+        }.joinToString(" -o ")
+        return "/usr/bin/find ${quote(root)} -mindepth 1 -maxdepth $depth " +
+            "\\( $prunes \\) -prune -o -type f -print 2>/dev/null | " +
+            "/usr/bin/head -n ${SCAN_CANDIDATE_LIMIT + 1}"
+    }
+
+    /** 单文件 stat，输出类型、大小、修改时间、权限和链接目标 */
+    fun statCommand(path: String): String {
+        val q = quote(path)
+        val missing = quote("路径不存在：" + path)
+        return "if [ ! -e $q ] && [ ! -L $q ]; then echo $missing; exit 2; fi; " +
+            "/bin/stat -c '%F|%s|%Y|%a|%N' -- $q 2>&1"
+    }
+
+    /** 修改权限命令；mode 已经过白名单校验 */
+    fun chmodCommand(path: String, mode: String, recursive: Boolean): String {
+        val q = quote(path)
+        val missing = quote("路径不存在：" + path)
+        val flag = if (recursive) "-R " else ""
+        return "if [ ! -e $q ] && [ ! -L $q ]; then echo $missing; exit 2; fi; " +
+            "/bin/chmod $flag-- ${quote(mode)} $q 2>&1"
+    }
+
+    /** 校验 chmod 模式：只允许三位或四位八进制，或常见符号模式如 u+x、+x、go-w */
+    fun isValidChmodMode(mode: String): Boolean {
+        if (mode.any { it == '\n' || it == '\r' || it == '\u0000' }) return false
+        val value = mode.trim()
+        if (value.isEmpty()) return false
+        if (Regex("^[0-7]{3,4}$").matches(value)) return true
+        return Regex("^[ugoa]*[+=-][rwxXst]+(,[ugoa]*[+=-][rwxXt]+)*$").matches(value)
     }
 }

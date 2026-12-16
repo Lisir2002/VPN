@@ -77,7 +77,7 @@ class Repository(
     val searchProviders = SearchProviderStore(appContext)
 
     /** 工具宿主：工具调用与后台记忆审计共用同一个实例，数据库访问统一串行 */
-    private val toolHost = AgentToolHost(linuxEnv, searchProviders)
+    private val toolHost = AgentToolHost(linuxEnv, searchProviders, appContext)
 
     /** 模型可以调用的工具清单 */
     val agentTools: List<AgentTool> = AgentTools.registry(toolHost)

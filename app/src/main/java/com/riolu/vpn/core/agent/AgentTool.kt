@@ -39,8 +39,8 @@ interface ToolHost {
     /** 在 Linux 环境里跑一条命令 */
     suspend fun runShell(command: String): ToolOutcome
 
-    /** 在容器内读取文件：相对路径限定在 /root，也允许读取沙箱系统绝对路径 */
-    suspend fun readFile(path: String): ToolOutcome
+    /** 在容器内读取文件：相对路径限定在 /root，也允许读取沙箱系统绝对路径；按行分页 */
+    suspend fun readFile(path: String, offset: Int = 1, limit: Int = 200): ToolOutcome
 
     /** 在容器内写入工作目录里的文件；append 为真时追加而不是覆盖 */
     suspend fun writeFile(path: String, content: String, append: Boolean = false): ToolOutcome
@@ -48,8 +48,8 @@ interface ToolHost {
     /** 在容器内对文本文件做精确替换编辑 */
     suspend fun editFile(path: String, oldText: String, newText: String, replaceAll: Boolean = false): ToolOutcome
 
-    /** 在容器内列出目录内容 */
-    suspend fun listDir(path: String): ToolOutcome
+    /** 在容器内列出目录内容；recursive 为真时按深度递归并限制条数 */
+    suspend fun listDir(path: String, recursive: Boolean = false, maxDepth: Int = 1, limit: Int = 200): ToolOutcome
 
     /** 在容器内创建目录（可一次创建多级） */
     suspend fun makeDir(path: String): ToolOutcome
@@ -62,6 +62,42 @@ interface ToolHost {
 
     /** 在容器内删除文件或目录 */
     suspend fun deletePath(path: String, recursive: Boolean): ToolOutcome
+
+    /** 在容器内按关键字或正则搜索文件内容 */
+    suspend fun searchFiles(
+        pattern: String,
+        path: String,
+        glob: String,
+        regex: Boolean,
+        ignoreCase: Boolean,
+        includeHidden: Boolean,
+        maxResults: Int,
+    ): ToolOutcome
+
+    /** 在容器内按 glob 查找文件或目录，按修改时间从新到旧返回 */
+    suspend fun findFiles(
+        pattern: String,
+        path: String,
+        type: String,
+        maxDepth: Int,
+        includeHidden: Boolean,
+        maxResults: Int,
+    ): ToolOutcome
+
+    /** 在容器内查看路径类型、大小、权限、修改时间与软链接目标 */
+    suspend fun statPath(path: String): ToolOutcome
+
+    /** 在容器内解析并应用多文件补丁 */
+    suspend fun applyPatch(patch: String): ToolOutcome
+
+    /** 在容器内修改文件或目录权限 */
+    suspend fun chmodPath(path: String, mode: String, recursive: Boolean = false): ToolOutcome
+
+    /** 在容器内下载 URL 到工作目录文件 */
+    suspend fun downloadFile(url: String, path: String, overwrite: Boolean = false): ToolOutcome
+
+    /** 把容器工作目录里的文件导出到手机系统下载目录 */
+    suspend fun exportFile(path: String, name: String = ""): ToolOutcome
 
     /** 在容器内发一次 HTTP 请求 */
     suspend fun httpRequest(
@@ -115,8 +151,8 @@ interface ToolHost {
  *
  * 所有涉及容器资源的操作（文件、命令、网络请求、软件包、记忆库、网页搜索）
  * 都在本地 Linux 容器内执行，不落到应用宿主侧。
- * 跑命令、写文件、编辑文件、创建/复制/移动/删除路径、发请求、安装软件包和执行破坏性记忆操作前必须让用户点头；
- * 查看工具列表、读取文件、列出目录、搜索软件包、回忆记忆和网页搜索不改动状态，直接执行。
+ * 跑命令、写文件、编辑/补丁修改、创建/复制/移动/删除路径、改权限、下载/导出、发请求、安装软件包和破坏性记忆操作前必须让用户点头；
+ * 查看工具列表、读取文件、列出目录、内容/文件名搜索、路径信息、搜索软件包、回忆记忆和网页搜索不改动状态，直接执行。
  */
 object AgentTools {
 
@@ -126,11 +162,18 @@ object AgentTools {
         readFile(host),
         writeFile(host),
         editFile(host),
+        applyPatch(host),
         listDir(host),
         makeDir(host),
         copyPath(host),
         movePath(host),
         deletePath(host),
+        searchFiles(host),
+        findFiles(host),
+        statPath(host),
+        chmodPath(host),
+        downloadFile(host),
+        exportFile(host),
         http(host),
         apkTool(host),
         memory(host),
@@ -176,21 +219,40 @@ object AgentTools {
         spec = AiToolSpec(
             name = "read_file",
             title = "读取文件",
-            description = "在容器内读取一个文本文件并返回文件内容。工作目录内的文件传相对路径（如 note.txt，对应容器 /root/note.txt）；" +
-                "沙箱系统文件传容器内绝对路径（如 /etc/os-release、/proc/cpuinfo、/proc/meminfo）。",
+            description = "在容器内按行分页读取文本文件，返回带行号的内容、总行数和下一次读取的 offset。" +
+                "工作目录内的文件传相对路径（如 note.txt，对应容器 /root/note.txt）；" +
+                "沙箱系统文件传容器内绝对路径（如 /etc/os-release、/proc/cpuinfo）。" +
+                "长文件不要一次读完：先读前 200 行，再按返回的提示用 offset 继续；二进制文件会被拒绝。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
                     "properties",
-                    JSONObject().put(
-                        "path",
-                        JSONObject().put("type", "string")
-                            .put("description", "工作目录内的相对路径，或沙箱内的绝对路径"),
-                    ),
+                    JSONObject()
+                        .put(
+                            "path",
+                            JSONObject().put("type", "string")
+                                .put("description", "工作目录内的相对路径，或沙箱内的绝对路径"),
+                        )
+                        .put(
+                            "offset",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，从第几行开始读取（从 1 开始计数），默认 1"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，本次最多读取多少行，默认 200，范围 1-500"),
+                        ),
                 )
                 .put("required", JSONArray().put("path")),
         ),
-        run = { args -> host.readFile(args.optString("path")) },
+        run = { args ->
+            host.readFile(
+                path = args.optString("path"),
+                offset = args.optInt("offset", 1),
+                limit = args.optInt("limit", 200),
+            )
+        },
     )
 
     private fun writeFile(host: ToolHost) = AgentTool(
@@ -269,19 +331,44 @@ object AgentTools {
         spec = AiToolSpec(
             name = "list_dir",
             title = "查看目录",
-            description = "在容器内列出目录里的文件和子目录（含权限、大小、修改时间）。path 留空表示容器工作目录 /root。",
+            description = "在容器内列出目录里的文件和子目录。默认只看当前一层（含权限、大小、修改时间）；" +
+                "recursive=true 时按 max_depth 递归列出并限制返回条数，递归会跳过隐藏目录与 .git、node_modules。" +
+                "path 留空表示容器工作目录 /root。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
                     "properties",
-                    JSONObject().put(
-                        "path",
-                        JSONObject().put("type", "string")
-                            .put("description", "相对 /root 的目录路径，或 /root/ 下的绝对路径；留空表示 /root"),
-                    ),
+                    JSONObject()
+                        .put(
+                            "path",
+                            JSONObject().put("type", "string")
+                                .put("description", "相对 /root 的目录路径，或 /root/ 下的绝对路径；留空表示 /root"),
+                        )
+                        .put(
+                            "recursive",
+                            JSONObject().put("type", "boolean")
+                                .put("description", "可选，true 时递归列出子目录，默认 false"),
+                        )
+                        .put(
+                            "max_depth",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，递归深度，默认 2，范围 1-20"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，递归时最多返回多少项，默认 200，范围 1-1000"),
+                        ),
                 ),
         ),
-        run = { args -> host.listDir(args.optString("path").ifBlank { "." }) },
+        run = { args ->
+            host.listDir(
+                path = args.optString("path").ifBlank { "." },
+                recursive = args.optBoolean("recursive", false),
+                maxDepth = args.optInt("max_depth", 2),
+                limit = args.optInt("limit", 200),
+            )
+        },
     )
 
     private fun makeDir(host: ToolHost) = AgentTool(
@@ -367,6 +454,247 @@ object AgentTools {
         ),
         needsApproval = true,
         run = { args -> host.deletePath(args.optString("path"), args.optBoolean("recursive", false)) },
+    )
+
+    private fun applyPatch(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "apply_patch",
+            title = "应用补丁",
+            description = "在容器内一次应用多文件补丁，修改前会先整体校验，校验通过才写入。" +
+                "补丁格式：以 *** Begin Patch 开头、*** End Patch 结尾，中间可包含 " +
+                "*** Add File: 路径（内容行以 + 开头）、*** Delete File: 路径、" +
+                "*** Update File: 路径（可选 *** Move to: 新路径，下面用 @@ 分块，" +
+                "空格开头是上下文行、- 开头是删除行、+ 开头是新增行）。" +
+                "适合一次改多处或跨文件修改；单个文件不超过 128KB，小改动仍可用 edit_file。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject().put(
+                        "patch",
+                        JSONObject().put("type", "string")
+                            .put("description", "完整的补丁文本，必须包含 *** Begin Patch 与 *** End Patch"),
+                    ),
+                )
+                .put("required", JSONArray().put("patch")),
+        ),
+        needsApproval = true,
+        run = { args -> host.applyPatch(args.optString("patch")) },
+    )
+
+    private fun searchFiles(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "search_files",
+            title = "搜索文件内容",
+            description = "在容器内的文件内容里搜索关键字或正则表达式，返回“文件:行号:内容”，比逐个 read_file 快得多。" +
+                "默认按固定文本、忽略大小写搜索；regex=true 时按扩展正则搜索。可用 glob 限定文件（如 *.kt、**/*.json），" +
+                "默认跳过隐藏文件和 .git、node_modules 目录；只读操作，不需要审批。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "pattern",
+                            JSONObject().put("type", "string")
+                                .put("description", "要搜索的文本或正则表达式，2000 字符以内，不能包含换行"),
+                        )
+                        .put(
+                            "path",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，搜索起始目录，相对 /root 或 /root/ 下的绝对路径，默认 /root"),
+                        )
+                        .put(
+                            "glob",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，只搜索匹配的文件，如 *.kt、*.{json,yaml}、src/**/*.ts"),
+                        )
+                        .put(
+                            "regex",
+                            JSONObject().put("type", "boolean")
+                                .put("description", "可选，true 时把 pattern 当扩展正则，默认 false 按固定文本搜索"),
+                        )
+                        .put(
+                            "ignore_case",
+                            JSONObject().put("type", "boolean")
+                                .put("description", "可选，是否忽略大小写，默认 true"),
+                        )
+                        .put(
+                            "include_hidden",
+                            JSONObject().put("type", "boolean")
+                                .put("description", "可选，是否搜索隐藏文件，默认 false"),
+                        )
+                        .put(
+                            "max_results",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，最多返回多少条匹配，默认 80，范围 1-200"),
+                        ),
+                )
+                .put("required", JSONArray().put("pattern")),
+        ),
+        run = { args ->
+            host.searchFiles(
+                pattern = args.optString("pattern"),
+                path = args.optString("path").ifBlank { "." },
+                glob = args.optString("glob"),
+                regex = args.optBoolean("regex", false),
+                ignoreCase = args.optBoolean("ignore_case", true),
+                includeHidden = args.optBoolean("include_hidden", false),
+                maxResults = args.optInt("max_results", 80),
+            )
+        },
+    )
+
+    private fun findFiles(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "find_files",
+            title = "查找文件",
+            description = "在容器内按文件名或路径的 glob 模式查找文件，结果按修改时间从新到旧排列。" +
+                "支持 *、?、**、{a,b}，例如 *.kt、**/*.md、src/**/*.ts；不含 / 的模式匹配任意目录下的文件名。" +
+                "默认跳过隐藏文件与 .git、node_modules；只读操作，不需要审批。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "pattern",
+                            JSONObject().put("type", "string")
+                                .put("description", "glob 模式，例如 *.kt、**/*.json、src/**/*.ts"),
+                        )
+                        .put(
+                            "path",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，搜索起始目录，默认 /root"),
+                        )
+                        .put(
+                            "type",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，查找类型：file（默认）、dir 或 any"),
+                        )
+                        .put(
+                            "max_depth",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，最大搜索深度，默认 10，范围 1-30"),
+                        )
+                        .put(
+                            "include_hidden",
+                            JSONObject().put("type", "boolean")
+                                .put("description", "可选，是否包含隐藏文件，默认 false"),
+                        )
+                        .put(
+                            "max_results",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，最多返回多少条，默认 100，范围 1-200"),
+                        ),
+                )
+                .put("required", JSONArray().put("pattern")),
+        ),
+        run = { args ->
+            host.findFiles(
+                pattern = args.optString("pattern"),
+                path = args.optString("path").ifBlank { "." },
+                type = args.optString("type").ifBlank { "file" },
+                maxDepth = args.optInt("max_depth", 10),
+                includeHidden = args.optBoolean("include_hidden", false),
+                maxResults = args.optInt("max_results", 100),
+            )
+        },
+    )
+
+    private fun statPath(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "stat_path",
+            title = "查看路径信息",
+            description = "在容器内查看路径是否存在、是文件还是目录或软链接、大小、权限、修改时间和软链接目标。" +
+                "覆盖、移动、删除前先看一眼能减少误操作；只读操作，不需要审批。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject().put(
+                        "path",
+                        JSONObject().put("type", "string")
+                            .put("description", "工作目录内相对路径或容器内绝对路径"),
+                    ),
+                )
+                .put("required", JSONArray().put("path")),
+        ),
+        run = { args -> host.statPath(args.optString("path")) },
+    )
+
+    private fun chmodPath(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "chmod_path",
+            title = "修改文件权限",
+            description = "在容器内修改 /root 下文件或目录的权限，例如让脚本可执行：mode=755 或 u+x。" +
+                "支持三位/四位八进制或符号模式；recursive=true 时递归修改目录。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put("path", JSONObject().put("type", "string").put("description", "相对 /root 的路径，或 /root/ 下的绝对路径"))
+                        .put("mode", JSONObject().put("type", "string").put("description", "权限模式，如 755、644、u+x"))
+                        .put("recursive", JSONObject().put("type", "boolean").put("description", "可选，true 时递归修改目录内所有条目，默认 false")),
+                )
+                .put("required", JSONArray().put("path").put("mode")),
+        ),
+        needsApproval = true,
+        run = { args ->
+            host.chmodPath(
+                path = args.optString("path"),
+                mode = args.optString("mode"),
+                recursive = args.optBoolean("recursive", false),
+            )
+        },
+    )
+
+    private fun downloadFile(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "download_file",
+            title = "下载文件到容器",
+            description = "在容器内用 curl 下载 http/https 地址保存为工作目录里的文件，适合二进制文件或大文件。" +
+                "会逐跳检查重定向目标，不能访问本机或内网地址；默认不覆盖已有文件，overwrite=true 才覆盖。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put("url", JSONObject().put("type", "string").put("description", "要下载的 http/https 地址"))
+                        .put("path", JSONObject().put("type", "string").put("description", "保存到容器 /root 下的目标路径"))
+                        .put("overwrite", JSONObject().put("type", "boolean").put("description", "可选，true 时覆盖已存在的文件，默认 false")),
+                )
+                .put("required", JSONArray().put("url").put("path")),
+        ),
+        needsApproval = true,
+        run = { args ->
+            host.downloadFile(
+                url = args.optString("url"),
+                path = args.optString("path"),
+                overwrite = args.optBoolean("overwrite", false),
+            )
+        },
+    )
+
+    private fun exportFile(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "export_file",
+            title = "导出文件到手机",
+            description = "把容器工作目录 /root 里的文件导出到手机系统「下载」目录，方便用户直接打开或保存。" +
+                "文件内容在容器内读取，单文件上限 4MB；name 可选，不填则沿用原文件名。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put("path", JSONObject().put("type", "string").put("description", "要导出的文件路径，相对 /root 或 /root/ 下的绝对路径"))
+                        .put("name", JSONObject().put("type", "string").put("description", "可选，导出后的文件名（不含路径）")),
+                )
+                .put("required", JSONArray().put("path")),
+        ),
+        needsApproval = true,
+        run = { args -> host.exportFile(args.optString("path"), args.optString("name")) },
     )
 
     private fun http(host: ToolHost) = AgentTool(

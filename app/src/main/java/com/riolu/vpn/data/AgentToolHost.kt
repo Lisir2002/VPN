@@ -1,8 +1,16 @@
 package com.riolu.vpn.data
 
+import android.content.ContentValues
+import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import com.riolu.vpn.core.agent.ContainerFiles
+import com.riolu.vpn.core.agent.ContainerGlob
 import com.riolu.vpn.core.agent.ContainerHttp
 import com.riolu.vpn.core.agent.ContainerHttpResponse
+import com.riolu.vpn.core.agent.ContainerPatch
 import com.riolu.vpn.core.agent.MemoryDraft
 import com.riolu.vpn.core.agent.MemoryRanking
 import com.riolu.vpn.core.agent.SearchProviderConfig
@@ -23,11 +31,15 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.File
 import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
 import java.util.Base64
+import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -41,6 +53,7 @@ import org.json.JSONObject
 class AgentToolHost(
     private val linux: LinuxEnv,
     private val searchProviders: SearchProviderStore,
+    private val appContext: Context,
 ) : ToolHost {
 
     /** 记忆库每次操作都会启停 PostgreSQL，串行执行避免并发读写互相打断 */
@@ -54,6 +67,12 @@ class AgentToolHost(
 
     /** 搜索缓存放在容器工作目录内，随容器持久保留 */
     private val searchCacheDir = "/root/.cache/riolu-search"
+
+    /** 文件读取单页允许带回的字符数，按行截断并提示下一行 */
+    private val readPageCharLimit = 12_000
+
+    /** 目录与查找结果输出上限 */
+    private val listingCharLimit = 12_000
 
     /** 手动跟随重定向的回应码与次数上限 */
     private val redirectCodes = setOf(301, 302, 303, 307, 308)
@@ -92,7 +111,7 @@ class AgentToolHost(
         )
     }
 
-    override suspend fun readFile(path: String): ToolOutcome {
+    override suspend fun readFile(path: String, offset: Int, limit: Int): ToolOutcome {
         val cleaned = path.trim()
         if (cleaned.isEmpty()) return ToolOutcome("路径不能为空", true)
         val guest = ContainerFiles.resolveReadPath(cleaned)
@@ -101,12 +120,50 @@ class AgentToolHost(
                     "容器系统文件请传以 / 开头的绝对路径。",
                 true,
             )
-        val result = linux.run(ContainerFiles.readCommand(guest), 20_000L)
+        val startLine = offset.coerceIn(1, 1_000_000_000)
+        val maxLines = limit.coerceIn(1, 500)
+        val endLine = (startLine + maxLines - 1).coerceAtLeast(startLine)
+        val result = linux.run(ContainerFiles.readRangeCommand(guest, startLine, endLine), 30_000L)
         if (result.exitCode != 0) {
-            val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
-            return ToolOutcome("读取失败：" + cleaned + "\n" + reason.take(600), true)
+            val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }.take(600)
+            return ToolOutcome("读取失败：" + cleaned + "\n" + reason, true)
         }
-        return ToolOutcome(result.output.take(outputLimit))
+        val outputLines = result.output.split('\n')
+        val markerIndex = outputLines.indexOfFirst { it.startsWith("__RIOLU_TOTAL__") }
+        if (markerIndex < 0) return ToolOutcome("读取失败：容器返回内容缺少行数信息", true)
+        val total = outputLines[markerIndex].removePrefix("__RIOLU_TOTAL__").trim().toIntOrNull()
+            ?: return ToolOutcome("读取失败：无法解析文件总行数", true)
+        if (total == 0) return ToolOutcome("文件存在但内容为空：" + cleaned)
+        if (startLine > total) {
+            return ToolOutcome("offset=$startLine 超出文件总行数（共 $total 行），请把 offset 调到 1-$total。")
+        }
+        val contentLines = outputLines.drop(markerIndex + 1).let { lines ->
+            if (lines.isNotEmpty() && lines.last().isEmpty()) lines.dropLast(1) else lines
+        }
+        val body = StringBuilder()
+        var lastLine = startLine - 1
+        var returned = 0
+        for ((index, rawLine) in contentLines.withIndex()) {
+            val lineNo = startLine + index
+            if (lineNo > total) break
+            val line = rawLine.removeSuffix("\r")
+            val shown = if (line.length > 2000) line.take(2000) + " …（本行已截断）" else line
+            val row = String.format(Locale.ROOT, "%4d| %s\n", lineNo, shown)
+            if (returned > 0 && body.length + row.length > readPageCharLimit) break
+            body.append(row)
+            returned++
+            lastLine = lineNo
+        }
+        if (returned == 0) {
+            return ToolOutcome("读取失败：容器没有返回第 $startLine 行附近的内容", true)
+        }
+        val header = "文件：" + cleaned + "（共 " + total + " 行，显示第 " + startLine + "-" + lastLine + " 行）\n"
+        val footer = if (lastLine < total) {
+            "\n还有 " + (total - lastLine) + " 行未读，继续读取请传 offset=" + (lastLine + 1) + "，limit=" + maxLines
+        } else {
+            "\n已到文件末尾。"
+        }
+        return ToolOutcome(header + body.toString() + footer)
     }
 
     override suspend fun writeFile(path: String, content: String, append: Boolean): ToolOutcome {
@@ -181,16 +238,68 @@ class AgentToolHost(
         )
     }
 
-    override suspend fun listDir(path: String): ToolOutcome {
+    override suspend fun listDir(
+        path: String,
+        recursive: Boolean,
+        maxDepth: Int,
+        limit: Int,
+    ): ToolOutcome {
         val cleaned = path.trim().ifEmpty { "." }
         val guest = ContainerFiles.resolveWorkPath(cleaned)
             ?: return ToolOutcome("路径不合法：" + cleaned + "，目录操作只能位于容器工作目录 /root 内。", true)
-        val result = linux.run(ContainerFiles.listCommand(guest), 20_000L)
-        if (result.exitCode != 0) {
-            val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
-            return ToolOutcome("列出目录失败：" + cleaned + "\n" + reason.take(600), true)
+        if (!recursive) {
+            val result = linux.run(ContainerFiles.listCommand(guest), 20_000L)
+            if (result.exitCode != 0) {
+                val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+                return ToolOutcome("列出目录失败：" + cleaned + "\n" + reason.take(600), true)
+            }
+            return ToolOutcome(result.output.trim().ifEmpty { "目录为空：" + cleaned }.take(outputLimit))
         }
-        return ToolOutcome(result.output.trim().ifEmpty { "目录为空：" + cleaned }.take(outputLimit))
+        if (!containerIsDirectory(guest)) {
+            return ToolOutcome("目录不存在或不是目录：" + cleaned, true)
+        }
+        val depth = maxDepth.coerceIn(1, 20)
+        val maxItems = limit.coerceIn(1, 1000)
+        val result = linux.run(ContainerFiles.findStatCommand(guest, depth, "any", includeHidden = false), 30_000L)
+        val stats = result.output.lines().mapNotNull { parseStatLine(it) }
+        if (stats.isEmpty()) {
+            val detail = result.output.trim()
+            if (detail.isNotEmpty() && !detail.contains("Permission denied")) {
+                return ToolOutcome("目录为空或没有可列出的条目：" + cleaned)
+            }
+            return ToolOutcome("目录为空或没有可列出的条目：" + cleaned)
+        }
+        val sorted = stats.sortedWith(compareBy({ displayWorkPath(it.path) }, { it.path }))
+        val shown = sorted.take(maxItems)
+        val builder = StringBuilder()
+        builder.append("目录：").append(displayWorkPath(guest))
+            .append("（递归深度 ").append(depth).append("，共 ").append(sorted.size).append(" 项")
+        if (sorted.size > shown.size) builder.append("，显示前 ").append(shown.size).append(" 项")
+        builder.append("）\n")
+        for (entry in shown) {
+            val relative = entry.path.removePrefix(guest).trimStart('/')
+            if (relative.isEmpty()) continue
+            val level = relative.count { it == '/' }
+            val indent = "  ".repeat(level.coerceAtMost(depth))
+            val name = relative.substringAfterLast('/')
+            val isDir = entry.type.contains("directory", ignoreCase = true)
+            val isLink = entry.type.contains("link", ignoreCase = true)
+            val suffix = when {
+                isDir -> "/"
+                isLink -> "  [链接]"
+                else -> "  (" + formatBytes(entry.size) + ")"
+            }
+            val line = indent + name + suffix + "\n"
+            if (builder.length + line.length > listingCharLimit) {
+                builder.append("…（输出已截断）\n")
+                break
+            }
+            builder.append(line)
+        }
+        if (sorted.size > shown.size) {
+            builder.append("…（还有 ").append(sorted.size - shown.size).append(" 项未显示，可缩小 path 或调大 limit）")
+        }
+        return ToolOutcome(builder.toString().trimEnd())
     }
 
     override suspend fun makeDir(path: String): ToolOutcome {
@@ -267,6 +376,518 @@ class AgentToolHost(
             return ToolOutcome(failurePrefix + label + "\n" + reason.take(600), true)
         }
         return ToolOutcome(successText)
+    }
+
+    override suspend fun searchFiles(
+        pattern: String,
+        path: String,
+        glob: String,
+        regex: Boolean,
+        ignoreCase: Boolean,
+        includeHidden: Boolean,
+        maxResults: Int,
+    ): ToolOutcome {
+        if (pattern.isBlank()) return ToolOutcome("搜索内容不能为空", true)
+        if (pattern.length > 2000) return ToolOutcome("搜索内容过长，请控制在 2000 字符以内", true)
+        if (pattern.any { it == '\n' || it == '\r' || it == '\u0000' }) {
+            return ToolOutcome("搜索内容不能包含换行符或空字符", true)
+        }
+        if (regex) {
+            val invalid = runCatching { Regex(pattern) }.exceptionOrNull()
+            if (invalid != null) return ToolOutcome("正则表达式不合法：" + (invalid.message ?: "语法错误"), true)
+        }
+        val cleanGlob = glob.trim()
+        if (cleanGlob.length > 500 || cleanGlob.any { it == '\n' || it == '\r' || it == '\u0000' }) {
+            return ToolOutcome("glob 不合法，请控制在 500 字符以内且不要包含换行", true)
+        }
+        val matcher = if (cleanGlob.isBlank()) {
+            null
+        } else {
+            runCatching { ContainerGlob.Matcher(cleanGlob) }.getOrNull()
+                ?: return ToolOutcome("glob 不合法：" + cleanGlob, true)
+        }
+        val cleanedPath = path.trim().ifEmpty { "." }
+        val guest = ContainerFiles.resolveWorkPath(cleanedPath)
+            ?: return ToolOutcome("路径不合法：" + cleanedPath + "，内容搜索只能位于容器工作目录 /root 内。", true)
+        if (!containerIsDirectory(guest)) {
+            return ToolOutcome("搜索路径不存在或不是目录：" + cleanedPath, true)
+        }
+        val result = linux.run(ContainerFiles.findFilesCommand(guest, 30, includeHidden), 30_000L)
+        val rawCandidates = result.output.lines().map { it.trimEnd('\r') }.filter { it.isNotBlank() }
+        val scanTruncated = rawCandidates.size > ContainerFiles.SCAN_CANDIDATE_LIMIT
+        val candidates = rawCandidates.take(ContainerFiles.SCAN_CANDIDATE_LIMIT)
+        val selected = candidates.filter { absolute ->
+            val relative = absolute.removePrefix(guest).trimStart('/')
+            if (relative.isEmpty()) return@filter false
+            if (!includeHidden && relative.split('/').any { it.startsWith(".") }) return@filter false
+            matcher == null || matcher.matches(relative)
+        }
+        if (selected.isEmpty()) {
+            val hint = if (cleanGlob.isNotBlank()) "，请检查 glob 或 include_hidden" else ""
+            return ToolOutcome("在 " + displayWorkPath(guest) + " 没有找到可搜索的文件" + hint + "。")
+        }
+        val cleanMax = maxResults.coerceIn(1, 200)
+        val token = UUID.randomUUID().toString().take(12)
+        val tempList = "/root/.cache/riolu-tools/search-list-" + token + ".bin"
+        val payload = selected.joinToString("\u0000") + "\u0000"
+        for (command in ContainerFiles.writeCommands(tempList, payload, append = false)) {
+            val written = linux.run(command, 30_000L)
+            if (written.exitCode != 0) {
+                linux.run("/bin/rm -f -- " + ContainerFiles.quote(tempList), 10_000L)
+                return ToolOutcome("准备搜索文件列表失败：" + written.output.trim().take(400), true)
+            }
+        }
+        val output = try {
+            val flags = buildString {
+                append("-H -n -m 50")
+                if (regex) append(" -E") else append(" -F")
+                if (ignoreCase) append(" -i")
+            }
+            val scanLines = cleanMax + 1
+            val command = "/usr/bin/xargs -0 -r /bin/grep $flags -e " + ContainerFiles.quote(pattern) +
+                " -- < " + ContainerFiles.quote(tempList) + " 2>/dev/null | /usr/bin/head -n $scanLines"
+            linux.run(command, 60_000L).output
+        } finally {
+            linux.run("/bin/rm -f -- " + ContainerFiles.quote(tempList), 10_000L)
+        }
+        val sortedSelected = selected.sortedByDescending { it.length }
+        val matches = mutableListOf<String>()
+        var truncated = false
+        for (rawLine in output.lines()) {
+            val line = rawLine.removeSuffix("\r")
+            if (line.isEmpty()) continue
+            val absolute = sortedSelected.firstOrNull { line.startsWith(it + ":") } ?: continue
+            val rest = line.substring(absolute.length + 1)
+            val colon = rest.indexOf(':')
+            if (colon <= 0) continue
+            val lineNo = rest.substring(0, colon).toIntOrNull() ?: continue
+            val content = rest.substring(colon + 1).let { if (it.length > 260) it.take(260) + " …" else it }
+            if (matches.size >= cleanMax) {
+                truncated = true
+                break
+            }
+            matches += displayWorkPath(absolute) + ":" + lineNo + ": " + content
+        }
+        if (matches.isEmpty()) {
+            val filter = if (cleanGlob.isNotBlank()) "（glob=$cleanGlob）" else ""
+            return ToolOutcome("在 " + displayWorkPath(guest) + " 没有找到与「$pattern」匹配的内容$filter。")
+        }
+        val label = (if (regex) "正则" else "固定文本") + (if (ignoreCase) "，忽略大小写" else "")
+        val builder = StringBuilder()
+        builder.append("在容器内搜索「").append(pattern).append("」（").append(label).append("）")
+            .append("找到 ").append(matches.size).append(if (truncated) "+" else "").append(" 处匹配：\n\n")
+        for (line in matches) {
+            if (builder.length + line.length + 1 > searchOutputLimit) {
+                builder.append("…（结果较多已截断，请用 glob 缩小范围或调小 max_results）")
+                break
+            }
+            builder.append(line).append('\n')
+        }
+        if (scanTruncated) {
+            builder.append("\n提示：目录内文件超过 ").append(ContainerFiles.SCAN_CANDIDATE_LIMIT)
+                .append(" 个，只扫描了前一部分，请缩小 path。")
+        } else if (truncated) {
+            builder.append("\n命中结果较多，可调大 max_results 或用 glob 限定文件。")
+        }
+        return ToolOutcome(builder.toString().trimEnd())
+    }
+
+    override suspend fun findFiles(
+        pattern: String,
+        path: String,
+        type: String,
+        maxDepth: Int,
+        includeHidden: Boolean,
+        maxResults: Int,
+    ): ToolOutcome {
+        val cleanPattern = pattern.trim()
+        if (cleanPattern.isEmpty()) return ToolOutcome("pattern 不能为空，例如 *.kt 或 **/*.json", true)
+        if (cleanPattern.length > 500 || cleanPattern.any { it == '\n' || it == '\r' || it == '\u0000' }) {
+            return ToolOutcome("pattern 不合法，请控制在 500 字符以内且不要包含换行", true)
+        }
+        val matcher = runCatching { ContainerGlob.Matcher(cleanPattern) }.getOrNull()
+            ?: return ToolOutcome("pattern 不合法：" + cleanPattern, true)
+        val cleanedPath = path.trim().ifEmpty { "." }
+        val guest = ContainerFiles.resolveWorkPath(cleanedPath)
+            ?: return ToolOutcome("路径不合法：" + cleanedPath + "，文件查找只能位于容器工作目录 /root 内。", true)
+        if (!containerIsDirectory(guest)) {
+            return ToolOutcome("查找路径不存在或不是目录：" + cleanedPath, true)
+        }
+        val cleanType = when (type.trim().lowercase(Locale.ROOT)) {
+            "", "file", "f", "文件" -> "file"
+            "dir", "directory", "d", "目录" -> "dir"
+            "any", "all", "任意" -> "any"
+            else -> return ToolOutcome("type 只能是 file、dir 或 any", true)
+        }
+        val depth = maxDepth.coerceIn(1, 30)
+        val cleanMax = maxResults.coerceIn(1, 200)
+        val result = linux.run(ContainerFiles.findStatCommand(guest, depth, cleanType, includeHidden), 30_000L)
+        val raw = result.output.lines().map { it.trimEnd('\r') }.filter { it.isNotBlank() }
+        val scanTruncated = raw.size > ContainerFiles.SCAN_CANDIDATE_LIMIT
+        val entries = raw.take(ContainerFiles.SCAN_CANDIDATE_LIMIT).mapNotNull { parseStatLine(it) }
+            .filter { entry ->
+                val relative = entry.path.removePrefix(guest).trimStart('/')
+                if (relative.isEmpty()) return@filter false
+                if (!includeHidden && relative.split('/').any { it.startsWith(".") }) return@filter false
+                matcher.matches(relative)
+            }
+            .sortedWith(compareByDescending<StatEntry> { it.mtime }.thenBy { displayWorkPath(it.path) })
+        val shown = entries.take(cleanMax)
+        val typeLabel = when (cleanType) {
+            "file" -> "文件"
+            "dir" -> "目录"
+            else -> "文件或目录"
+        }
+        if (entries.isEmpty()) {
+            val hiddenHint = if (includeHidden) "" else "；隐藏文件默认跳过，可设 include_hidden=true"
+            return ToolOutcome("在 " + displayWorkPath(guest) + " 没有找到匹配「$cleanPattern」的$typeLabel（深度 $depth$hiddenHint）。")
+        }
+        val builder = StringBuilder()
+        builder.append("在容器内找到 ").append(entries.size).append(" 个匹配「").append(cleanPattern).append("」的")
+            .append(typeLabel).append("（路径 ").append(displayWorkPath(guest)).append("，按修改时间从新到旧）：\n\n")
+        var listed = 0
+        for (entry in shown) {
+            val kind = when {
+                entry.type.contains("directory", ignoreCase = true) -> "[目录]"
+                entry.type.contains("link", ignoreCase = true) -> "[链接]"
+                else -> "[文件]"
+            }
+            val row = kind + " " + displayWorkPath(entry.path) + "  " + formatBytes(entry.size) + "  " + formatTime(entry.mtime) + "\n"
+            if (builder.length + row.length > listingCharLimit) break
+            builder.append(row)
+            listed++
+        }
+        val cut = listed < entries.size || scanTruncated
+        if (cut) {
+            builder.append("\n结果已截断（显示 ").append(listed).append(" / ").append(entries.size)
+                .append(" 项），可以缩小 path、缩小 max_depth 或换更精确的 pattern。")
+        }
+        return ToolOutcome(builder.toString().trimEnd())
+    }
+
+    override suspend fun statPath(path: String): ToolOutcome {
+        val cleaned = path.trim()
+        if (cleaned.isEmpty()) return ToolOutcome("路径不能为空", true)
+        val guest = ContainerFiles.resolveReadPath(cleaned)
+            ?: return ToolOutcome("路径不合法：" + cleaned + "，请传容器 /root 内路径或以 / 开头的系统路径。", true)
+        val result = linux.run(ContainerFiles.statCommand(guest), 20_000L)
+        if (result.exitCode != 0) {
+            val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+            return ToolOutcome("查看路径信息失败：" + cleaned + "\n" + reason.take(600), true)
+        }
+        val line = result.output.lines().firstOrNull { it.isNotBlank() } ?: return ToolOutcome("查看路径信息失败：没有返回结果", true)
+        val parts = line.split("|", limit = 5)
+        if (parts.size < 5) return ToolOutcome("查看路径信息失败：无法解析结果", true)
+        val type = parts[0]
+        val size = parts[1].toLongOrNull() ?: 0L
+        val mtime = parts[2].toLongOrNull() ?: 0L
+        val mode = parts[3]
+        val nameInfo = parts[4]
+        val typeLabel = translateFileType(type)
+        val linkLine = if (type.contains("link", ignoreCase = true)) "\n软链接：" + nameInfo else ""
+        return ToolOutcome(
+            "路径：" + cleaned +
+                "\n类型：" + typeLabel +
+                "\n大小：" + size + " 字节（" + formatBytes(size) + "）" +
+                "\n权限：" + mode +
+                "\n修改时间：" + formatTime(mtime) +
+                linkLine,
+        )
+    }
+
+    override suspend fun applyPatch(patch: String): ToolOutcome {
+        val parsed = ContainerPatch.parse(patch)
+        if (parsed.error != null) return ToolOutcome("补丁解析失败：" + parsed.error, true)
+        val original = linkedMapOf<String, String?>()
+        val overlay = linkedMapOf<String, String?>()
+        val summaries = mutableListOf<String>()
+
+        suspend fun current(guest: String): PatchRead {
+            if (overlay.containsKey(guest)) {
+                val value = overlay[guest]
+                return PatchRead(true, value != null, value, null)
+            }
+            val loaded = readPatchFile(guest)
+            if (loaded.ok && !original.containsKey(guest)) original[guest] = if (loaded.exists) loaded.content else null
+            return loaded
+        }
+
+        for (op in parsed.ops) {
+            when (op) {
+                is com.riolu.vpn.core.agent.FilePatchOp.Add -> {
+                    val guest = ContainerFiles.resolveWorkPath(op.rawPath)
+                        ?: return ToolOutcome("补丁路径不合法：" + op.rawPath + "，只能操作容器 /root 下的路径。", true)
+                    if (guest == ContainerFiles.HOME) return ToolOutcome("补丁不能把文件写到 /root 本身", true)
+                    val exists = if (overlay.containsKey(guest)) {
+                        overlay[guest] != null
+                    } else {
+                        containerPathKind(guest) != "N"
+                    }
+                    if (exists) return ToolOutcome("新增失败：路径已存在（" + displayWorkPath(guest) + "）", true)
+                    if (!original.containsKey(guest)) original[guest] = null
+                    overlay[guest] = op.content
+                    summaries += "新增 " + displayWorkPath(guest)
+                }
+                is com.riolu.vpn.core.agent.FilePatchOp.Delete -> {
+                    val guest = ContainerFiles.resolveWorkPath(op.rawPath)
+                        ?: return ToolOutcome("补丁路径不合法：" + op.rawPath + "，只能操作容器 /root 下的路径。", true)
+                    if (guest == ContainerFiles.HOME) return ToolOutcome("补丁不能删除 /root 本身", true)
+                    val exists = if (overlay.containsKey(guest)) {
+                        overlay[guest] != null
+                    } else {
+                        when (val kind = containerPathKind(guest)) {
+                            "F", "L" -> {
+                                original[guest] = ""
+                                true
+                            }
+                            "N" -> false
+                            else -> return ToolOutcome("删除失败：路径不是普通文件（" + displayWorkPath(guest) + "）", true)
+                        }
+                    }
+                    if (!exists) return ToolOutcome("删除失败：文件不存在（" + displayWorkPath(guest) + "）", true)
+                    overlay[guest] = null
+                    summaries += "删除 " + displayWorkPath(guest)
+                }
+                is com.riolu.vpn.core.agent.FilePatchOp.Update -> {
+                    val guest = ContainerFiles.resolveWorkPath(op.rawPath)
+                        ?: return ToolOutcome("补丁路径不合法：" + op.rawPath + "，只能操作容器 /root 下的路径。", true)
+                    if (guest == ContainerFiles.HOME) return ToolOutcome("补丁不能修改 /root 本身", true)
+                    val cur = current(guest)
+                    if (!cur.ok) return ToolOutcome("读取待修改文件失败：" + displayWorkPath(guest) + "：" + (cur.error ?: "未知原因"), true)
+                    if (!cur.exists) return ToolOutcome("修改失败：文件不存在（" + displayWorkPath(guest) + "）", true)
+                    val source = cur.content ?: ""
+                    var moveGuest: String? = null
+                    if (!op.moveTo.isNullOrBlank()) {
+                        val target = ContainerFiles.resolveWorkPath(op.moveTo)
+                            ?: return ToolOutcome("移动目标路径不合法：" + op.moveTo, true)
+                        if (target == ContainerFiles.HOME) return ToolOutcome("补丁不能移动到 /root 本身", true)
+                        if (target != guest) {
+                            val destKind = if (overlay.containsKey(target)) {
+                                if (overlay[target] != null) "F" else "N"
+                            } else {
+                                containerPathKind(target)
+                            }
+                            if (destKind != "N") return ToolOutcome("移动失败：目标已存在（" + displayWorkPath(target) + "）", true)
+                            moveGuest = target
+                        }
+                    }
+                    val applied = ContainerPatch.applyUpdate(source, op)
+                    if (applied.error != null) {
+                        return ToolOutcome("补丁应用失败：" + displayWorkPath(guest) + "：" + applied.error, true)
+                    }
+                    val updated = applied.content ?: ""
+                    if (updated.toByteArray(Charsets.UTF_8).size > ContainerFiles.WRITE_MAX_BYTES) {
+                        return ToolOutcome("修改后文件过大，超过单次写入上限：" + displayWorkPath(guest), true)
+                    }
+                    if (moveGuest == null) {
+                        overlay[guest] = updated
+                        summaries += (if (op.hunks.isEmpty()) "保持 " else "修改 ") + displayWorkPath(guest)
+                    } else {
+                        if (!original.containsKey(moveGuest)) {
+                            val destCur = current(moveGuest)
+                            if (!destCur.ok) return ToolOutcome("读取移动目标失败：" + (destCur.error ?: "未知原因"), true)
+                        }
+                        overlay[guest] = null
+                        overlay[moveGuest] = updated
+                        summaries += "移动 " + displayWorkPath(guest) + " → " + displayWorkPath(moveGuest)
+                    }
+                }
+                else -> return ToolOutcome("补丁包含未知操作", true)
+            }
+        }
+        val paths = linkedSetOf<String>().apply {
+            addAll(original.keys)
+            addAll(overlay.keys)
+        }
+        for (path in paths) {
+            val before = original[path]
+            val after = if (overlay.containsKey(path)) overlay[path] else before
+            if (after != null && after != before) {
+                for (command in ContainerFiles.writeCommands(path, after, append = false)) {
+                    val written = linux.run(command, 30_000L)
+                    if (written.exitCode != 0) {
+                        return ToolOutcome("写入失败：" + displayWorkPath(path) + "：" + written.output.trim().take(400), true)
+                    }
+                }
+            }
+        }
+        for (path in paths) {
+            val before = original[path]
+            val after = if (overlay.containsKey(path)) overlay[path] else before
+            if (before != null && after == null) {
+                val removed = linux.run(ContainerFiles.deleteCommand(path, recursive = false), 20_000L)
+                if (removed.exitCode != 0) {
+                    return ToolOutcome("删除失败：" + displayWorkPath(path) + "：" + removed.output.trim().take(400), true)
+                }
+            }
+        }
+        return ToolOutcome("已在容器内应用补丁（" + summaries.size + " 项操作）：\n" + summaries.joinToString("\n"))
+    }
+
+    override suspend fun chmodPath(path: String, mode: String, recursive: Boolean): ToolOutcome {
+        val cleaned = path.trim()
+        if (cleaned.isEmpty()) return ToolOutcome("路径不能为空", true)
+        val guest = ContainerFiles.resolveWorkPath(cleaned)
+            ?: return ToolOutcome("路径不合法：" + cleaned + "，只能操作容器工作目录 /root 下的路径。", true)
+        if (guest == ContainerFiles.HOME) return ToolOutcome("不能修改 /root 本身的权限", true)
+        val cleanMode = mode.trim()
+        if (!ContainerFiles.isValidChmodMode(cleanMode)) {
+            return ToolOutcome("权限模式不合法：$mode，请填写 755、644 或 u+x 这类模式。", true)
+        }
+        val result = linux.run(ContainerFiles.chmodCommand(guest, cleanMode, recursive), 20_000L)
+        if (result.exitCode != 0) {
+            val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+            return ToolOutcome("修改权限失败：" + displayWorkPath(guest) + "\n" + reason.take(600), true)
+        }
+        val extra = if (recursive) "（递归）" else ""
+        return ToolOutcome("已在容器内修改权限：" + displayWorkPath(guest) + " → " + cleanMode + extra)
+    }
+
+    override suspend fun downloadFile(url: String, path: String, overwrite: Boolean): ToolOutcome {
+        val cleanedUrl = url.trim()
+        val initial = parseHttpUri(cleanedUrl) ?: return ToolOutcome("下载地址不合法：" + url, true)
+        if (!isAllowedHttpUri(initial)) return ToolOutcome("不允许访问本机或内网地址：" + (initial.host ?: url), true)
+        val cleanedPath = path.trim()
+        if (cleanedPath.isEmpty()) return ToolOutcome("保存路径不能为空", true)
+        val dest = ContainerFiles.resolveWorkPath(cleanedPath)
+            ?: return ToolOutcome("路径不合法：" + cleanedPath + "，只能保存到容器工作目录 /root 下。", true)
+        if (dest == ContainerFiles.HOME) return ToolOutcome("保存路径不能是 /root 本身", true)
+        val destQ = ContainerFiles.quote(dest)
+        val existsCheck = linux.run(
+            "if [ -e $destQ ] || [ -L $destQ ]; then echo __RIOLU_EXISTS__; else echo __RIOLU_FREE__; fi",
+            10_000L,
+        )
+        if (existsCheck.output.contains("__RIOLU_EXISTS__") && !overwrite) {
+            return ToolOutcome("目标文件已存在：" + displayWorkPath(dest) + "；如需覆盖请传 overwrite=true。", true)
+        }
+        if (!linux.ensureCurl()) return ToolOutcome("容器内缺少 curl 且安装失败，无法下载文件。", true)
+        val tempDir = "/tmp/riolu-dl-" + UUID.randomUUID().toString().take(12)
+        val bodyFile = tempDir + "/body"
+        val headerFile = tempDir + "/headers"
+        val errorFile = tempDir + "/error"
+        linux.run("/bin/mkdir -p -- " + ContainerFiles.quote(tempDir), 10_000L)
+        try {
+            var current = initial
+            var hops = 0
+            var finalStatus = 0
+            while (true) {
+                val command = "code=\$(/usr/bin/curl -sS --max-time 60 --max-filesize " + ContainerFiles.DOWNLOAD_MAX_BYTES +
+                    " -A " + ContainerFiles.quote(mobileUserAgent) +
+                    " -o " + ContainerFiles.quote(bodyFile) +
+                    " -D " + ContainerFiles.quote(headerFile) +
+                    " -w '%{http_code}' -- " + ContainerFiles.quote(current.toString()) +
+                    " 2>" + ContainerFiles.quote(errorFile) + "); rc=\$?; " +
+                    "if [ \$rc -ne 0 ]; then echo '__RIOLU_DL_ERROR__'; /bin/cat " + ContainerFiles.quote(errorFile) + "; exit 1; fi; " +
+                    "printf '__RIOLU_DL_CODE__%s\\n' \"\$code\"; /bin/cat " + ContainerFiles.quote(headerFile)
+                val result = linux.run(command, 90_000L)
+                if (result.exitCode != 0 || result.output.contains("__RIOLU_DL_ERROR__")) {
+                    val detail = result.output.replace("__RIOLU_DL_ERROR__", "").trim().take(500)
+                    return ToolOutcome("下载失败：" + (detail.ifEmpty { "curl 退出码 " + result.exitCode }), true)
+                }
+                val lines = result.output.replace("\r\n", "\n").split('\n')
+                val statusLine = lines.firstOrNull { it.startsWith("__RIOLU_DL_CODE__") }
+                    ?: return ToolOutcome("下载失败：容器没有返回 HTTP 状态码", true)
+                val status = statusLine.removePrefix("__RIOLU_DL_CODE__").trim().toIntOrNull()
+                    ?: return ToolOutcome("下载失败：无法解析 HTTP 状态码", true)
+                finalStatus = status
+                if (status in 200..299) break
+                if (status in redirectCodes) {
+                    if (hops >= maxRedirects) return ToolOutcome("下载失败：重定向次数过多", true)
+                    val headerText = lines.dropWhile { !it.startsWith("__RIOLU_DL_CODE__") }.drop(1).joinToString("\n")
+                    val location = Regex("(?im)^location:\\s*(.+?)\\s*$").findAll(headerText)
+                        .map { it.groupValues[1] }.lastOrNull()
+                        ?: return ToolOutcome("下载失败：HTTP $status 没有 Location 响应头", true)
+                    val next = runCatching { current.resolve(location) }.getOrNull()
+                        ?: return ToolOutcome("下载失败：重定向地址无效", true)
+                    if (!isAllowedHttpUri(next)) return ToolOutcome("下载失败：重定向目标不在允许范围（" + (next.host ?: "无效地址") + "）", true)
+                    current = next
+                    hops++
+                    continue
+                }
+                return ToolOutcome("下载失败：HTTP $status", true)
+            }
+            val moveCommand = "if [ ! -f " + ContainerFiles.quote(bodyFile) + " ]; then echo '__RIOLU_NO_BODY__'; exit 1; fi; " +
+                "/bin/mkdir -p -- " + ContainerFiles.quote(ContainerFiles.parentPath(dest)) + " && " +
+                (if (!overwrite) {
+                    "if [ -e $destQ ] || [ -L $destQ ]; then echo '__RIOLU_EXISTS__'; exit 2; fi; "
+                } else {
+                    ""
+                }) +
+                "/bin/mv -f -- " + ContainerFiles.quote(bodyFile) + " " + destQ + " && /usr/bin/wc -c < " + destQ
+            val moved = linux.run(moveCommand, 30_000L)
+            if (moved.exitCode != 0) {
+                val detail = moved.output.trim().take(400)
+                return ToolOutcome("保存下载文件失败：" + detail, true)
+            }
+            val size = moved.output.lines().lastOrNull { it.trim().toLongOrNull() != null }?.trim()?.toLongOrNull() ?: 0L
+            val redirectNote = if (hops > 0) "\n最终地址：" + current else ""
+            return ToolOutcome(
+                "已在容器内下载文件：" + displayWorkPath(dest) + "（HTTP $finalStatus，" + formatBytes(size) + "）" + redirectNote,
+            )
+        } finally {
+            linux.run("/bin/rm -rf -- " + ContainerFiles.quote(tempDir), 10_000L)
+        }
+    }
+
+    override suspend fun exportFile(path: String, name: String): ToolOutcome {
+        val cleaned = path.trim()
+        if (cleaned.isEmpty()) return ToolOutcome("路径不能为空", true)
+        val guest = ContainerFiles.resolveWorkPath(cleaned)
+            ?: return ToolOutcome("路径不合法：" + cleaned + "，只能导出容器工作目录 /root 下的文件。", true)
+        if (guest == ContainerFiles.HOME) return ToolOutcome("不能导出 /root 目录本身，请指定具体文件", true)
+        val result = linux.run(ContainerFiles.exportReadCommand(guest), 60_000L)
+        if (result.exitCode != 0) {
+            val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
+            return ToolOutcome("读取待导出文件失败：" + displayWorkPath(guest) + "\n" + reason.take(500), true)
+        }
+        val bytes = runCatching { Base64.getMimeDecoder().decode(result.output.trim()) }.getOrNull()
+            ?: return ToolOutcome("导出失败：无法解码文件内容", true)
+        if (bytes.size > ContainerFiles.EXPORT_MAX_BYTES) {
+            return ToolOutcome("导出失败：文件超过 " + ContainerFiles.EXPORT_MAX_BYTES + " 字节上限", true)
+        }
+        val defaultName = guest.substringAfterLast('/')
+        val rawName = name.trim().ifEmpty { defaultName }
+        val safeName = rawName
+            .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_")
+            .trim()
+            .trim('.')
+            .take(120)
+        if (safeName.isBlank()) return ToolOutcome("导出文件名不合法", true)
+        val extension = safeName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = appContext.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return ToolOutcome("导出失败：系统下载目录不可写", true)
+                try {
+                    val stream = resolver.openOutputStream(uri)
+                        ?: return ToolOutcome("导出失败：无法打开目标文件", true)
+                    stream.use { it.write(bytes) }
+                    val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                    resolver.update(uri, done, null, null)
+                } catch (error: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    return ToolOutcome("导出失败：" + (error.message ?: "写入系统下载目录出错"), true)
+                }
+                ToolOutcome("已导出到手机「下载」目录：$safeName（" + formatBytes(bytes.size.toLong()) + "）")
+            } else {
+                val dir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: return ToolOutcome("导出失败：应用下载目录不可用", true)
+                if (!dir.exists()) dir.mkdirs()
+                val target = File(dir, safeName)
+                target.writeBytes(bytes)
+                ToolOutcome("已导出到应用下载目录：" + target.absolutePath + "（" + formatBytes(bytes.size.toLong()) + "）")
+            }
+        } catch (error: Throwable) {
+            ToolOutcome("导出失败：" + (error.message ?: "未知原因"), true)
+        }
     }
 
     override suspend fun httpRequest(
@@ -1174,6 +1795,108 @@ class AgentToolHost(
             }
         }
     }
+
+    private fun displayWorkPath(path: String): String = when {
+        path == ContainerFiles.HOME -> "/root"
+        path.startsWith(ContainerFiles.HOME + "/") -> path.removePrefix(ContainerFiles.HOME + "/")
+        else -> path
+    }
+
+    private fun parseStatLine(line: String): StatEntry? {
+        val parts = line.split("|", limit = 5)
+        if (parts.size < 5) return null
+        return StatEntry(
+            mtime = parts[0].toLongOrNull() ?: 0L,
+            type = parts[1],
+            size = parts[2].toLongOrNull() ?: 0L,
+            mode = parts[3],
+            path = parts[4],
+        )
+    }
+
+    private fun formatBytes(size: Long): String = when {
+        size >= 1024L * 1024L -> String.format(Locale.ROOT, "%.1f MB", size / (1024.0 * 1024.0))
+        size >= 1024L -> String.format(Locale.ROOT, "%.1f KB", size / 1024.0)
+        else -> size.toString() + " B"
+    }
+
+    private fun formatTime(epochSeconds: Long): String {
+        if (epochSeconds <= 0L) return "未知"
+        return runCatching {
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(epochSeconds * 1000L)) +
+                "（" + epochSeconds + "）"
+        }.getOrDefault(epochSeconds.toString())
+    }
+
+    private fun translateFileType(type: String): String {
+        val lower = type.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("directory") -> "目录"
+            lower.contains("symbolic") || lower.contains("link") -> "符号链接"
+            lower.contains("regular") || lower == "file" -> "普通文件"
+            lower.contains("character") -> "字符设备"
+            lower.contains("block") -> "块设备"
+            lower.contains("fifo") || lower.contains("pipe") -> "管道"
+            lower.contains("socket") -> "套接字"
+            else -> type
+        }
+    }
+
+    private suspend fun containerIsDirectory(guest: String): Boolean {
+        val q = ContainerFiles.quote(guest)
+        val result = linux.run("if [ -d $q ]; then echo D; else echo N; fi", 10_000L)
+        return result.output.lines().any { it.trim() == "D" }
+    }
+
+    private suspend fun containerPathKind(guest: String): String {
+        val q = ContainerFiles.quote(guest)
+        val result = linux.run(
+            "if [ -f $q ]; then echo F; elif [ -L $q ]; then echo L; elif [ -e $q ]; then echo O; else echo N; fi",
+            10_000L,
+        )
+        return result.output.lines().map { it.trim() }.lastOrNull { it in setOf("F", "L", "O", "N") } ?: "N"
+    }
+
+    private suspend fun readPatchFile(guest: String): PatchRead {
+        val result = linux.run(ContainerFiles.patchReadCommand(guest), 30_000L)
+        if (result.exitCode != 0) {
+            val out = result.output.trim()
+            if (result.exitCode == 2 && out.contains("文件不存在")) {
+                return PatchRead(ok = true, exists = false, content = null, error = null)
+            }
+            return PatchRead(
+                ok = false,
+                exists = false,
+                content = null,
+                error = out.ifEmpty { "退出码 " + result.exitCode }.take(400),
+            )
+        }
+        val bytes = runCatching { Base64.getMimeDecoder().decode(result.output.trim()) }.getOrNull()
+            ?: return PatchRead(ok = false, exists = false, content = null, error = "文件内容无法解码")
+        if (bytes.any { it == 0.toByte() }) {
+            return PatchRead(ok = false, exists = false, content = null, error = "文件包含二进制内容，apply_patch 只处理文本")
+        }
+        val content = String(bytes, Charsets.UTF_8)
+        if (!content.toByteArray(Charsets.UTF_8).contentEquals(bytes)) {
+            return PatchRead(ok = false, exists = false, content = null, error = "文件不是有效的 UTF-8 文本")
+        }
+        return PatchRead(ok = true, exists = true, content = content, error = null)
+    }
+
+    private data class StatEntry(
+        val mtime: Long,
+        val type: String,
+        val size: Long,
+        val mode: String,
+        val path: String,
+    )
+
+    private data class PatchRead(
+        val ok: Boolean,
+        val exists: Boolean,
+        val content: String?,
+        val error: String?,
+    )
 
     private fun searchCacheKey(parts: List<String>): String {
         val raw = parts.joinToString("\u001f")
