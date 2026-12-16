@@ -9,10 +9,10 @@
 
   /* ------------------------- 深色主题配色 ------------------------- */
   var THEME_BACKGROUND = '#0A0B0D';
-  var THEME_FOREGROUND = '#E6E8EC';
-  var THEME_CURSOR = '#E6E8EC';
+  var THEME_FOREGROUND = '#E8EBEF';
+  var THEME_CURSOR = '#F1F3F5';
   var THEME_CURSOR_ACCENT = '#0A0B0D';
-  var THEME_SELECTION = '#2A2F3A';
+  var THEME_SELECTION = '#2B3647';
 
   /* ------------------------- 终端参数 ------------------------- */
   var DEFAULT_FONT_SIZE = 14;
@@ -334,11 +334,14 @@
     try {
       terminal = new Terminal({
       /* 等宽字体栈，保证列宽一致，便于估算行列数 */
-      fontFamily: '"DejaVu Sans Mono", "Menlo", "Consolas", "Noto Sans Mono", "Liberation Mono", "Courier New", monospace',
+      fontFamily: '"JetBrains Mono", "Roboto Mono", "DejaVu Sans Mono", "Menlo", "Noto Sans Mono", "Courier New", monospace',
       fontSize: DEFAULT_FONT_SIZE,
       lineHeight: LINE_HEIGHT,
+      letterSpacing: 0.2,
       cursorBlink: true,
-      scrollback: 5000,
+      cursorStyle: 'bar',
+      cursorWidth: 2,
+      scrollback: 8000,
       convertEol: false,
       allowProposedApi: true,
       theme: {
@@ -346,7 +349,23 @@
         foreground: THEME_FOREGROUND,
         cursor: THEME_CURSOR,
         cursorAccent: THEME_CURSOR_ACCENT,
-        selectionBackground: THEME_SELECTION
+        selectionBackground: THEME_SELECTION,
+        black: '#1B1F27',
+        red: '#E86A6A',
+        green: '#63D68B',
+        yellow: '#E5B454',
+        blue: '#6CA8F1',
+        magenta: '#B88CF0',
+        cyan: '#54C7C3',
+        white: '#D5DAE1',
+        brightBlack: '#69717E',
+        brightRed: '#F58C8C',
+        brightGreen: '#86E6A7',
+        brightYellow: '#F2CB79',
+        brightBlue: '#8DBBF5',
+        brightMagenta: '#CDA8F5',
+        brightCyan: '#7DDAD6',
+        brightWhite: '#F5F7FA'
       }
     });
 

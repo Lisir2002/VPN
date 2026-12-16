@@ -2,6 +2,7 @@ package com.riolu.vpn.ui.chat
 
 import android.os.SystemClock
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -57,6 +58,7 @@ import com.riolu.vpn.core.model.ChatReplyKind
 import com.riolu.vpn.core.model.ChatThinking
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
+import com.riolu.vpn.ui.components.cardFill
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluType
@@ -552,9 +554,11 @@ private fun OpsCard(
     val t = LocalTokens.current
     val cardBackground = if (nested) t.bgBase else t.bgSurface
     val rowBackground = if (nested) t.bgSurface else t.bgFill
+    val waiting = ops.items.any { it.approval == ChatApproval.Pending }
     val running = ops.items.any { it.state == ChatOpState.Running }
     val key = "ops_" + ops.id
-    val expanded = toggles[key] ?: running
+    // 等待用户确认时强制展开，避免把确认入口折叠隐藏
+    val expanded = if (waiting) true else toggles[key] ?: running
     val meta = remember(ops) { opsMeta(ops) }
 
     Column(
@@ -570,18 +574,26 @@ private fun OpsCard(
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
+                    enabled = !waiting,
                 ) { toggles[key] = !expanded }
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (running) {
-                CircularProgressIndicator(
+            when {
+                waiting -> Icon(
+                    imageVector = RioluIcons.warning,
+                    contentDescription = null,
+                    tint = t.textSecondary,
+                    modifier = Modifier.size(15.dp),
+                )
+
+                running -> CircularProgressIndicator(
                     modifier = Modifier.size(14.dp),
                     strokeWidth = 1.5.dp,
                     color = t.textSecondary,
                 )
-            } else {
-                Icon(
+
+                else -> Icon(
                     imageVector = RioluIcons.layers,
                     contentDescription = null,
                     tint = t.textTertiary,
@@ -591,7 +603,11 @@ private fun OpsCard(
             Spacer(modifier = Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (running) "操作 · 执行中" else "操作 · " + ops.items.size + " 项",
+                    text = when {
+                        waiting -> "操作 · 等待确认"
+                        running -> "操作 · 执行中"
+                        else -> "操作 · " + ops.items.size + " 项"
+                    },
                     style = RioluType.captionLarge.copy(fontWeight = FontWeight.Medium),
                     color = t.textPrimary,
                 )
@@ -663,7 +679,18 @@ private fun OpRow(
                 modifier = Modifier.weight(1f),
             )
             Spacer(modifier = Modifier.width(8.dp))
-            when (item.state) {
+            if (item.approval == ChatApproval.Pending) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = RioluIcons.warning,
+                        contentDescription = null,
+                        tint = t.textSecondary,
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(text = "等待确认", style = RioluType.caption, color = t.textSecondary)
+                }
+            } else when (item.state) {
                 ChatOpState.Done -> Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
                         imageVector = RioluIcons.check,
@@ -718,36 +745,132 @@ private fun OpRow(
             )
         }
         if (item.approval == ChatApproval.Pending) {
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "这次调用需要你确认",
-                style = RioluType.caption,
-                color = t.textSecondary,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Spacer(modifier = Modifier.height(10.dp))
+            ApprovalPanel(item = item, onDecision = onDecision)
+        }
+    }
+}
+
+/**
+ * 工具调用确认卡片。
+ *
+ * 上部说明这次调用需要确认，中间用一行勾选项决定本次会话是否记住，
+ * 底部并排放拒绝与允许两个按钮；确认后卡片随调用状态一起消失。
+ */
+@Composable
+private fun ApprovalPanel(
+    item: ChatOp,
+    onDecision: (Boolean, Boolean) -> Unit,
+) {
+    val t = LocalTokens.current
+    var trust by remember(item.id) { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(cardFill(t))
+            .border(1.dp, t.border, shape)
+            .padding(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(t.bgFill),
+                contentAlignment = Alignment.Center,
             ) {
-                RioluButton(
-                    text = "允许一次",
-                    onClick = { onDecision(true, false) },
-                    style = RioluButtonStyle.Primary,
-                    modifier = Modifier.weight(1f),
-                )
-                RioluButton(
-                    text = "本次会话允许",
-                    onClick = { onDecision(true, true) },
-                    style = RioluButtonStyle.Secondary,
-                    modifier = Modifier.weight(1f),
-                )
-                RioluButton(
-                    text = "拒绝",
-                    onClick = { onDecision(false, false) },
-                    style = RioluButtonStyle.Outline,
-                    modifier = Modifier.weight(1f),
+                Icon(
+                    imageVector = RioluIcons.warning,
+                    contentDescription = null,
+                    tint = t.textPrimary,
+                    modifier = Modifier.size(15.dp),
                 )
             }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "需要你确认",
+                    style = RioluType.captionLarge.copy(fontWeight = FontWeight.Medium),
+                    color = t.textPrimary,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "允许后才会执行这次调用，拒绝会告知模型",
+                    style = RioluType.caption,
+                    color = t.textSecondary,
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) { trust = !trust }
+                .padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val boxShape = RoundedCornerShape(5.dp)
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(boxShape)
+                    .background(if (trust) t.textPrimary else Color.Transparent)
+                    .then(
+                        if (trust) {
+                            Modifier
+                        } else {
+                            Modifier.border(1.5.dp, t.borderStrong, boxShape)
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (trust) {
+                    Icon(
+                        imageVector = RioluIcons.check,
+                        contentDescription = null,
+                        tint = t.textInverse,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "本次会话内不再询问此工具",
+                    style = RioluType.caption,
+                    color = if (trust) t.textPrimary else t.textSecondary,
+                )
+                Spacer(modifier = Modifier.height(1.dp))
+                Text(
+                    text = "只对 " + item.name + " 生效，离开对话页后失效",
+                    style = RioluType.caption,
+                    color = t.textTertiary,
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            RioluButton(
+                text = "拒绝",
+                onClick = { onDecision(false, false) },
+                style = RioluButtonStyle.Outline,
+                modifier = Modifier.weight(1f),
+            )
+            RioluButton(
+                text = "允许",
+                onClick = { onDecision(true, trust) },
+                style = RioluButtonStyle.Primary,
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 }

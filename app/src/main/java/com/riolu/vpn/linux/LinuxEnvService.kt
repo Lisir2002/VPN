@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
+import android.util.Log
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -87,15 +88,18 @@ class LinuxEnvService : Service() {
         val started = try {
             NativeExec.spawn(argv.toTypedArray(), envp, cwd, cols, rows)
         } catch (error: Throwable) {
+            Log.w("LinuxEnvService", "启动会话异常", error)
             send(callback, id, LinuxEnvBinder.EVENT_FAILURE, "启动失败：" + (error.message ?: "未知原因"))
             return
         }
         if (started == null || started.size < 2) {
+            Log.w("LinuxEnvService", "启动失败：无法创建本地进程，nativeLoaded=" + NativeExec.loaded)
             send(callback, id, LinuxEnvBinder.EVENT_FAILURE, "启动失败：无法创建本地进程")
             return
         }
         val running = Running(id, started[0], started[1], callback)
         sessions[id] = running
+        Log.i("LinuxEnvService", "会话已启动 pid=" + running.pid + " argv=" + argv.firstOrNull())
         Thread({ pump(running) }, "linux-env-reader").start()
     }
 
@@ -149,6 +153,7 @@ class LinuxEnvService : Service() {
                 send(running.callback, running.id, LinuxEnvBinder.EVENT_OUTPUT, buffer.copyOf(read))
             } else if (read == -2) {
                 val code = NativeExec.waitFor(running.pid)
+                Log.i("LinuxEnvService", "会话结束 id=" + running.id + " exit=" + code)
                 send(running.callback, running.id, LinuxEnvBinder.EVENT_EXIT, code)
                 break
             } else if (read == -1) {
