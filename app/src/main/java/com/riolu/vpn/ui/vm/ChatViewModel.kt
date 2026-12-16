@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
@@ -157,6 +158,79 @@ internal class LoopState {
         for (i in 0 until clean.length - 1) result += clean.substring(i, i + 2)
         return result
     }
+}
+
+/** 把本轮已完成的工具操作压成简短进度块，附在系统提示词末尾，防止模型重复已完成步骤 */
+internal fun buildProgressSummary(rounds: List<AiToolRound>): String {
+    if (rounds.isEmpty()) return ""
+    val lines = mutableListOf<String>()
+    rounds.takeLast(8).forEach { round ->
+        val results = round.results.associateBy { it.callId }
+        round.calls.forEach { call ->
+            val result = results[call.id]
+            val args = runCatching { JSONObject(call.arguments.ifBlank { "{}" }) }.getOrNull()
+            val detail = when (call.name) {
+                "write_file", "edit_file", "read_file" -> args?.optString("path").orEmpty()
+                "shell" -> args?.optString("command").orEmpty().replace(Regex("\\s+"), " ").take(80)
+                else -> args?.toString().orEmpty().take(60)
+            }
+            val status = when {
+                result == null -> "未返回"
+                result.isError -> "失败"
+                else -> "成功"
+            }
+            lines += "- " + call.name + "（" + status + "）" + if (detail.isNotBlank()) "：" + detail else ""
+        }
+    }
+    if (lines.isEmpty()) return ""
+    return "\n\n## 本轮执行进度（系统同步）\n" +
+        "以下操作已经执行过，不要再次调用相同工具重复这些步骤：\n" +
+        lines.joinToString("\n") + "\n" +
+        "请基于以上结果直接继续下一步；文件已经写好时请启动服务、验证结果或回复用户，不要重新创建相似文件。"
+}
+
+/** 把 JSON 对象字符串列表编码成 JSON 数组，保留对象结构而不是字符串数组 */
+internal fun encodeRawJsonArray(items: List<String>): String {
+    if (items.isEmpty()) return ""
+    return JSONArray().apply {
+        items.forEach { raw ->
+            runCatching { JSONObject(raw) }.getOrNull()?.let { put(it) }
+        }
+    }.toString()
+}
+
+/**
+ * 计算一轮自动压缩结果。
+ *
+ * 进行中的工具轮次保留为结构化 rounds，不折叠丢失 tool_calls、tool 结果与
+ * reasoning_content；只在超过阈值时把更早的轮次折入摘要，并始终保留最近两轮结构化往返。
+ */
+internal fun resolveContextCompression(
+    history: List<ChatMessage>,
+    rounds: List<AiToolRound>,
+    existing: ConversationContextSummary?,
+    onPlan: (ContextCompressionPlan) -> Unit = {},
+): Pair<List<ChatMessage>, List<AiToolRound>> {
+    if (rounds.isNotEmpty()) {
+        val olderRounds = rounds.dropLast(2)
+        if (olderRounds.isNotEmpty()) {
+            val olderHistory = history + ContextCompressionEngine.flattenToolRounds(olderRounds)
+            ContextCompressionEngine.plan(olderHistory, existing)?.let { plan ->
+                onPlan(plan)
+                return plan.history to rounds.takeLast(2)
+            }
+        }
+        ContextCompressionEngine.plan(history, existing)?.let { plan ->
+            onPlan(plan)
+            return plan.history to rounds.toList()
+        }
+        return ContextCompressionEngine.applySummary(history, existing) to rounds.toList()
+    }
+    ContextCompressionEngine.plan(history, existing)?.let { plan ->
+        onPlan(plan)
+        return plan.history to emptyList()
+    }
+    return ContextCompressionEngine.applySummary(history, existing) to emptyList()
 }
 
 /**
@@ -353,6 +427,7 @@ class ChatViewModel(
         // 整个回答过程中已经发生的工具往返都要带给模型，不能只保留最后一轮
         val toolRounds = mutableListOf<AiToolRound>()
         val callHistory = mutableMapOf<String, CallHistory>()
+        val usedCallIds = mutableSetOf<String>()
         val loopState = LoopState()
         var listToolsExhausted = false
         var consecutiveBlocked = 0
@@ -386,8 +461,9 @@ class ChatViewModel(
                 // 多轮工具之后上下文可能变长，每轮开始前把工具往返也纳入自动压缩
                 val (nextHistory, remainingRounds) = autoCompressContext(history, toolRounds)
                 history = nextHistory
+                val keptRounds = remainingRounds.toList()
                 toolRounds.clear()
-                toolRounds.addAll(remainingRounds)
+                toolRounds.addAll(keptRounds)
             }
             currentSegmentId = UUID.randomUUID().toString()
             liveThinking = StringBuilder()
@@ -399,14 +475,16 @@ class ChatViewModel(
             dirty = true
 
             val calls = mutableListOf<AiToolCall>()
-            var reasoningItemJson = ""
+            val thinkingBlocks = mutableListOf<String>()
+            val reasoningItems = LinkedHashMap<String, String>()
             val availableSpecs = repo.agentTools.map { it.spec }.filterNot {
                 listToolsExhausted && it.name == "list_tools"
             }
+            val progress = buildProgressSummary(toolRounds)
             val turn = AiTurn(
                 history = history,
                 tools = availableSpecs,
-                systemPrompt = agentPrompt.text,
+                systemPrompt = if (progress.isEmpty()) agentPrompt.text else agentPrompt.text + progress,
                 rounds = toolRounds.toList(),
             )
             repo.streamAiChat(provider, model, turn).collect { event ->
@@ -427,7 +505,12 @@ class ChatViewModel(
 
                     is AiChatEvent.ToolCall -> calls += event.call
 
-                    is AiChatEvent.ReasoningItem -> reasoningItemJson = event.raw
+                    is AiChatEvent.ReasoningItem -> {
+                        val id = runCatching { JSONObject(event.raw).optString("id") }.getOrDefault("")
+                        reasoningItems[id.ifBlank { event.raw }] = event.raw
+                    }
+
+                    is AiChatEvent.ThinkingBlock -> thinkingBlocks += event.raw
 
                     AiChatEvent.Done -> Unit
 
@@ -435,6 +518,20 @@ class ChatViewModel(
                 }
             }
 
+            if (calls.isNotEmpty()) {
+                // 保证每次工具调用 ID 在整轮回答里唯一，防止上游复用或缺失 ID 导致结果配对错乱
+                val normalized = calls.map { call ->
+                    val id = if (call.id.isBlank() || call.id in usedCallIds) {
+                        "call_" + UUID.randomUUID().toString().replace("-", "").take(16)
+                    } else {
+                        call.id
+                    }
+                    usedCallIds += id
+                    if (id == call.id) call else call.copy(id = id)
+                }
+                calls.clear()
+                calls.addAll(normalized)
+            }
             if (calls.isEmpty()) {
                 // 没有工具调用，这一轮就是最终答复
                 liveReplyKind = ChatReplyKind.Final
@@ -472,7 +569,9 @@ class ChatViewModel(
                 calls = calls,
                 results = results,
                 thinking = roundThinking,
-                reasoningItemJson = reasoningItemJson,
+                reasoningItemJson = reasoningItems.values.lastOrNull().orEmpty(),
+                reasoningItemsJson = encodeRawJsonArray(reasoningItems.values.toList()),
+                thinkingBlocksJson = encodeRawJsonArray(thinkingBlocks),
             )
         }
     }
@@ -496,21 +595,13 @@ class ChatViewModel(
         rounds: List<AiToolRound>,
     ): Pair<List<ChatMessage>, List<AiToolRound>> {
         val existing = repo.conversationContextSummary(conversationId)
-        val combined = if (rounds.isEmpty()) {
-            history
-        } else {
-            history + ContextCompressionEngine.flattenToolRounds(rounds)
-        }
-        val plan = ContextCompressionEngine.plan(combined, existing)
-        if (plan != null) {
+        return resolveContextCompression(history, rounds, existing) { plan ->
             saveCompressionPlan(plan)
             RioluLogger.i(
                 TOOL_LOG_TAG,
                 "自动压缩上下文：${plan.compressedMessages} 条消息，估算 ${plan.beforeTokens}→${plan.afterTokens} token（${plan.triggerReason}）",
             )
-            return plan.history to emptyList()
         }
-        return ContextCompressionEngine.applySummary(history, existing) to rounds
     }
 
     private fun saveCompressionPlan(plan: ContextCompressionPlan): ConversationContextSummary {

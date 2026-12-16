@@ -15,6 +15,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import com.riolu.vpn.core.model.AiProtocol
 import com.riolu.vpn.core.model.AiProvider
 import org.junit.Test
 
@@ -314,5 +315,134 @@ class AiChatClientTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun Anthropic思考块带签名原样回传() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "event: content_block_start\n" +
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" +
+                        "event: content_block_delta\n" +
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"先写文件\"}}\n\n" +
+                        "event: content_block_delta\n" +
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc\"}}\n\n" +
+                        "event: content_block_stop\n" +
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+                        "event: content_block_start\n" +
+                        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"write_file\",\"input\":{}}}\n\n" +
+                        "event: content_block_delta\n" +
+                        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"index.html\\\"}\"}}\n\n" +
+                        "event: content_block_stop\n" +
+                        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
+                        "event: message_stop\n" +
+                        "data: {\"type\":\"message_stop\"}\n\n",
+                ),
+        )
+        server.start()
+        try {
+            val provider = AiProvider(
+                id = "anth",
+                name = "MiMo Anthropic",
+                apiKey = "test-key",
+                baseUrl = server.url("/v1").toString().trimEnd('/'),
+                protocol = AiProtocol.Anthropic,
+            )
+            val events = AiChatClient.stream(
+                provider,
+                "mimo-v2.6-flash",
+                AiTurn(history = listOf(userMessage("写页面")), systemPrompt = "规则"),
+            ).toList()
+            val call = events.filterIsInstance<AiChatEvent.ToolCall>().single().call
+            assertEquals("toolu_1", call.id)
+            val block = events.filterIsInstance<AiChatEvent.ThinkingBlock>().single().raw
+            assertEquals("sig_abc", JSONObject(block).getString("signature"))
+
+            val body = AiChatClient.buildAnthropicBody(
+                "mimo-v2.6-flash",
+                AiTurn(
+                    history = listOf(userMessage("写页面")),
+                    systemPrompt = "规则",
+                    rounds = listOf(
+                        AiToolRound(
+                            thinking = "先写文件",
+                            calls = listOf(call),
+                            results = listOf(AiToolResult(call.id, "write_file", "已写入")),
+                            thinkingBlocksJson = "[" + block + "]",
+                        ),
+                    ),
+                ),
+            )
+            val assistant = body.getJSONArray("messages").getJSONObject(1)
+            val content = assistant.getJSONArray("content")
+            assertEquals("thinking", content.getJSONObject(0).getString("type"))
+            assertEquals("先写文件", content.getJSONObject(0).getString("thinking"))
+            assertEquals("sig_abc", content.getJSONObject(0).getString("signature"))
+            assertEquals("tool_use", content.getJSONObject(1).getString("type"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun 流式缺失工具调用ID时每次生成不同ID() = runBlocking {
+        val server = MockWebServer()
+        repeat(2) {
+            server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "text/event-stream")
+                    .setBody(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{}\"}}]}}]}\n\n" +
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    ),
+            )
+        }
+        server.start()
+        try {
+            val provider = AiProvider(
+                id = "noid",
+                name = "Relay",
+                apiKey = "k",
+                baseUrl = server.url("/v1").toString().trimEnd('/'),
+            )
+            val first = AiChatClient.stream(
+                provider,
+                "mimo-v2.6-flash",
+                AiTurn(history = listOf(userMessage("一")), systemPrompt = "规则"),
+            ).toList().filterIsInstance<AiChatEvent.ToolCall>().single().call.id
+            val second = AiChatClient.stream(
+                provider,
+                "mimo-v2.6-flash",
+                AiTurn(history = listOf(userMessage("二")), systemPrompt = "规则"),
+            ).toList().filterIsInstance<AiChatEvent.ToolCall>().single().call.id
+            assertTrue(first.isNotBlank())
+            assertTrue(second.isNotBlank())
+            assertTrue(first != second)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun MiMo空思考时仍回传reasoning_content字段() {
+        val body = AiChatClient.buildOpenAiBody(
+            "mimo-v2.6-pro",
+            AiTurn(
+                history = listOf(userMessage("写页面")),
+                systemPrompt = "规则",
+                rounds = listOf(
+                    AiToolRound(
+                        calls = listOf(AiToolCall("c1", "write_file", "{}")),
+                        results = listOf(AiToolResult("c1", "write_file", "ok")),
+                    ),
+                ),
+            ),
+        )
+        val assistant = body.getJSONArray("messages").getJSONObject(2)
+        assertTrue(assistant.has("reasoning_content"))
+        assertEquals("", assistant.getString("reasoning_content"))
     }
 }

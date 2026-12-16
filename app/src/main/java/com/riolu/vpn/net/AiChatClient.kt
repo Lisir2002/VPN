@@ -25,6 +25,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /** 一次流式对话里收到的增量：思考、正文、工具调用、结束或错误 */
@@ -34,6 +35,8 @@ sealed interface AiChatEvent {
     data class ToolCall(val call: AiToolCall) : AiChatEvent
     /** Responses 协议返回的推理条目原文，后续请求要按原结构回传 */
     data class ReasoningItem(val raw: String) : AiChatEvent
+    /** Anthropic 协议返回的思考块原文，带签名时后续请求要原样回传 */
+    data class ThinkingBlock(val raw: String) : AiChatEvent
     data object Done : AiChatEvent
     data class Error(val message: String) : AiChatEvent
 }
@@ -233,7 +236,9 @@ object AiChatClient {
                     JSONObject().apply {
                         put("role", "assistant")
                         put("content", text)
-                        if (round.thinking.isNotBlank()) put("reasoning_content", round.thinking)
+                        if (round.thinking.isNotBlank() || isMimoModel(model)) {
+                            put("reasoning_content", round.thinking)
+                        }
                         put(
                             "tool_calls",
                             JSONArray().apply {
@@ -329,16 +334,29 @@ object AiChatClient {
         }
         turn.toolRounds().forEach { round ->
             val text = round.text.trim()
-            val rawReasoning = round.reasoningItemJson.trim()
-            val parsedReasoning = if (rawReasoning.isNotEmpty()) {
-                runCatching { JSONObject(rawReasoning) }.getOrNull()
-            } else {
-                null
+            val parsedReasoningItems = mutableListOf<JSONObject>()
+            val rawReasoningArray = round.reasoningItemsJson.trim().takeIf { it.isNotEmpty() }?.let { raw ->
+                runCatching { JSONArray(raw) }.getOrNull()
             }
-            if (parsedReasoning != null && parsedReasoning.optString("type") == "reasoning") {
-                // 优先原样回传模型返回的推理条目，保留 id、内容结构和状态字段
-                input.put(parsedReasoning)
-            } else if (round.thinking.isNotBlank() && isMimoModel(model)) {
+            if (rawReasoningArray != null) {
+                for (i in 0 until rawReasoningArray.length()) {
+                    val item = rawReasoningArray.optJSONObject(i) ?: continue
+                    if (item.optString("type") == "reasoning") parsedReasoningItems += item
+                }
+            }
+            if (parsedReasoningItems.isEmpty()) {
+                val rawReasoning = round.reasoningItemJson.trim()
+                val parsedReasoning = if (rawReasoning.isNotEmpty()) {
+                    runCatching { JSONObject(rawReasoning) }.getOrNull()
+                } else {
+                    null
+                }
+                if (parsedReasoning != null && parsedReasoning.optString("type") == "reasoning") {
+                    parsedReasoningItems += parsedReasoning
+                }
+            }
+            parsedReasoningItems.forEach { input.put(it) }
+            if (parsedReasoningItems.isEmpty() && round.thinking.isNotBlank() && isMimoModel(model)) {
                 input.put(
                     JSONObject().apply {
                         put("type", "reasoning")
@@ -373,14 +391,32 @@ object AiChatClient {
                 )
             }
             round.calls.forEach { call ->
-                input.put(
-                    JSONObject().apply {
+                val raw = if (call.rawItemJson.isNotBlank()) {
+                    runCatching { JSONObject(call.rawItemJson) }.getOrNull()
+                } else {
+                    null
+                }
+                if (raw != null && raw.optString("type") == "function_call") {
+                    // 只保留 Responses 规范字段，避免上游严格过滤未知字段时报错
+                    val item = JSONObject().apply {
                         put("type", "function_call")
+                        if (raw.optString("id").isNotEmpty()) put("id", raw.optString("id"))
                         put("call_id", call.id)
-                        put("name", call.name)
-                        put("arguments", call.arguments.ifBlank { "{}" })
-                    },
-                )
+                        put("name", raw.optString("name").ifBlank { call.name })
+                        put("arguments", raw.optString("arguments").ifBlank { call.arguments.ifBlank { "{}" } })
+                        if (raw.optString("status").isNotEmpty()) put("status", raw.optString("status"))
+                    }
+                    input.put(item)
+                } else {
+                    input.put(
+                        JSONObject().apply {
+                            put("type", "function_call")
+                            put("call_id", call.id)
+                            put("name", call.name)
+                            put("arguments", call.arguments.ifBlank { "{}" })
+                        },
+                    )
+                }
             }
             round.calls.forEach { call ->
                 val result = round.results.firstOrNull { it.callId == call.id }
@@ -428,7 +464,7 @@ object AiChatClient {
         }
     }
 
-    private fun buildAnthropicBody(model: String, turn: AiTurn): JSONObject {
+    internal fun buildAnthropicBody(model: String, turn: AiTurn): JSONObject {
         val merged = mergeHistory(turn.history).toMutableList()
         if (merged.isNotEmpty() && merged.first().first == ChatRole.Assistant) {
             merged.add(0, ChatRole.User to "继续")
@@ -451,6 +487,17 @@ object AiChatClient {
                         put(
                             "content",
                             JSONArray().apply {
+                                val rawBlocks = if (round.thinkingBlocksJson.isNotBlank()) {
+                                    runCatching { JSONArray(round.thinkingBlocksJson) }.getOrNull()
+                                } else {
+                                    null
+                                }
+                                if (rawBlocks != null) {
+                                    for (i in 0 until rawBlocks.length()) {
+                                        val block = rawBlocks.optJSONObject(i) ?: continue
+                                        if (block.optString("type") == "thinking") put(block)
+                                    }
+                                }
                                 if (text.isNotEmpty()) {
                                     put(
                                         JSONObject().apply {
@@ -507,7 +554,7 @@ object AiChatClient {
             put("model", model)
             val system = turn.systemPrompt.trim()
             if (system.isNotEmpty()) put("system", system)
-            put("max_tokens", 4096)
+            put("max_tokens", 16384)
             put("stream", true)
             put("messages", messages)
             if (turn.tools.isNotEmpty()) {
@@ -675,8 +722,9 @@ object AiChatClient {
         emit: (AiChatEvent) -> Unit,
     ) {
         val responseApi = provider.protocol == AiProtocol.OpenAi && provider.responseApi
+        val anthropicBlocks = mutableMapOf<Int, JSONObject>()
         readSse(source) { event, payload ->
-            handleSse(provider.protocol, responseApi, event, payload, calls, emit)
+            handleSse(provider.protocol, responseApi, event, payload, calls, emit, anthropicBlocks)
         }
     }
 
@@ -716,6 +764,7 @@ object AiChatClient {
         payload: String,
         calls: ToolCallCollector,
         emit: (AiChatEvent) -> Unit,
+        anthropicBlocks: MutableMap<Int, JSONObject> = mutableMapOf(),
     ): Boolean {
         if (payload.trim() == "[DONE]") return true
         val root = runCatching { JSONObject(payload) }.getOrNull() ?: return false
@@ -727,7 +776,7 @@ object AiChatClient {
                     handleOpenAiChunk(root, calls, emit)
                 }
 
-            AiProtocol.Anthropic -> handleAnthropicEvent(event, root, calls, emit)
+            AiProtocol.Anthropic -> handleAnthropicEvent(event, root, calls, emit, anthropicBlocks)
             AiProtocol.Gemini -> handleGeminiChunk(root, calls, emit)
         }
     }
@@ -847,6 +896,7 @@ object AiChatClient {
                 val output = root.optJSONObject("response")?.optJSONArray("output")
                 if (output != null) {
                     val emittedIds = mutableSetOf<String>()
+                    var emittedFunctionCall = false
                     for (i in 0 until output.length()) {
                         val item = output.optJSONObject(i) ?: continue
                         when (item.optString("type")) {
@@ -857,19 +907,21 @@ object AiChatClient {
                                 if (name.isEmpty()) continue
                                 val callId = item.optString("call_id").ifBlank { key }
                                 if (callId.isEmpty() || !emittedIds.add(callId)) continue
+                                emittedFunctionCall = true
                                 emit(
                                     AiChatEvent.ToolCall(
                                         AiToolCall(
                                             id = callId,
                                             name = name,
                                             arguments = item.optString("arguments"),
+                                            rawItemJson = item.toString(),
                                         ),
                                     ),
                                 )
                             }
                         }
                     }
-                    calls.clear()
+                    if (emittedFunctionCall) calls.clear()
                 }
                 return true
             }
@@ -895,15 +947,29 @@ object AiChatClient {
         root: JSONObject,
         calls: ToolCallCollector,
         emit: (AiChatEvent) -> Unit,
+        blocks: MutableMap<Int, JSONObject>,
     ): Boolean {
         val type = root.optString("type").ifBlank { event.orEmpty() }
         when (type) {
             "content_block_delta" -> {
                 val delta = root.optJSONObject("delta") ?: return false
+                val index = root.optInt("index", 0)
                 when (delta.optString("type")) {
                     "thinking_delta" -> {
                         val text = delta.optString("thinking")
-                        if (text.isNotEmpty()) emit(AiChatEvent.Thinking(text))
+                        if (text.isNotEmpty()) {
+                            val block = blocks[index]
+                            if (block != null) block.put("thinking", block.optString("thinking") + text)
+                            emit(AiChatEvent.Thinking(text))
+                        }
+                    }
+
+                    "signature_delta" -> {
+                        val signature = delta.optString("signature")
+                        if (signature.isNotEmpty()) {
+                            val block = blocks[index]
+                            if (block != null) block.put("signature", block.optString("signature") + signature)
+                        }
                     }
 
                     "text_delta" -> {
@@ -912,7 +978,7 @@ object AiChatClient {
                     }
 
                     "input_json_delta" -> {
-                        val key = "idx" + root.optInt("index", 0)
+                        val key = "idx" + index
                         val partial = delta.optString("partial_json")
                         if (partial.isNotEmpty()) calls.appendArgs(key, partial)
                     }
@@ -921,9 +987,20 @@ object AiChatClient {
 
             "content_block_start" -> {
                 val block = root.optJSONObject("content_block") ?: return false
+                val index = root.optInt("index", 0)
                 when (block.optString("type")) {
+                    "thinking" -> {
+                        blocks[index] = JSONObject().apply {
+                            put("type", "thinking")
+                            put("thinking", block.optString("thinking"))
+                            if (block.optString("signature").isNotEmpty()) {
+                                put("signature", block.optString("signature"))
+                            }
+                        }
+                    }
+
                     "tool_use" -> {
-                        val key = "idx" + root.optInt("index", 0)
+                        val key = "idx" + index
                         val id = block.optString("id")
                         if (id.isNotEmpty()) calls.open(key, id)
                         val name = block.optString("name")
@@ -933,7 +1010,9 @@ object AiChatClient {
             }
 
             "content_block_stop" -> {
-                val key = "idx" + root.optInt("index", 0)
+                val index = root.optInt("index", 0)
+                blocks.remove(index)?.let { block -> emit(AiChatEvent.ThinkingBlock(block.toString())) }
+                val key = "idx" + index
                 val call = calls.take(key)
                 if (call != null) emit(AiChatEvent.ToolCall(call))
             }
@@ -1045,12 +1124,19 @@ object AiChatClient {
                             "function_call" -> {
                                 val id = item.optString("call_id").ifBlank { item.optString("id") }
                                 val name = item.optString("name")
-                                if (id.isNotEmpty()) calls.open(id, id)
-                                if (name.isNotEmpty()) calls.appendName(id, name)
                                 val arguments = item.optString("arguments")
-                                if (arguments.isNotEmpty()) calls.setArgs(id, arguments)
-                                val call = calls.take(id)
-                                if (call != null) emit(AiChatEvent.ToolCall(call))
+                                if (id.isNotEmpty() && name.isNotEmpty()) {
+                                    emit(
+                                        AiChatEvent.ToolCall(
+                                            AiToolCall(
+                                                id = id,
+                                                name = name,
+                                                arguments = arguments,
+                                                rawItemJson = item.toString(),
+                                            ),
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1073,6 +1159,7 @@ object AiChatClient {
                         val block = content.optJSONObject(i) ?: continue
                         when (block.optString("type")) {
                             "thinking" -> {
+                                emit(AiChatEvent.ThinkingBlock(block.toString()))
                                 val text = block.optString("thinking")
                                 if (text.isNotEmpty()) emit(AiChatEvent.Thinking(text))
                             }
@@ -1217,7 +1304,7 @@ object AiChatClient {
             val item = items[key] ?: return null
             if (item.name.isEmpty()) return null
             return AiToolCall(
-                id = item.id.ifEmpty { "call_" + key },
+                id = item.id.ifEmpty { "call_" + UUID.randomUUID().toString().replace("-", "").take(16) },
                 name = item.name,
                 arguments = item.args.toString(),
             )

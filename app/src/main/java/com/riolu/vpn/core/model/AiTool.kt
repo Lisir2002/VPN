@@ -20,6 +20,8 @@ data class AiToolCall(
     val id: String,
     val name: String,
     val arguments: String,
+    /** Responses 协议返回的 function_call 条目原文，回传时保留 id、status 等字段 */
+    val rawItemJson: String = "",
 )
 
 /** 一次工具调用的执行结果 */
@@ -39,6 +41,10 @@ data class AiToolRound(
     val thinking: String = "",
     /** Responses 协议返回的推理条目原文（JSON 字符串），多轮请求时优先原样回传 */
     val reasoningItemJson: String = "",
+    /** Responses 协议返回的全部推理条目原文（JSON 数组字符串），按顺序回传 */
+    val reasoningItemsJson: String = "",
+    /** Anthropic 协议返回的思考块原文（JSON 数组字符串），带签名时一并回传 */
+    val thinkingBlocksJson: String = "",
 )
 
 /**
