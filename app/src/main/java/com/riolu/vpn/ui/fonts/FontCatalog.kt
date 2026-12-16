@@ -62,6 +62,8 @@ object FontCatalog {
     private val client = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
+        // 只允许 https 内部跳转，禁止被重定向降级到明文
+        .followSslRedirects(false)
         .build()
 
     private val _packs = MutableStateFlow<List<FontPack>>(emptyList())

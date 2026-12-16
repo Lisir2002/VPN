@@ -26,7 +26,8 @@ object KernelManifest {
 
     /**
      * GitHub 前缀代理：把原始地址整段接在后面即可。
-     * 代理站由社区维护，可用性会变，所以内容一律按清单里的校验值核对。
+     * 代理站由社区维护，能看到请求的地址与访问来源，可在设置里关闭；
+     * 可用性会变，内容一律按清单里的校验值核对。
      */
     val mirrors = listOf(
         "https://gh-proxy.com/",
@@ -37,10 +38,10 @@ object KernelManifest {
         "https://gh-proxy.net/",
     )
 
-    /** 一条地址的全部候选线路：直连排第一，代理兜底 */
+    /** 一条地址的全部候选线路：直连排第一，代理兜底；关闭公共镜像时只保留直连 */
     fun candidates(rawUrl: String): List<String> = buildList {
         add(rawUrl)
-        mirrors.forEach { add(it + rawUrl) }
+        if (DownloadMirrors.enabled) mirrors.forEach { add(it + rawUrl) }
     }
 
     /** 清单的全部候选线路 */

@@ -63,6 +63,8 @@ object AiChatClient {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
+        // 只允许 https 内部跳转，禁止被重定向降级到明文
+        .followSslRedirects(false)
         .build()
 
     private class ChatRequestException(message: String) : Exception(message)

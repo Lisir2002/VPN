@@ -61,6 +61,8 @@ object ChunkedDownload {
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
+        // 只允许 https 内部跳转，禁止被重定向降级到明文
+        .followSslRedirects(false)
         .build()
 
     /** 一个分块：起止字节（都包含）与它落盘的片段文件 */

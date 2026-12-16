@@ -2,6 +2,7 @@ package com.riolu.vpn.linux
 
 import android.content.Context
 import com.riolu.vpn.log.RioluLogger
+import com.riolu.vpn.vpn.DownloadMirrors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -103,6 +104,8 @@ class LinuxEnvStore(private val context: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        // 只允许 https 内部跳转，禁止被重定向降级到明文
+        .followSslRedirects(false)
         .build()
 
     val envDir: File = File(context.filesDir, "env")
@@ -189,7 +192,8 @@ class LinuxEnvStore(private val context: Context) {
         workDir.setWritable(true, false)
         workDir.setExecutable(true, false)
         libDir.setReadable(true, false)
-        libDir.setWritable(true, false)
+        // 库目录里是会被执行的 proot 运行时，只允许应用自己写，其它身份只能读与执行
+        libDir.setWritable(true, true)
         libDir.setExecutable(true, false)
         tmpDir.setReadable(true, false)
         tmpDir.setWritable(true, false)
@@ -211,21 +215,33 @@ class LinuxEnvStore(private val context: Context) {
     private fun copyRuntimeLibs() {
         val nativeDir = context.applicationInfo.nativeLibraryDir
         val manifest = manifest() ?: return
-        manifest.runtime.keys.forEach { name ->
+        manifest.runtime.values.forEach { asset ->
+            val name = asset.file
             val source = File(nativeDir, name)
             val target = File(libDir, name)
             if (!source.exists()) return@forEach
-            if (target.exists() && target.length() == source.length()) {
+            if (target.exists() && target.length() == source.length() && matchesDigest(target, asset)) {
                 target.setReadable(true, false)
                 target.setExecutable(true, false)
                 return@forEach
             }
             runCatching {
                 source.copyTo(target, overwrite = true)
+                if (!matchesDigest(target, asset)) {
+                    target.delete()
+                    RioluLogger.e(TAG, "运行时库校验不通过，已丢弃：$name")
+                    return@forEach
+                }
                 target.setReadable(true, false)
                 target.setExecutable(true, false)
             }
         }
+    }
+
+    /** 清单里写了摘要就必须对得上；没写摘要时不做额外判断 */
+    private fun matchesDigest(file: File, asset: LinuxEnvAsset): Boolean {
+        if (asset.sha256.isBlank()) return true
+        return runCatching { sha256(file).equals(asset.sha256, ignoreCase = true) }.getOrDefault(false)
     }
 
     /** 老版本把压缩包直接落在 rootfs.tar.gz，升级后接着用它 */
@@ -350,7 +366,11 @@ class LinuxEnvStore(private val context: Context) {
         stagingDir.deleteRecursively()
         backupDir.deleteRecursively()
         val manifestTotal = manifest.rootfsSize
-        val sources = manifest.sources.ifEmpty { listOf(LinuxEnvSource("官方源", manifest.rootfsUrl)) }
+        val sources = if (DownloadMirrors.enabled) {
+            manifest.sources.ifEmpty { listOf(LinuxEnvSource("官方源", manifest.rootfsUrl)) }
+        } else {
+            listOf(LinuxEnvSource("官方源", manifest.rootfsUrl))
+        }
         val maxAttempts = sources.size.coerceAtLeast(1)
         var lastError = "下载失败，请检查网络后重试"
         RioluLogger.i(

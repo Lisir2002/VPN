@@ -89,3 +89,33 @@ fun RioluNavRow(
         }
     }
 }
+
+/**
+ * 开关设置行：左侧标题与说明，右侧开关。
+ */
+@Composable
+fun RioluSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+) {
+    val t = LocalTokens.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = RioluSpace.md, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = title, style = RioluType.body, color = t.textPrimary)
+            subtitle?.let {
+                Spacer(modifier = Modifier.size(2.dp))
+                Text(text = it, style = RioluType.caption, color = t.textTertiary)
+            }
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        RioluSwitch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}

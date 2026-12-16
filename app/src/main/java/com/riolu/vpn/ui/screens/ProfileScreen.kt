@@ -46,6 +46,7 @@ import com.riolu.vpn.ui.components.ScreenPadding
 import com.riolu.vpn.ui.components.RioluDivider
 import com.riolu.vpn.ui.components.RioluIconButton
 import com.riolu.vpn.ui.components.RioluNavRow
+import com.riolu.vpn.ui.components.RioluSwitchRow
 import com.riolu.vpn.ui.components.RioluTag
 import com.riolu.vpn.ui.components.RioluTopBar
 import com.riolu.vpn.ui.components.SectionTitle
@@ -87,7 +88,7 @@ fun ProfileScreen(
     isGuest: Boolean = false,
     onLogin: (() -> Unit)? = null,
 ) {
-    // T-Profile：10 处 collectAsState 聚合为单一 ProfileUiState，交互与视觉零变化
+    // 多个 StateFlow 聚合为单一 ProfileUiState，交互与视觉保持不变
     val vm: ProfileViewModel = viewModel(factory = ProfileViewModel.factory(repo))
     val state by vm.uiState.collectAsState()
     val user = state.user
@@ -288,6 +289,13 @@ fun ProfileScreen(
                         title = "分应用代理",
                         value = routingSummary,
                         onClick = { page = ProfilePage.Routing.name },
+                    )
+                    RioluDivider()
+                    RioluSwitchRow(
+                        title = "公共下载镜像",
+                        subtitle = "关闭后只直连 GitHub 与 Alpine 官方源，不向第三方代理暴露访问记录",
+                        checked = state.downloadMirrorsEnabled,
+                        onCheckedChange = { vm.setDownloadMirrors(it) },
                     )
                     RioluDivider()
                     RioluNavRow(

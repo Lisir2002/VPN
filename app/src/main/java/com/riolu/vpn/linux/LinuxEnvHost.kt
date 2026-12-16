@@ -20,23 +20,29 @@ internal class LinuxEnvHost(private val context: Context, private val store: Lin
      * [command] 是要在 rootfs 里执行的程序与参数。
      * 宿主工作目录与临时目录分别绑到 guest 的 /root 与 /tmp：
      * 终端里写的文件模型也能读到，guest 里也有可写的家目录与临时目录。
+     * 只绑运行必需的 /dev；[bindProc] 为真时再绑 /proc（隔离进程里给 ps 等命令用），
+     * 不再挂宿主 /sys，降级到宿主进程时也不暴露宿主 /proc。
      */
-    fun buildCommand(command: List<String>): Pair<List<String>, Map<String, String>> {
+    fun buildCommand(
+        command: List<String>,
+        bindProc: Boolean = true,
+    ): Pair<List<String>, Map<String, String>> {
         val proot = File(nativeDir, "libproot.so").absolutePath
         val workDir = store.workDir.absolutePath
         val tmpDir = store.tmpDir.absolutePath
-        val argv = listOf(
-            proot,
-            "--rootfs=" + store.rootfsDir.absolutePath,
-            "--bind=/dev",
-            "--bind=/proc",
-            "--bind=/sys",
-            "--bind=" + workDir + ":/root",
-            "--bind=" + tmpDir + ":/tmp",
+        val argv = buildList {
+            add(proot)
+            add("--rootfs=" + store.rootfsDir.absolutePath)
+            add("--bind=/dev")
+            if (bindProc) add("--bind=/proc")
+            add("--bind=" + workDir + ":/root")
+            add("--bind=" + tmpDir + ":/tmp")
             // 以 root 身份进入，用户态里权限判断才正常
-            "-0",
-            "-w", "/root",
-        ) + command
+            add("-0")
+            add("-w")
+            add("/root")
+            addAll(command)
+        }
         val env = mapOf(
             // loader 决定 guest 程序怎么被装载起来
             "PROOT_LOADER" to File(nativeDir, "libproot-loader.so").absolutePath,

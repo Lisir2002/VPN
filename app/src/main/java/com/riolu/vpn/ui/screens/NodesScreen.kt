@@ -126,7 +126,7 @@ fun NodesScreen(
     onLogin: (() -> Unit)? = null,
 ) {
     val t = LocalTokens.current
-    // T05 推广：9 处 collectAsState 聚合为单一 NodesUiState，交互与视觉零变化
+    // 多处 collectAsState 聚合为单一 NodesUiState
     val vm: NodesViewModel = viewModel(factory = NodesViewModel.factory(repo))
     val state by vm.uiState.collectAsState()
     val nodes = state.nodes

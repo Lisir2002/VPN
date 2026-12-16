@@ -2,6 +2,8 @@ package com.riolu.vpn.ui.screens.profile
 
 import android.annotation.SuppressLint
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
@@ -40,6 +42,7 @@ import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
@@ -47,6 +50,9 @@ import java.nio.charset.StandardCharsets
 
 /** 终端页的背景色：与页面里的 xterm 主题一致，加载瞬间不会闪白 */
 private val TerminalBackground = Color(0xFF0A0B0D)
+
+/** 终端页面与脚本都来自安装包内 assets，只允许访问这个前缀 */
+private const val TERMINAL_ASSET_PREFIX = "file:///android_asset/xterm/"
 
 /**
  * 终端页：本地 Linux 环境里的一个交互 shell。
@@ -172,10 +178,45 @@ internal fun TerminalScreen(
                         settings.builtInZoomControls = false
                         settings.displayZoomControls = false
                         settings.textZoom = 100
+                        // 页面只加载安装包内的终端资源，禁止任何网络加载与跨源文件访问
+                        settings.allowContentAccess = false
+                        settings.allowFileAccessFromFileURLs = false
+                        settings.allowUniversalAccessFromFileURLs = false
+                        settings.blockNetworkLoads = true
                         setBackgroundColor(0xFF0A0B0D.toInt())
                         addJavascriptInterface(bridge, "AndroidBridge")
                         webViewClient = object : WebViewClient() {
+                            /** 终端页面不需要跳转，任何导航一律拦下 */
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                            ): Boolean = true
+
+                            @Suppress("DEPRECATION")
+                            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+
+                            /** 只放行本地 assets 资源，其它请求直接拒绝 */
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                            ): WebResourceResponse? {
+                                val url = request?.url?.toString().orEmpty()
+                                if (url.startsWith(TERMINAL_ASSET_PREFIX)) return null
+                                return WebResourceResponse(
+                                    "text/plain",
+                                    "utf-8",
+                                    403,
+                                    "Forbidden",
+                                    emptyMap(),
+                                    ByteArrayInputStream(ByteArray(0)),
+                                )
+                            }
+
                             override fun onPageFinished(view: WebView?, url: String?) {
+                                if (url?.startsWith(TERMINAL_ASSET_PREFIX) != true) {
+                                    view?.stopLoading()
+                                    return
+                                }
                                 view?.requestFocus()
                             }
                         }

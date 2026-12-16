@@ -23,7 +23,7 @@ import kotlinx.coroutines.launch
 /**
  * 首页聚合状态：把 Repository 的多路 StateFlow 合成单一不可变快照。
  *
- * 试点约定：VM 只经 [Repository] facade 取数，不直接触 PortalClient/CoreApi；
+ * 状态流转约定：VM 只经 [Repository] facade 取数，不直接触 PortalClient/CoreApi；
  * 后续屏幕推广沿用同一模式。
  */
 data class HomeUiState(
@@ -83,7 +83,7 @@ private data class Chunk4(
 )
 
 /**
- * 首页 ViewModel 试点：聚合 21 处 collectAsState 为单一 [HomeUiState]。
+ * 首页 ViewModel：聚合多处 collectAsState 为单一 [HomeUiState]。
  *
  * 状态源仍是 app 级 [Repository]，VM 本身在 Activity 重建时保留，
  * 合成流随订阅共享，旋转/深色切换不丢状态、不重复触发测速。

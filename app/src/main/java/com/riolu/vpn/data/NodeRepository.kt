@@ -8,6 +8,7 @@ import com.riolu.vpn.log.Diagnostics
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.PortalClient
 import com.riolu.vpn.net.PortalParser
+import com.riolu.vpn.net.SecretStore
 import com.riolu.vpn.net.SubscriptionParser
 import com.riolu.vpn.vpn.CoreApi
 import com.riolu.vpn.vpn.CoreManager
@@ -36,6 +37,7 @@ import java.net.Socket
  */
 class NodeRepository(
     private val context: Context,
+    private val store: SecretStore,
     private val portal: PortalClient,
     private val coreApi: CoreApi,
     private val notice: MutableStateFlow<String?>,
@@ -44,10 +46,10 @@ class NodeRepository(
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val favoritePrefs = context.getSharedPreferences("riolu_favorites", Context.MODE_PRIVATE)
 
-    /** 冷启动快照：节点先拿上次的顶上，站点校验在后台慢慢跑 */
-    private val cachePrefs = context.getSharedPreferences("riolu_cache", Context.MODE_PRIVATE)
+    /** 旧版本明文保存的收藏与节点快照，首次读取时迁移进加密存储并清掉明文 */
+    private val legacyFavoritePrefs = context.getSharedPreferences("riolu_favorites", Context.MODE_PRIVATE)
+    private val legacyCachePrefs = context.getSharedPreferences("riolu_cache", Context.MODE_PRIVATE)
 
     val nodes = MutableStateFlow<List<NodeInfo>>(emptyList())
     val delays = MutableStateFlow<Map<String, Int>>(emptyMap())
@@ -77,7 +79,7 @@ class NodeRepository(
 
     /** 把上次看到的节点读回内存，界面可以先显示内容再等刷新 */
     fun restoreNodesCache() {
-        cachePrefs.getString(KEY_NODES, null)?.let { raw ->
+        readEncrypted(KEY_NODES, legacyCachePrefs)?.let { raw ->
             runCatching {
                 val array = JSONArray(raw)
                 val list = buildList {
@@ -111,7 +113,16 @@ class NodeRepository(
                     .put("online", node.online)
             )
         }
-        cachePrefs.edit().putString(KEY_NODES, array.toString()).apply()
+        store.put(KEY_NODES, array.toString())
+    }
+
+    /** 先读加密存储；没有时把旧明文迁移过来并清理 */
+    private fun readEncrypted(key: String, legacy: android.content.SharedPreferences): String? {
+        store.get(key)?.let { return it }
+        val plain = legacy.getString(key, null) ?: return null
+        store.put(key, plain)
+        legacy.edit().remove(key).apply()
+        return plain
     }
 
     suspend fun refreshNodes(): Boolean = try {
@@ -293,7 +304,13 @@ class NodeRepository(
             if (!add(name)) remove(name)
         }
         favorites.value = next
-        favoritePrefs.edit().putStringSet(KEY_FAVORITES, next).apply()
+        saveFavorites(next)
+    }
+
+    private fun saveFavorites(names: Set<String>) {
+        val array = JSONArray()
+        names.forEach { array.put(it) }
+        store.put(KEY_FAVORITES, array.toString())
     }
 
     /**
@@ -328,13 +345,19 @@ class NodeRepository(
         }
     }
 
-    /** 退出登录时清节点侧会话态；收藏是用户本地偏好，保留 */
+    /** 退出登录时清节点侧会话态与本地订阅配置；收藏是用户本地偏好，保留 */
     fun clearOnLogout() {
         nodes.value = emptyList()
         delays.value = emptyMap()
+        timeouts.value = emptyMap()
+        measuringNames.value = emptySet()
         selected.value = null
         subscribedAt.value = 0L
+        endpoints = emptyMap()
         stopAutoTest()
+        store.remove(KEY_NODES)
+        legacyCachePrefs.edit().remove("nodes").apply()
+        CoreManager.clearLocalConfig(context)
     }
 
     private suspend fun loadEndpoints(): Map<String, SubscriptionParser.Endpoint> {
@@ -382,8 +405,23 @@ class NodeRepository(
         Diagnostics.note("portal", message)
     }
 
-    private fun loadFavorites(): Set<String> =
-        favoritePrefs.getStringSet(KEY_FAVORITES, emptySet()).orEmpty()
+    private fun loadFavorites(): Set<String> {
+        readEncrypted(KEY_FAVORITES, legacyFavoritePrefs)?.let { raw ->
+            val parsed = runCatching {
+                val array = JSONArray(raw)
+                buildSet {
+                    for (index in 0 until array.length()) add(array.optString(index))
+                }.filterTo(mutableSetOf()) { it.isNotBlank() }
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        val legacy = legacyFavoritePrefs.getStringSet("favorites", emptySet()).orEmpty()
+        if (legacy.isNotEmpty()) {
+            saveFavorites(legacy)
+            legacyFavoritePrefs.edit().remove("favorites").apply()
+        }
+        return legacy
+    }
 
     /**
      * 订阅里有三条 vmess 记录是站点公告（客服邮箱、官网地址、支持范围），
@@ -394,8 +432,8 @@ class NodeRepository(
         name.contains("@") || name.startsWith("官网") || name.startsWith("支持AI")
 
     private companion object {
-        const val KEY_NODES = "nodes"
-        const val KEY_FAVORITES = "favorites"
+        const val KEY_NODES = "node_cache"
+        const val KEY_FAVORITES = "node_favorites"
         const val HANDSHAKE_TIMEOUT_MILLIS = 3000
         const val AUTO_TEST_INTERVAL_MILLIS = 10_000L
     }

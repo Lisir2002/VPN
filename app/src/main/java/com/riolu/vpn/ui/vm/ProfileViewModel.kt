@@ -33,7 +33,7 @@ import kotlinx.coroutines.launch
 /**
  * Profile 组聚合状态：我的、内核、更新、关于、主题、账号、线路弹层与使用页共用的不可变快照。
  *
- * 沿用 HomeViewModel / NodesViewModel 的试点约定：VM 只经 [Repository] facade 取数，
+ * 状态流转约定：VM 只经 [Repository] facade 取数，
  * 不直接触 PortalClient/CoreApi；字体目录与安装状态是 app 级单例 StateFlow，
  * 与首页直接取 TunnelStateHolder.status 同理，直接参与合成而不引入额外包装。
  */
@@ -79,6 +79,8 @@ data class ProfileUiState(
     val catalogHint: String? = null,
     // AI 供应商
     val aiProviders: List<AiProvider> = emptyList(),
+    // 下载
+    val downloadMirrorsEnabled: Boolean = true,
 )
 
 /** 分片中间态：combine 一次最多 5 路，30 路分 6 片，前 5 片再合成一个头片 */
@@ -141,6 +143,7 @@ private data class ProfileHead(
 private data class ProfileChunk7(
     val kernelPaused: Boolean,
     val appDownloadPaused: Boolean,
+    val downloadMirrorsEnabled: Boolean,
 )
 
 /**
@@ -215,8 +218,9 @@ class ProfileViewModel(
         combine(
             repo.kernelPaused,
             repo.appDownloadPaused,
-        ) { kernelPaused, appDownloadPaused ->
-            ProfileChunk7(kernelPaused, appDownloadPaused)
+            repo.downloadMirrorsEnabled,
+        ) { kernelPaused, appDownloadPaused, mirrors ->
+            ProfileChunk7(kernelPaused, appDownloadPaused, mirrors)
         },
         repo.aiProviders,
     ) { head, c6, c7, providers ->
@@ -254,6 +258,7 @@ class ProfileViewModel(
             packStates = c6.packStates,
             catalogHint = c6.catalogHint,
             aiProviders = providers,
+            downloadMirrorsEnabled = c7.downloadMirrorsEnabled,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -316,6 +321,8 @@ class ProfileViewModel(
     fun installAppUpdate() = repo.installAppUpdate()
 
     fun postNotice(text: String) = repo.postNotice(text)
+
+    fun setDownloadMirrors(enabled: Boolean) = repo.setDownloadMirrors(enabled)
 
     // —— 线路 ——
 

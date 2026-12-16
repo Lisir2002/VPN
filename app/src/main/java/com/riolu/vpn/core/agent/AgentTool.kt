@@ -50,8 +50,9 @@ interface ToolHost {
  * 内置工具清单。
  *
  * 只给模型四种能力：跑命令、读文件、写文件、发请求。
- * 跑命令能改动设备上的东西，执行前必须让用户点头；
- * 读写限定在工作目录内，发请求只允许 http 与 https。
+ * 跑命令能改动设备上的东西，写文件会变更工作目录内容，发请求会向外部地址发送数据，
+ * 这三类执行前必须让用户点头；读取工作目录内的文本文件不改动任何状态，直接执行。
+ * 读写限定在工作目录内，发请求只允许访问公网 http/https 地址。
  */
 object AgentTools {
 
@@ -122,6 +123,7 @@ object AgentTools {
                 )
                 .put("required", JSONArray().put("path").put("content")),
         ),
+        needsApproval = true,
         run = { args -> host.writeFile(args.optString("path"), args.optString("content")) },
     )
 
@@ -150,6 +152,7 @@ object AgentTools {
                 )
                 .put("required", JSONArray().put("url")),
         ),
+        needsApproval = true,
         run = { args ->
             host.httpRequest(
                 url = args.optString("url"),

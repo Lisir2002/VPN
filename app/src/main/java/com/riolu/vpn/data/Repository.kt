@@ -24,6 +24,7 @@ import com.riolu.vpn.vpn.AppDownloadProgress
 import com.riolu.vpn.vpn.AppRelease
 import com.riolu.vpn.vpn.AppRoutingMode
 import com.riolu.vpn.vpn.CoreApi
+import com.riolu.vpn.vpn.DownloadMirrors
 import com.riolu.vpn.vpn.KernelPackage
 import com.riolu.vpn.vpn.KernelProgress
 import com.riolu.vpn.vpn.KernelStage
@@ -33,6 +34,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.WebSocket
 
@@ -43,8 +46,8 @@ import okhttp3.WebSocket
  * 以及留在 facade 的 UI 反馈三态与流量观察。
  */
 class Repository(
-    /** 应用上下文：本地 Linux 环境与工具执行要用到私有目录 */
-    appContext: android.content.Context,
+    /** 应用上下文：本地 Linux 环境、工具执行与下载偏好要用到 */
+    private val appContext: android.content.Context,
     /** UI 反馈三态由容器持有并注入各域，facade 直接暴露同一引用 */
     val notice: MutableStateFlow<String?>,
     val lastError: MutableStateFlow<String?>,
@@ -67,6 +70,15 @@ class Repository(
 
     /** 模型可以调用的工具清单 */
     val agentTools: List<AgentTool> = AgentTools.registry(AgentToolHost(linuxEnv))
+
+    /** 公共下载镜像是否开启：关闭后所有下载只直连官方源 */
+    private val _downloadMirrorsEnabled = MutableStateFlow(DownloadMirrors.enabled)
+    val downloadMirrorsEnabled: StateFlow<Boolean> = _downloadMirrorsEnabled.asStateFlow()
+
+    fun setDownloadMirrors(enabled: Boolean) {
+        DownloadMirrors.setEnabled(appContext, enabled)
+        _downloadMirrorsEnabled.value = enabled
+    }
 
     // —— 流量观察（facade 持有：写 TunnelStateHolder 与 UI 三字段映射同源）——
     val speed = MutableStateFlow(Speed())

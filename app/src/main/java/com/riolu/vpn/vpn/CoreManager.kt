@@ -31,6 +31,17 @@ object CoreManager {
     /** 实际交给内核的运行配置：订阅原文补上隧道参数 */
     private fun runtimeConfig(context: Context): File = File(context.filesDir, "runtime.yaml")
 
+    /** 删除本地订阅配置与运行时配置，退出登录时调用，避免换账号后沿用旧订阅 */
+    fun clearLocalConfig(context: Context) {
+        listOf(configFile(context), runtimeConfig(context)).forEach { file ->
+            runCatching {
+                if (file.exists() && !file.delete()) {
+                    RioluLogger.w(TAG, "删除配置文件失败：" + file.name)
+                }
+            }
+        }
+    }
+
     /** 控制接口凭据，只存在本机，随机生成一次后复用 */
     fun secret(store: SecretStore): String {
         store.get(SECRET_KEY)?.let { return it }

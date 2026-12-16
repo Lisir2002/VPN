@@ -26,8 +26,8 @@ android {
         applicationId = "com.riolu.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 50
-        versionName = "0.0.1-rc50"
+        versionCode = 51
+        versionName = "0.0.1-rc51"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -101,12 +101,26 @@ android {
     }
 }
 
+// 把许可全文与第三方声明打进安装包 assets/licenses，随 APK 一起分发
+val copyLicenseAssets = tasks.register<Copy>("copyLicenseAssets") {
+    into(layout.buildDirectory.dir("generated/licenseAssets/licenses"))
+    from(rootProject.file("LICENSE"))
+    from(rootProject.file("THIRD_PARTY_NOTICES.md"))
+    from(rootProject.file("licenses"))
+}
+val licenseAssetsDir = layout.buildDirectory.dir("generated/licenseAssets").get().asFile
+android.sourceSets.getByName("main").assets.srcDir(licenseAssetsDir)
+tasks.named("preBuild").configure { dependsOn(copyLicenseAssets) }
+tasks.configureEach {
+    if (name.startsWith("merge") && name.endsWith("Assets")) dependsOn(copyLicenseAssets)
+}
+
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.09.00"))
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.activity:activity-compose:1.12.4")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.4")
-    // T05 ViewModel 试点：HomeViewModel 聚合首页多路状态流
+    // ViewModel 聚合首页多路状态流
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.4")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")

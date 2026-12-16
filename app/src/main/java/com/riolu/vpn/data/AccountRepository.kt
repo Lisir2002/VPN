@@ -29,8 +29,8 @@ enum class RefreshOutcome { Ok, NetworkError, SessionExpired }
 /**
  * 账号域仓储：登录 / 会话 / 用户 / 签到 / 流量明细 / 线路 / 快照缓存。
  *
- * N3/N5 语义落点：三态（Ok / NetworkError / Denied）下
- * 只有业务确认（Denied）才登出，网络瞬断一律保留本地状态与快照。
+ * 三态（Ok / NetworkError / Denied）下只有业务确认（Denied）才登出，
+ * 网络瞬断一律保留本地状态与快照；退出登录会清掉本地订阅配置。
  */
 class AccountRepository(
     private val context: Context,
@@ -237,7 +237,7 @@ class AccountRepository(
                     refreshFlow()
                 }
                 RefreshOutcome.NetworkError -> {
-                    // ★ N3 核心：瞬断不登出，沿用本地快照，下次周期再验
+                    // 瞬断不登出，沿用本地快照，下次周期再验
                     RioluLogger.w("Repository", "后台校验遇网络异常，沿用本地快照")
                 }
                 RefreshOutcome.SessionExpired -> {
@@ -273,7 +273,7 @@ class AccountRepository(
 
     suspend fun login(email: String, password: String, remember: Boolean): String? {
         busy.value = true
-        return try {
+        val error: String? = try {
             when (val outcome = portal.login(email, password, remember)) {
                 is LoginOutcome.Success -> {
                     RioluLogger.i("Repository", "登录成功")
@@ -299,6 +299,11 @@ class AccountRepository(
         } finally {
             busy.value = false
         }
+        if (error == null) {
+            // 换账号登录后强制用新账号的订阅覆盖本地配置，不沿用旧账号的节点
+            nodes.updateSubscription()
+        }
+        return error
     }
 
     suspend fun refreshAll() {
@@ -352,7 +357,7 @@ class AccountRepository(
             true
         }
         is PortalResult.NetworkError -> {
-            // ★ N5 核心：瞬断保留旧列表，不清空、不报会话失效
+            // 瞬断保留旧列表，不清空、不报会话失效
             report("流量明细刷新失败（网络异常），已保留上次数据")
             false
         }

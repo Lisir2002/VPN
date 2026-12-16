@@ -13,8 +13,10 @@ import java.io.File
  * 本地 Linux 环境的门面。
  *
  * 对外给三件事：把环境准备好、查看环境状态、在里面开一个会话。
- * 正常情况下进程跑在隔离服务里；隔离服务连不上或者拿不到文件权限时
- * 退回宿主进程执行，功能不缺但隔离降级，界面上会标出当前模式。
+ * 命令默认必须跑在隔离服务里；隔离服务连不上或拿不到文件权限时，
+ * 模型触发的命令直接拒绝执行，不会退回应用主进程。
+ * 终端页是用户自己敲命令，隔离不可用时可以退回宿主进程，
+ * 界面上会明确标出「宿主进程（隔离降级）」。
  */
 class LinuxEnv(private val context: Context) {
 
@@ -67,22 +69,31 @@ class LinuxEnv(private val context: Context) {
         return store.install()
     }
 
-    /** 在环境里跑一条命令，返回输出与退出码 */
+    /**
+     * 在隔离环境里跑一条命令，返回输出与退出码。
+     *
+     * 模型触发的命令不允许退回宿主进程执行：宿主进程用应用自己的 uid 运行，
+     * 能读到应用私有数据，隔离服务不可用时宁可失败也不降低隔离级别。
+     */
     suspend fun run(command: String, timeoutMs: Long): RunResult {
         if (!store.isInstalled()) {
             return RunResult("本地 Linux 环境还没装好，请先在「我的 → Linux 环境」里下载安装。", 127)
         }
         store.prepareDirs()
-        val session = open(listOf("/bin/sh", "-lc", command), 120, 40, capture = true)
-            ?: return RunResult("无法启动本地环境：既连不上隔离服务，也起不了本地进程。", 126)
-        return session.waitFor(timeoutMs)
+        val session = open(listOf("/bin/sh", "-lc", command), 120, 40, capture = true, allowLocalFallback = false)
+            ?: return RunResult("隔离进程当前不可用，命令未执行（不会退回应用主进程运行）。", 126)
+        return try {
+            session.waitFor(timeoutMs)
+        } finally {
+            session.close()
+        }
     }
 
-    /** 开一个交互会话，供终端页使用 */
+    /** 开一个交互会话，供终端页使用；隔离不可用时允许退回宿主进程并标明降级 */
     suspend fun openInteractive(cols: Int, rows: Int): LinuxSession? {
         if (!store.isInstalled()) return null
         store.prepareDirs()
-        return open(listOf("/bin/sh", "-l"), cols, rows, capture = false)
+        return open(listOf("/bin/sh", "-l"), cols, rows, capture = false, allowLocalFallback = true)
     }
 
     /** 开一个会话执行命令 */
@@ -91,6 +102,7 @@ class LinuxEnv(private val context: Context) {
         cols: Int,
         rows: Int,
         capture: Boolean,
+        allowLocalFallback: Boolean,
     ): LinuxSession? {
         // 宿主进程的工作目录先切到可写目录，guest 里的工作目录由 proot 的 -w 决定
         val hostCwd = store.workDir.absolutePath
@@ -107,12 +119,13 @@ class LinuxEnv(private val context: Context) {
                 writePaths = listOf(store.tmpDir.absolutePath, store.workDir.absolutePath),
             )
             if (allowed) {
-                val (prootArgv, env) = host.buildCommand(argv)
+                val (prootArgv, env) = host.buildCommand(argv, bindProc = true)
                 val remote = client.open(prootArgv, env, hostCwd, cols, rows, capture)
                 if (remote != null) return remote
             }
         }
-        // 隔离进程不可用时退回宿主进程执行，功能不缺，隔离降级
+        if (!allowLocalFallback) return null
+        // 终端页等用户主动操作的会话才允许降级；宿主进程里只绑 /dev，不暴露宿主 /proc
         val id = "local-" + System.currentTimeMillis()
         val session = LinuxSession(id, local, LinuxSession.MODE_LOCAL, capture)
         val opened = local.open(id, argv, hostCwd, cols, rows) { event -> session.deliver(event) }

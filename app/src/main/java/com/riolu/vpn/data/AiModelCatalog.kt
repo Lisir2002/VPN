@@ -34,6 +34,8 @@ object AiModelCatalog {
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        // 只允许 https 内部跳转，禁止被重定向降级到明文
+        .followSslRedirects(false)
         .build()
 
     /** 一页响应：模型列表与下一页游标（没有下一页时为空） */

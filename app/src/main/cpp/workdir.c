@@ -81,9 +81,8 @@ Java_com_riolu_vpn_vpn_NativeWorkDir_nativeRestore(JNIEnv *env, jclass clazz) {
 }
 
 /*
- * 探测一个文件描述符是否仍然有效、属于什么类型。
- * 返回的字符串里带着符号链接目标和文件类型，用于确认隧道有没有被接管。
- * 无效时返回以 "error:" 开头的串。
+ * 读取文件描述符对应的符号链接目标，用于确认隧道描述符是否被替换。
+ * 返回读取到的符号链接目标，失败时返回以 "error:" 开头的串。
  */
 JNIEXPORT jstring JNICALL
 Java_com_riolu_vpn_vpn_NativeWorkDir_nativeInspectFd(JNIEnv *env, jclass clazz, jint fd) {

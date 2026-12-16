@@ -16,9 +16,9 @@ Android VPN 客户端，包名 `com.riolu.vpn`。界面用 Kotlin + Jetpack Comp
 - 对话列表：本机保存的 agent 对话可新建、重命名、置顶、删除、搜索与长按拖动排序；左滑时卡片不动，操作画布从右侧展开（整块不透明）
 - 对话聊天：进入对话可接入已启用的 AI 供应商模型流式对话，思考过程单独成块并可折叠，回复支持 Markdown、代码块与数学公式；列表首位有只读的内置「对话流演示」
 - AI 供应商设置：支持 OpenAI、Anthropic 与 Gemini 三种上游格式，可配名称、API Key、Base URL、自定义请求头、并发上限与新版接口开关，密钥加密存本机；编辑页底栏可切到「模型」一键拉取模型列表并选默认模型
-- 本地 Linux 环境：应用内置一套真正的 Linux 用户态（Alpine），模型可以在里面执行命令、读写文件；环境按需下载安装，命令跑在独立进程身份的隔离服务里
-- 终端：完整可用的终端页，交互 shell 直接跑在本地 Linux 环境里，和模型共用工作目录
-- 工具调用：模型可以调用运行命令、读取文件、写入文件与发送请求，执行前会先问过你；调用的参数、输出与耗时都留在时间线里
+- 本地 Linux 环境：应用内置一套真正的 Linux 用户态（Alpine），模型可以在里面执行命令、读写文件；环境按需下载安装，模型发起的命令只会跑在独立进程身份的隔离服务里，隔离服务不可用时直接拒绝，不会退回应用主进程执行
+- 终端：完整可用的终端页，交互 shell 直接跑在本地 Linux 环境里，和模型共用工作目录；隔离服务不可用时终端页会标明已降级到本地模式
+- 工具调用：模型可以调用运行命令、读取文件、写入文件与发送请求；运行命令、写入文件与发送请求执行前会先问过你，读取工作目录内的文件不询问；调用的参数、输出与耗时都留在时间线里
 
 ## 技术栈
 
@@ -73,6 +73,7 @@ keyPassword=...
 内核与字体都不进安装包，按清单在运行时下载。
 
 - 内核：`kernel.json` 给出版本、地址、大小与 SHA-256；下载把直连与公共代理线路放在一起抢答式探测，哪条先应答先用哪条并缓存几分钟，支持分段的线路分块并行取回再拼装，断线换线续传，落盘前核对摘要。
+- 公共下载镜像：内核、应用更新与 Linux 用户态默认会尝试第三方公共代理下载，代理站可以看到请求地址与访问来源；可在「我的 - 应用设置 - 公共下载镜像」关闭，关闭后只直连 GitHub 与 Alpine 官方源。
 - 字体：`fonts/fonts.json` 给出包名、地址、摘要与说明。新增字体只需把压缩包放进 `fonts/`、跑一次 `python3 scripts/fonts-manifest.py`、补上中文名与说明后提交，无需改代码或发版。
 - Linux 用户态：rootfs 不随包分发，首次使用时从 Alpine 镜像下载（清单里配置了官方源与国内镜像，会自动切换），支持断点续传，校验 SHA-256 后解包到暂存目录再替换正式目录；随包的运行时（proot 与 loader）取自 Termux 的 aarch64 包，依赖名改写脚本见 `scripts/patch-elf-needed.py`，取包脚本见 `scripts/fetch-linux-env.sh`。
 
@@ -100,6 +101,13 @@ Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CH
 | `KEY_PASSWORD` | 密钥口令 |
 | `MANIFEST_SIGNING_KEY` | 清单 Ed25519 私钥 PEM 的 base64 |
 
+## 网络与安全
+
+- 模型发起的网络请求只允许访问公网 http/https 地址，回环、私网、链路本地与保留地址一律拒绝，重定向逐跳重新校验。
+- 应用内 HTTP 客户端关闭了 https 到明文的跨协议重定向；门户请求的重定向每一跳都要求 https 且主机在门户白名单内。
+- 退出登录会删除本地订阅配置与运行配置，换账号登录后强制用新账号订阅覆盖；节点收藏与对话记录保留在本机。
+- 内核、字体与 Linux 用户态资源下载均核对清单中的 SHA-256 后才使用；本地 Linux 运行时的原生库在部署时逐个按清单校验摘要。
+
 ## 权限说明
 
 | 权限 | 用途 |
@@ -120,8 +128,9 @@ Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CH
 - 搜索挂在顶栏：页面持有 `rememberSearchState()`，交给自己与顶栏共用
 - 登录态共四种：检查中、未登录、游客与已登录；游客模式只开放本地功能，账号与订阅相关入口会引导登录
 - 日志统一经 `log/RioluLogger` 写入：发布版保留 INFO 及以上到内存与文件，logcat 只保留 WARN 及以上；日志行格式变化时同步更新 `LogEntryParser`
-- 对话列表由 `data/ConversationRepository` 落盘到本机 SharedPreferences（`riolu_conversations`），JSON 编解码集中在 `ConversationCodec` 并配单元测试；置顶在前、其余按更新时间倒序
-- 对话消息由同一个仓储落盘到 `riolu_conversation_messages`，编解码集中在 `ChatCodec`；内置演示对话的消息硬编码在 `DemoConversation`，不落盘也不可修改
+- 对话列表与节点缓存由 `SecretStore` 加密后落盘，不写普通 SharedPreferences；旧版本明文数据首次启动时自动迁移并清理。对话 JSON 编解码集中在 `ConversationCodec` 并配单元测试；置顶在前、其余按更新时间倒序
+- 对话消息由同一个仓储加密落盘，编解码集中在 `ChatCodec`；内置演示对话的消息硬编码在 `DemoConversation`，不落盘也不可修改
+- 应用自身被排除在 VPN 之外：门户、订阅、内核与应用更新、AI 对话等请求由应用直接发出，不经过隧道；本地 Linux 环境里由模型执行的命令同样不经过隧道，只有被代理的应用流量走隧道
 - 聊天请求在 `net/AiChatClient` 里按协议解析 SSE 流（OpenAI Chat/Responses、Anthropic、Gemini），流式事件交给 `ui/vm/ChatViewModel` 组装时间线
 - 回复渲染自写轻量 Markdown 解析（`core/model/MarkdownParser`）+ 原生 Compose 组件，公式用 jlatexmath-android 画成位图并缓存
 - AI 供应商配置模型在 `core/model/AiProvider.kt`，默认请求地址与鉴权头由 `AiEndpoints` 统一推导（OpenAI 走 /chat/completions 或 /responses，Anthropic 走 /v1/messages 并要求 anthropic-version，Gemini 走 generateContent 或 /v1beta/interactions），界面只展示预览不再自己拼路径
@@ -135,4 +144,6 @@ Actions 核对 tag 与 `versionName` 一致后构建正式签名包，并把 `CH
 
 本项目自有代码采用 MIT License，见 `LICENSE`。
 
-第三方组件与字体授权见 `THIRD_PARTY_NOTICES.md` 与 `licenses/`（含 GPL-3.0 与 OFL-1.1 全文）；字体资源包遵循各自授权，逐项记录在 `fonts/LICENSES.md`。
+由于应用分发包含以 GNU GPL v3.0 许可的 mihomo 组件，应用整体的分发适用 GNU GPL v3.0 或更高版本；第三方组件与字体授权见 `THIRD_PARTY_NOTICES.md` 与 `licenses/`（含 GPL-2.0、GPL-3.0 与 OFL-1.1 全文），字体资源包遵循各自授权，逐项记录在 `fonts/LICENSES.md`。安装包内 `assets/licenses/` 同步内置上述许可全文与声明。
+
+mihomo 内核未随本仓库源码分发，对应的上游源码与构建方式见 `docs/kernel-build.md` 与 `THIRD_PARTY_NOTICES.md`。
