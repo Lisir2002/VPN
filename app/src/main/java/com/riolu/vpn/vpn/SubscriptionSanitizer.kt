@@ -5,7 +5,8 @@ package com.riolu.vpn.vpn
  *
  * 订阅内容属于外部输入：只保留与代理、规则相关的顶层段，
  * 其余顶层段（监听端口、控制面、外部 UI、DNS、hosts 等）一律丢弃，
- * 防止被篡改的订阅在本机打开监听端口、替换控制接口或劫持域名解析。
+ * 防止被篡改的订阅在本机打开监听端口、替换控制接口或劫持域名解析；
+ * 隧道需要的 DNS 段由 CoreManager 写入受控配置。
  */
 internal object SubscriptionSanitizer {
 

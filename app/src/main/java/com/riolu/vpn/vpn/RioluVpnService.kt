@@ -143,7 +143,13 @@ class RioluVpnService : VpnService() {
                 return@launch
             }
             if (!node.isNullOrBlank()) {
-                container.coreApi.select(CoreManager.GROUP, node)
+                val group = CoreManager.mainGroup(applicationContext)
+                val selected = container.coreApi.selectNode(group, node)
+                if (selected) {
+                    RioluLogger.i("VpnService", "已选中节点：$node（主分组 ${group ?: "自动识别"}）")
+                } else {
+                    RioluLogger.w("VpnService", "节点选择未生效，内核将沿用分组默认项：$node")
+                }
             }
             watchCoreLogs()
             TunnelStateHolder.setStatus(VpnStatus.Connected(node.orEmpty()))
@@ -171,7 +177,8 @@ class RioluVpnService : VpnService() {
         RioluLogger.i("VpnService", "热切换节点：${current.node} → $node")
         scope.launch {
             val api = (applicationContext as RioluApp).container.coreApi
-            val ok = api.select(CoreManager.GROUP, node)
+            val group = CoreManager.mainGroup(applicationContext)
+            val ok = api.selectNode(group, node)
             if (!ok) {
                 RioluLogger.w("VpnService", "节点切换失败，保留原连接：$node")
                 return@launch
