@@ -293,7 +293,7 @@ private val KernelHelp = HelpContent(
     sections = listOf(
         HelpSection(
             heading = "安装与更新",
-            body = "内核首次使用时从发布页下载，约 32 MB；下载会自动挑选能连通的线路，完成后校验完整性再解压；下载中可以先暂停，准备好了再接着下。",
+            body = "内核首次使用时从发布页下载，约 32 MB；下载会自动挑最快的线路并分块并行取回，断线会换线路接着下，完成后校验完整性再解压；下载中可以先暂停，准备好了再接着下。",
         ),
         HelpSection(
             heading = "校验失败",

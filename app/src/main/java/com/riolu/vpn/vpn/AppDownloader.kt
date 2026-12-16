@@ -7,15 +7,10 @@ import androidx.core.content.FileProvider
 import com.riolu.vpn.log.RioluLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.Call
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 
 /** 安装包下载进度：已下载、总量、速率、线路名 */
 data class AppDownloadProgress(
@@ -28,9 +23,10 @@ data class AppDownloadProgress(
 /**
  * 应用安装包的下载与安装。
  *
- * 与内核同一套线路策略：先探测、挑最先应答的一条，中途断线换线续传；
+ * 下载走 [ChunkedDownload]：分块并行、断线换线续传；安装包放在缓存目录的 updates 下，
+ * 按版本号命名，下载好但还没安装时保留到下次进来直接安装，
+ * 安装完成后由下次启动或下次检查更新时的清理逻辑删掉，不留垃圾。
  * 摘要缺失或非法一律拒绝安装（fail-closed），有有效摘要时按摘要核对。
- * 安装包放在缓存目录，系统安装器读完后由系统回收。
  */
 object AppDownloader {
 
@@ -38,14 +34,6 @@ object AppDownloader {
 
     /** 版本号只允许安全字符，避免清单里的 tag 被用来拼出越界路径 */
     private val VERSION_PATTERN = Regex("""^[0-9A-Za-z._-]+$""")
-
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
-
-    @Volatile
-    private var call: Call? = null
 
     /** 暂停 / 继续 / 取消共用的闸门；暂停保留半截文件，取消才删除 */
     private val gate = DownloadGate()
@@ -62,27 +50,39 @@ object AppDownloader {
         if (!VERSION_PATTERN.matches(release.version)) {
             return@withContext Result.failure(IOException("清单版本号格式非法，已拒绝下载"))
         }
-        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-        // 每次新下载从头开始，避免拿上一次留下的半截文件
-        val target = apkFile(context, release).apply { if (exists()) delete() }
-
-        val result = runCatching {
-            val sources = GithubMirror.ordered(KernelManifest.candidates(release.apkUrl))
-            var lastError: Throwable = IOException("没有可用的下载线路")
-            for (url in sources) {
-                val attempt = runCatching { fetch(url, target, release, onProgress) }
-                if (attempt.isSuccess) {
-                    verify(target, release)
-                    return@runCatching target
-                }
-                lastError = attempt.exceptionOrNull() ?: IOException("下载中断")
-                if (gate.isCancelled) throw lastError
-                RioluLogger.w(TAG, "线路失败：${GithubMirror.label(url)}，${lastError.message}")
-            }
-            throw IOException("已试过 ${sources.size} 条线路都没成功，请换网络或稍后重试")
+        File(context.cacheDir, "updates").mkdirs()
+        val target = apkFile(context, release)
+        // 上次已经下好并校验通过的包直接复用，不用再下一遍
+        val existing = downloadedApk(context, release)
+        if (existing != null) {
+            RioluLogger.i(TAG, "沿用已下载的安装包：${existing.name}")
+            remember(context, release)
+            onProgress(AppDownloadProgress(existing.length(), existing.length(), 0L, ""))
+            return@withContext Result.success(existing)
         }
 
-        call = null
+        val result = runCatching {
+            ChunkedDownload.fetch(
+                rawUrl = release.apkUrl,
+                target = target,
+                expectedSize = release.apkSize,
+                gate = gate,
+                onProgress = { progress ->
+                    onProgress(
+                        AppDownloadProgress(
+                            bytes = progress.bytes,
+                            total = progress.total,
+                            speedBps = progress.speedBps,
+                            source = progress.source,
+                        ),
+                    )
+                },
+            )
+            verify(target, release)
+            remember(context, release)
+            target
+        }
+
         result.onFailure {
             runCatching { target.delete() }
             if (gate.isCancelled) {
@@ -94,61 +94,113 @@ object AppDownloader {
         result
     }
 
+    /**
+     * 找已经下载好的安装包：文件完整且摘要对得上才可用。
+     * 完整但校验不过的删掉重下；没下完的半截文件留着续传，不算已下载。
+     */
+    fun downloadedApk(context: Context, release: AppRelease): File? {
+        if (!VERSION_PATTERN.matches(release.version)) return null
+        val file = apkFile(context, release)
+        if (!file.isFile || file.length() == 0L) return null
+        if (release.apkSize > 0L && file.length() != release.apkSize) {
+            if (file.length() > release.apkSize) runCatching { file.delete() }
+            return null
+        }
+        return runCatching {
+            verify(file, release)
+            file
+        }.getOrElse {
+            runCatching { file.delete() }
+            null
+        }
+    }
+
+    /** 记下安装包对应的版本信息，下次启动不用联网也能找回它 */
+    fun remember(context: Context, release: AppRelease) {
+        if (!VERSION_PATTERN.matches(release.version)) return
+        val apk = apkFile(context, release)
+        runCatching { File(apk.parentFile, "${apk.name}.json").writeText(release.toJson()) }
+    }
+
+    /**
+     * 找回上次已经下好但还没安装的版本：版本信息与安装包都在、摘要也对得上才算数。
+     * 已经不比当前版本新的、或校验不过的，顺手把残留删掉。
+     */
+    fun pendingRelease(context: Context, currentVersion: String): AppRelease? {
+        val dir = File(context.cacheDir, "updates")
+        val names = dir.list()?.toList() ?: return null
+        val candidates = names
+            .filter { it.startsWith("riolu-") && it.endsWith(".apk.json") }
+            .mapNotNull { name ->
+                runCatching { AppRelease.fromJson(File(dir, name).readText()) }.getOrNull()
+            }
+            .filter { AppRelease.compareVersions(it.version, currentVersion) > 0 }
+            .sortedWith { a, b -> AppRelease.compareVersions(b.version, a.version) }
+        for (release in candidates) {
+            if (downloadedApk(context, release) != null) return release
+            // 安装包没了或校验不过：对应的版本信息也是垃圾
+            runCatching { File(dir, "${apkFile(context, release).name}.json").delete() }
+        }
+        return null
+    }
+
+    /**
+     * 清理更新目录：只留下指定版本的安装包与它的版本信息（含正在写的分块片段），
+     * 其余是旧版本、残留片段或半截文件。不传版本号表示全部清掉，用在已是最新、或安装完成后收尾。
+     */
+    fun cleanup(context: Context, keepVersion: String? = null) {
+        val dir = File(context.cacheDir, "updates")
+        val names = dir.list()?.toList() ?: return
+        staleNames(names, keepVersion).forEach { name ->
+            runCatching { File(dir, name).delete() }
+        }
+    }
+
+    /**
+     * 启动时清理：不比当前版本新的安装包说明已经装过了，残留片段也没有下载在跑，
+     * 一并删掉；比当前版本新的包可能在等安装，留着。
+     */
+    fun cleanupInstalled(context: Context, currentVersion: String) {
+        val dir = File(context.cacheDir, "updates")
+        val names = dir.list()?.toList() ?: return
+        installedNames(names, currentVersion).forEach { name ->
+            runCatching { File(dir, name).delete() }
+        }
+    }
+
+    /** 清理名单：只保留指定版本的安装包、版本信息与分块片段 */
+    internal fun staleNames(names: List<String>, keepVersion: String?): List<String> {
+        val keep = keepVersion?.takeIf { VERSION_PATTERN.matches(it) }?.let { "riolu-$it.apk" }
+        return names.filter { name ->
+            val sameVersion = keep != null && (
+                name == keep ||
+                    name == "$keep.json" ||
+                    name.startsWith("$keep.part")
+                )
+            !sameVersion
+        }
+    }
+
+    /** 启动清理名单：不比当前版本新的安装包与版本信息，以及所有非安装包文件 */
+    internal fun installedNames(names: List<String>, currentVersion: String): List<String> =
+        names.filter { name ->
+            // 安装包与它的版本信息共用同一个版本号：后者名字是 .apk.json
+            val apkName = name.removeSuffix(".json")
+            val isPackage = apkName.startsWith("riolu-") && apkName.endsWith(".apk")
+            if (!isPackage) {
+                // 分块片段与临时文件：启动时没有下载在跑，都是垃圾
+                true
+            } else {
+                val version = apkName.removePrefix("riolu-").removeSuffix(".apk")
+                AppRelease.compareVersions(version, currentVersion) <= 0
+            }
+        }
+
     /** 暂停：保留连接与已下载的部分，等用户点继续 */
     fun pause() = gate.pause()
 
     /** 继续：从断点接着读 */
     fun resume() = gate.resume()
-
-    /** 从一条线路取安装包；已有的部分能续传就续传 */
-    private fun fetch(
-        url: String,
-        target: File,
-        release: AppRelease,
-        onProgress: (AppDownloadProgress) -> Unit,
-    ) {
-        gate.awaitResume()
-        val resumeFrom = if (target.exists()) target.length() else 0L
-        val builder = Request.Builder().url(url).get()
-        if (resumeFrom > 0) builder.header("Range", "bytes=$resumeFrom-")
-        val current = client.newCall(builder.build())
-        call = current
-        current.execute().use { response ->
-            if (!response.isSuccessful) throw IOException("服务器返回 HTTP ${response.code}")
-            val body = response.body ?: throw IOException("服务器没有返回内容")
-            // 代理可能忽略续传请求：只要不是 206 就从头重写，避免把两段内容拼在一起
-            val append = resumeFrom > 0 && response.code == 206
-            val start = if (append) resumeFrom else 0L
-            val declared = body.contentLength()
-            val total = if (declared > 0) start + declared else release.apkSize
-            val source = GithubMirror.label(url)
-
-            var bytes = start
-            var lastTick = System.currentTimeMillis()
-            var lastBytes = start
-            FileOutputStream(target, append).use { out ->
-                body.byteStream().use { input ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        bytes += n
-                        // 暂停时在这里等，继续后从下一块接着读
-                        gate.awaitResume()
-                        val now = System.currentTimeMillis()
-                        if (now - lastTick >= 200L) {
-                            val speed = (bytes - lastBytes) * 1000 / (now - lastTick).coerceAtLeast(1)
-                            onProgress(AppDownloadProgress(bytes, total, speed, source))
-                            lastTick = now
-                            lastBytes = bytes
-                        }
-                    }
-                }
-            }
-            onProgress(AppDownloadProgress(bytes, total, 0, source))
-        }
-    }
 
     /**
      * 长度与摘要双重核对，fail-closed：
@@ -187,11 +239,7 @@ object AppDownloader {
         RioluLogger.i(TAG, "已交给系统安装：${file.name}")
     }
 
-    fun cancel() {
-        gate.cancel()
-        call?.runCatching { cancel() }
-        call = null
-    }
+    fun cancel() = gate.cancel()
 
     private fun sha256(file: File): String? = runCatching {
         val md = MessageDigest.getInstance("SHA-256")
