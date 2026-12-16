@@ -119,7 +119,15 @@ class ChatViewModel(
             text = text,
         )
         val assistantId = UUID.randomUUID().toString()
-        val base = _uiState.value.messages + userMessage
+        // 先放一条空的助手消息占位：流式增量、工具审批与最终回复都更新在这条消息上
+        val placeholder = ChatMessage(
+            id = assistantId,
+            role = ChatRole.Assistant,
+            createdAt = now,
+            model = active.model,
+            blocks = emptyList(),
+        )
+        val base = _uiState.value.messages + userMessage + placeholder
         val history = buildHistory(base)
 
         liveMessageId = assistantId
@@ -396,8 +404,13 @@ class ChatViewModel(
             stopped = false,
             blocks = blocks,
         )
+        val current = _uiState.value.messages
         _uiState.value = _uiState.value.copy(
-            messages = _uiState.value.messages.map { if (it.id == id) updated else it },
+            messages = if (current.any { it.id == id }) {
+                current.map { if (it.id == id) updated else it }
+            } else {
+                current + updated
+            },
         )
     }
 
