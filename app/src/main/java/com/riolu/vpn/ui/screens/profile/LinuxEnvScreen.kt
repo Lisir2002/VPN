@@ -240,10 +240,10 @@ private fun InstallingDetail(state: LinuxEnvState.Installing) {
             )
         }
     }
-    if (state.attemptMax > 1) {
+    if (state.attemptMax > 1 && state.attempt > 1) {
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "第 " + state.attempt + " / " + state.attemptMax + " 次尝试，失败会自动换下一个下载源",
+            text = "已切换到第 " + state.attempt + " 个下载源（共 " + state.attemptMax + " 个）",
             style = RioluType.caption,
             color = t.textTertiary,
         )

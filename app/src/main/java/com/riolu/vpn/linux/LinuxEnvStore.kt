@@ -310,12 +310,12 @@ class LinuxEnvStore(private val context: Context) {
         val partial = if (partFile.exists()) partFile.length() else 0L
         if (partial <= 0L) return LinuxEnvState.Absent
         val total = manifest()?.rootfsSize ?: 0L
-        if (total > 0L && partial > total) {
-            partFile.delete()
-            return LinuxEnvState.Absent
+        val percent = if (total > 0L && partial < total) {
+            ((partial * 100) / total).toInt().coerceIn(0, 99)
+        } else {
+            99
         }
-        val percent = if (total > 0L) ((partial * 100) / total).toInt().coerceIn(0, 99) else 0
-        return LinuxEnvState.Paused(percent, partial, total)
+        return LinuxEnvState.Paused(percent, partial, if (total > 0L) total else partial)
     }
 
     /** 重新读一遍磁盘状态，安装进行中不动状态 */
@@ -346,48 +346,60 @@ class LinuxEnvStore(private val context: Context) {
         migrateLegacyArchive()
         stagingDir.deleteRecursively()
         backupDir.deleteRecursively()
+        val manifestTotal = manifest.rootfsSize
         val sources = manifest.sources.ifEmpty { listOf(LinuxEnvSource("官方源", manifest.rootfsUrl)) }
         val maxAttempts = sources.size.coerceAtLeast(1)
         var lastError = "下载失败，请检查网络后重试"
 
         try {
+            // 上次已经下完（例如取消在解包阶段）时先本地校验，通过就直接解包，不联网
+            val existing = if (partFile.exists()) partFile.length() else 0L
+            if (existing > 0L && (manifestTotal <= 0L || existing >= manifestTotal)) {
+                _state.value = LinuxEnvState.Installing(
+                    phase = LinuxEnvPhase.Verifying,
+                    progress = 82,
+                    message = "正在校验已下载的文件",
+                    downloaded = existing,
+                    total = existing,
+                    source = "本地缓存",
+                    attempt = 1,
+                    attemptMax = maxAttempts,
+                )
+                if (sha256(partFile) == manifest.rootfsSha256) {
+                    extract(manifest)
+                    return@withContext true
+                }
+                partFile.delete()
+            }
+
             var attempt = 1
             while (attempt <= maxAttempts) {
                 val source = sources[(attempt - 1) % sources.size]
-                val existing = if (partFile.exists()) partFile.length() else 0L
-                val total = manifest.rootfsSize
-                val alreadyComplete = total > 0L && existing == total
-                if (!alreadyComplete) {
-                    val startProgress = if (total > 0L) {
-                        (5 + (existing * 75 / total).toInt()).coerceIn(5, 80)
-                    } else {
-                        5
-                    }
-                    _state.value = LinuxEnvState.Installing(
-                        phase = LinuxEnvPhase.Connecting,
-                        progress = startProgress,
-                        message = "正在连接 " + source.name,
-                        downloaded = existing,
-                        total = total,
-                        source = source.name,
-                        attempt = attempt,
-                        attemptMax = maxAttempts,
-                    )
+                val current = if (partFile.exists()) partFile.length() else 0L
+                val startProgress = if (manifestTotal > 0L) {
+                    (5 + (current * 75 / manifestTotal).toInt()).coerceIn(5, 80)
+                } else {
+                    5
                 }
+                _state.value = LinuxEnvState.Installing(
+                    phase = LinuxEnvPhase.Connecting,
+                    progress = startProgress,
+                    message = "正在连接 " + source.name,
+                    downloaded = current,
+                    total = manifestTotal,
+                    source = source.name,
+                    attempt = attempt,
+                    attemptMax = maxAttempts,
+                )
                 try {
-                    if (!alreadyComplete) {
-                        downloadFrom(source, manifest, attempt, maxAttempts)
-                    }
+                    downloadFrom(source, manifest, attempt, maxAttempts)
                     val downloadedTotal = if (partFile.exists()) partFile.length() else 0L
-                    if (total > 0L && downloadedTotal != total) {
-                        throw DownloadError("下载不完整，请检查网络后重试")
-                    }
                     _state.value = LinuxEnvState.Installing(
                         phase = LinuxEnvPhase.Verifying,
                         progress = 82,
                         message = "正在校验文件完整性",
                         downloaded = downloadedTotal,
-                        total = if (total > 0L) total else downloadedTotal,
+                        total = downloadedTotal,
                         source = source.name,
                         attempt = attempt,
                         attemptMax = maxAttempts,
@@ -395,7 +407,7 @@ class LinuxEnvStore(private val context: Context) {
                     val digest = sha256(partFile)
                     if (digest != manifest.rootfsSha256) {
                         partFile.delete()
-                        throw DownloadError("文件校验不通过，请重试")
+                        throw DownloadError("文件校验不通过")
                     }
                     extract(manifest)
                     return@withContext true
@@ -404,7 +416,7 @@ class LinuxEnvStore(private val context: Context) {
                     throw cancel
                 } catch (error: DownloadError) {
                     currentCoroutineContext().ensureActive()
-                    lastError = error.message ?: "下载失败，请重试"
+                    lastError = error.message ?: "下载失败"
                     attempt += 1
                 } catch (error: IOException) {
                     currentCoroutineContext().ensureActive()
@@ -415,7 +427,8 @@ class LinuxEnvStore(private val context: Context) {
                     return@withContext false
                 }
             }
-            _state.value = LinuxEnvState.Failed(lastError)
+            val message = if (lastError.contains("请")) lastError else lastError + "，请稍后重试"
+            _state.value = LinuxEnvState.Failed(message)
             false
         } catch (cancel: CancellationException) {
             _state.value = pausedState()
@@ -426,7 +439,7 @@ class LinuxEnvStore(private val context: Context) {
         }
     }
 
-    /** 从某个来源下载到 .part 文件，支持从已有长度续传 */
+    /** 从某个来源下载到 .part 文件，支持从已有长度续传；是否完整以 SHA-256 为准 */
     private suspend fun downloadFrom(
         source: LinuxEnvSource,
         manifest: LinuxEnvManifest,
@@ -462,17 +475,9 @@ class LinuxEnvStore(private val context: Context) {
                         append = false
                     }
 
-                    code == 416 && wantResume -> {
-                        if (manifestTotal > 0L && existing == manifestTotal) {
-                            return
-                        }
-                        partFile.delete()
-                        throw DownloadError("下载进度失效，请重试")
-                    }
-
                     code == 416 -> {
                         partFile.delete()
-                        throw DownloadError("下载源返回异常，请重试")
+                        throw DownloadError("下载进度失效")
                     }
 
                     code in 200..299 -> {
@@ -481,23 +486,21 @@ class LinuxEnvStore(private val context: Context) {
                     }
 
                     code == 403 || code == 404 -> {
-                        throw DownloadError("下载源不可用（HTTP " + code + "），正在切换线路")
+                        throw DownloadError("下载源不可用（HTTP " + code + "）")
                     }
 
                     code == 429 || code >= 500 -> {
-                        throw DownloadError("下载源繁忙（HTTP " + code + "），正在切换线路")
+                        throw DownloadError("下载源繁忙（HTTP " + code + "）")
                     }
 
                     else -> throw DownloadError("下载失败（HTTP " + code + "）")
                 }
                 val body = response.body ?: throw DownloadError("下载内容为空")
-                val remaining = body.contentLength()
-                val total = when {
-                    manifestTotal > 0L -> manifestTotal
-                    remaining > 0L -> (if (append) existing else 0L) + remaining
-                    else -> 0L
-                }
                 val startOffset = if (append) existing else 0L
+                val remaining = body.contentLength()
+                val serverTotal = if (remaining > 0L) startOffset + remaining else 0L
+                // 进度总量优先用服务器给的实际长度，清单里的体积只作兜底
+                val total = if (serverTotal > 0L) serverTotal else manifestTotal
                 var downloaded = startOffset
                 val startedAt = System.currentTimeMillis()
                 var lastPublish = 0L
@@ -534,6 +537,10 @@ class LinuxEnvStore(private val context: Context) {
                             }
                         }
                     }
+                }
+                // 服务器给了长度却没收齐，说明连接中途断了，保留已下部分换个来源续传
+                if (serverTotal > 0L && downloaded < serverTotal) {
+                    throw DownloadError("下载中断")
                 }
                 val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
                 val speed = ((downloaded - startOffset) * 1000L) / elapsed
