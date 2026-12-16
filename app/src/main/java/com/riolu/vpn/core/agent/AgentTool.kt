@@ -63,6 +63,8 @@ interface ToolHost {
         query: String,
         id: Long,
         limit: Int,
+        kind: String,
+        minScore: Double,
     ): ToolOutcome
 
     /** 用内置搜索引擎检索网页 */
@@ -72,8 +74,8 @@ interface ToolHost {
 /**
  * 内置工具清单。
  *
- * 给模型八种能力：查看容器工具列表、跑命令、读文件、写文件、发请求、
- * 安装容器软件包、读写容器内的向量记忆库、网页搜索。
+ * 给模型九种能力：查看容器工具列表、跑命令、读文件、写文件、发请求、
+ * 安装容器软件包、读写容器内的向量记忆库、网页搜索、压缩对话上下文。
  * 跑命令、写文件、发请求、安装软件包和执行破坏性记忆操作前必须让用户点头；
  * 查看工具列表、读取文件、搜索软件包、回忆记忆和网页搜索不改动状态，直接执行。
  */
@@ -248,7 +250,8 @@ object AgentTools {
             name = "memory",
             title = "容器记忆库",
             description = "连接容器内的 PostgreSQL 向量数据库，保存和检索跨对话的长期记忆。" +
-                "遇到用户偏好、重要事实、任务结论时用 store 写入；开始新任务或需要回忆以前内容时用 search 按语义检索；" +
+                "遇到用户偏好、重要事实、任务结论时用 store 写入（相似内容会自动去重合并）；" +
+                "开始新任务或需要回忆以前内容时用 search 做语义 + 关键词混合检索；" +
                 "recent 查看最近记忆，status 查看记忆数量，delete 按 id 删除。",
             parameters = JSONObject()
                 .put("type", "object")
@@ -279,6 +282,16 @@ object AgentTools {
                             "limit",
                             JSONObject().put("type", "integer")
                                 .put("description", "返回条数，默认 5，范围 1-20"),
+                        )
+                        .put(
+                            "kind",
+                            JSONObject().put("type", "string")
+                                .put("description", "store 时的记忆类型：preference 偏好、fact 事实、task 任务、conclusion 结论、general 其他（可选，默认自动判断）；search 时可按类型过滤"),
+                        )
+                        .put(
+                            "min_score",
+                            JSONObject().put("type", "number")
+                                .put("description", "search 时的最低综合得分，默认 0，范围 0-1"),
                         ),
                 )
                 .put("required", JSONArray().put("action")),
@@ -291,6 +304,8 @@ object AgentTools {
                 query = args.optString("query"),
                 id = args.optLong("id", -1L),
                 limit = args.optInt("limit", 5),
+                kind = args.optString("kind"),
+                minScore = args.optDouble("min_score", 0.0).takeIf { !it.isNaN() } ?: 0.0,
             )
         },
     )

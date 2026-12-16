@@ -65,9 +65,9 @@ class LinuxEnv(private val context: Context) {
         }
     }
 
-    /** 容器内是否已经预置 PostgreSQL 记忆库 */
+    /** 容器内是否已经预置 PostgreSQL 记忆库，且表结构已升级到当前版本 */
     fun isProvisioned(): Boolean =
-        store.isInstalled() && ContainerProvision.markerFile(store.rootfsDir).exists()
+        store.isInstalled() && ContainerProvision.markerSchema(store.rootfsDir) == ContainerProvision.SCHEMA_VERSION
 
     /** 上一次预置失败的原因，成功后清空 */
     fun provisionError(): String? = provisionError
@@ -104,23 +104,30 @@ class LinuxEnv(private val context: Context) {
         return provisionMutex.withLock {
             if (isProvisioned()) return@withLock true
             store.prepareDirs()
-            RioluLogger.i("LinuxEnv", "开始预置容器 PostgreSQL 记忆库")
-            val packages = runInternal(
-                command = ContainerProvision.packageScript(context.applicationInfo.uid),
-                timeoutMs = 300_000L,
-                fakeRoot = true,
-            )
-            if (packages.exitCode != 0) {
-                provisionError = "安装 PostgreSQL 组件失败：" + packages.output.trim().take(600)
-                RioluLogger.w("LinuxEnv", "PostgreSQL 组件安装失败：${packages.output.take(800)}")
-                return@withLock false
+            val previousSchema = ContainerProvision.markerSchema(store.rootfsDir)
+            if (previousSchema > 0) {
+                RioluLogger.i("LinuxEnv", "升级容器 PostgreSQL 记忆库表结构：$previousSchema → ${ContainerProvision.SCHEMA_VERSION}")
+            } else {
+                RioluLogger.i("LinuxEnv", "开始预置容器 PostgreSQL 记忆库")
+                val packages = runInternal(
+                    command = ContainerProvision.packageScript(context.applicationInfo.uid),
+                    timeoutMs = 300_000L,
+                    fakeRoot = true,
+                )
+                if (packages.exitCode != 0) {
+                    provisionError = "安装 PostgreSQL 组件失败：" + packages.output.trim().take(600)
+                    RioluLogger.w("LinuxEnv", "PostgreSQL 组件安装失败：${packages.output.take(800)}")
+                    return@withLock false
+                }
             }
             val database = runInternal(
                 command = ContainerProvision.databaseInitScript(),
                 timeoutMs = 150_000L,
                 fakeRoot = false,
             )
-            if (database.exitCode != 0 || !ContainerProvision.markerFile(store.rootfsDir).exists()) {
+            if (database.exitCode != 0 ||
+                ContainerProvision.markerSchema(store.rootfsDir) != ContainerProvision.SCHEMA_VERSION
+            ) {
                 provisionError = "初始化 PostgreSQL 记忆库失败：" + database.output.trim().take(600)
                 RioluLogger.w("LinuxEnv", "PostgreSQL 记忆库初始化失败：${database.output.take(800)}")
                 return@withLock false

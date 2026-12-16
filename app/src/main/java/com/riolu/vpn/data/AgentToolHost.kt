@@ -1,5 +1,7 @@
 package com.riolu.vpn.data
 
+import com.riolu.vpn.core.agent.MemoryRanking
+import com.riolu.vpn.core.agent.MemoryRecord
 import com.riolu.vpn.core.agent.MemoryVector
 import com.riolu.vpn.core.agent.ToolHost
 import com.riolu.vpn.core.agent.ToolOutcome
@@ -21,6 +23,7 @@ import java.io.File
 import java.net.InetAddress
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
@@ -324,6 +327,8 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         query: String,
         id: Long,
         limit: Int,
+        kind: String,
+        minScore: Double,
     ): ToolOutcome {
         val verb = action.trim().lowercase()
         if (!linux.isReady()) {
@@ -338,28 +343,74 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         val count = limit.coerceIn(1, 20)
         val sql: String
         var tupleOnly = true
+        var storedKind = "fact"
+        var storedImportance = 0.5
         when (verb) {
             "store" -> {
-                val text = content.replace("\u0000", "").trim()
+                val text = MemoryRanking.normalizeContent(content)
                 if (text.isEmpty()) return ToolOutcome("store 需要提供 content（要记住的内容）", true)
                 if (text.length > 4000) return ToolOutcome("记忆内容过长（${text.length} 字），请压缩到 4000 字以内。", true)
-                sql = "INSERT INTO riolu_memories(content, embedding) VALUES (" +
-                    sqlLiteral(text) + ", '" + MemoryVector.literal(text) + "'::vector) RETURNING id;"
+                storedKind = MemoryRanking.normalizeKind(kind, text)
+                storedImportance = MemoryRanking.inferImportance(text, storedKind)
+                val lit = sqlLiteral(text)
+                val vec = MemoryVector.literal(text)
+                val hash = MemoryRanking.contentHash(text)
+                val imp = String.format(Locale.US, "%.3f", storedImportance)
+                // 一次 SQL 完成去重：同指纹或高相似度记忆合并强化，否则插入新记录
+                sql = """
+                    WITH candidate AS (
+                      SELECT id, sim FROM (
+                        (SELECT id, (1 - (embedding <=> '$vec'::vector))::float8 AS sim
+                           FROM riolu_memories WHERE active
+                          ORDER BY embedding <=> '$vec'::vector LIMIT 3)
+                        UNION
+                        (SELECT id, 1.0::float8 AS sim FROM riolu_memories
+                          WHERE active AND content_hash = '$hash' LIMIT 1)
+                      ) c LIMIT 4
+                    ),
+                    updated AS (
+                      UPDATE riolu_memories m
+                         SET content = CASE WHEN char_length($lit) > char_length(m.content) THEN $lit ELSE m.content END,
+                             embedding = CASE WHEN char_length($lit) > char_length(m.content) THEN '$vec'::vector ELSE m.embedding END,
+                             content_hash = CASE WHEN char_length($lit) > char_length(m.content) THEN '$hash' ELSE m.content_hash END,
+                             kind = CASE WHEN char_length($lit) > char_length(m.content) THEN '$storedKind' ELSE m.kind END,
+                             importance = LEAST(1.0, GREATEST(m.importance, $imp) + 0.05),
+                             access_count = m.access_count + 1,
+                             last_accessed = now(),
+                             updated_at = now()
+                        FROM candidate c
+                       WHERE m.id = c.id AND (m.content_hash = '$hash' OR c.sim >= 0.94)
+                    RETURNING m.id
+                    ),
+                    inserted AS (
+                      INSERT INTO riolu_memories(content, embedding, kind, importance, content_hash)
+                      SELECT $lit, '$vec'::vector, '$storedKind', $imp, '$hash'
+                       WHERE NOT EXISTS (SELECT 1 FROM updated)
+                    RETURNING id
+                    )
+                    SELECT id || E'\t' || 'merged' AS info FROM updated
+                    UNION ALL
+                    SELECT id || E'\t' || 'inserted' AS info FROM inserted;
+                """.trimIndent()
             }
 
             "search" -> {
                 val text = query.trim()
                 if (text.isEmpty()) return ToolOutcome("search 需要提供 query（要检索的问题或关键词）", true)
+                val kindFilter = MemoryRanking.normalizeKindFilter(kind)
+                val candidateLimit = (count * 6).coerceIn(20, 80)
                 val vec = MemoryVector.literal(text)
-                sql = "SELECT id, round((1 - (embedding <=> '" + vec + "'::vector))::numeric, 3), " +
-                    "replace(replace(content, chr(10), ' '), chr(9), ' ') " +
-                    "FROM riolu_memories ORDER BY embedding <=> '" + vec + "'::vector LIMIT " + count + ";"
+                val where = if (kindFilter.isEmpty()) "active" else "active AND kind = '$kindFilter'"
+                sql = "SELECT id, round((1 - (embedding <=> '$vec'::vector))::numeric, 4), kind, " +
+                    "round(importance::numeric, 2), round((extract(epoch from created_at) * 1000)::numeric)::bigint, " +
+                    "access_count, replace(replace(replace(content, E'\\t', ' '), chr(10), ' '), chr(13), ' ') " +
+                    "FROM riolu_memories WHERE $where ORDER BY embedding <=> '$vec'::vector LIMIT $candidateLimit;"
             }
 
             "recent" -> {
-                sql = "SELECT id, round(extract(epoch from created_at))::bigint, " +
-                    "replace(replace(content, chr(10), ' '), chr(9), ' ') " +
-                    "FROM riolu_memories ORDER BY id DESC LIMIT " + count + ";"
+                sql = "SELECT id, round(extract(epoch from created_at))::bigint, kind, round(importance::numeric, 2), " +
+                    "replace(replace(replace(content, E'\\t', ' '), chr(10), ' '), chr(13), ' ') " +
+                    "FROM riolu_memories WHERE active ORDER BY id DESC LIMIT $count;"
             }
 
             "delete" -> {
@@ -368,7 +419,8 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
             }
 
             "status" -> {
-                sql = "SELECT count(*) FROM riolu_memories;"
+                sql = "SELECT count(*), count(*) FILTER (WHERE active), " +
+                    "COALESCE(to_char(max(updated_at), 'YYYY-MM-DD'), '-') FROM riolu_memories;"
                 tupleOnly = true
             }
 
@@ -382,8 +434,12 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
         val rows = result.output.lines().map { it.trim() }.filter { it.isNotEmpty() }
         return when (verb) {
             "store" -> {
-                val newId = rows.lastOrNull() ?: return ToolOutcome("写入成功，但没有返回记忆编号", false)
-                ToolOutcome("已存入记忆 #" + newId + "（PostgreSQL 向量库已保存）")
+                val row = rows.lastOrNull() ?: return ToolOutcome("写入成功，但没有返回记忆编号", false)
+                val parts = row.split('\t', limit = 2)
+                val newId = parts[0]
+                val merged = parts.getOrNull(1) == "merged"
+                val actionText = if (merged) "已与已有记忆 #$newId 合并强化" else "已存入记忆 #$newId"
+                ToolOutcome("$actionText（类型 $storedKind，重要度 ${String.format(Locale.US, "%.2f", storedImportance)}，PostgreSQL 向量库已保存）")
             }
 
             "delete" -> {
@@ -392,35 +448,60 @@ class AgentToolHost(private val linux: LinuxEnv) : ToolHost {
             }
 
             "status" -> {
-                val total = rows.lastOrNull()?.toLongOrNull() ?: 0L
-                ToolOutcome("容器记忆库已连接：PostgreSQL + pgvector，当前共有 " + total + " 条记忆。")
+                val parts = rows.lastOrNull()?.split('\t') ?: emptyList()
+                val total = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+                val active = parts.getOrNull(1)?.toLongOrNull() ?: total
+                val last = parts.getOrNull(2) ?: "-"
+                ToolOutcome("容器记忆库已连接：PostgreSQL + pgvector，有效记忆 $active 条（累计记录 $total 条，最近更新 $last）。")
             }
 
             "search" -> {
                 if (rows.isEmpty()) return ToolOutcome("记忆库里没有找到与「" + query.trim() + "」相关的记忆。")
-                val text = rows.map { line ->
-                    val parts = line.split('\t', limit = 3)
-                    if (parts.size >= 3) {
-                        "• [#" + parts[0] + " 相似度 " + parts[1] + "] " + parts[2]
-                    } else {
-                        "• " + line
-                    }
-                }.joinToString("\n")
-                ToolOutcome("找到 " + rows.size + " 条相关记忆：\n" + text.take(outputLimit))
+                val nowMillis = System.currentTimeMillis()
+                val records = rows.mapNotNull { line ->
+                    val parts = line.split('\t', limit = 7)
+                    if (parts.size < 7) return@mapNotNull null
+                    val recordId = parts[0].toLongOrNull() ?: return@mapNotNull null
+                    MemoryRecord(
+                        id = recordId,
+                        content = parts[6],
+                        vectorScore = parts[1].toDoubleOrNull() ?: 0.0,
+                        kind = parts[2].ifBlank { "fact" },
+                        importance = parts[3].toDoubleOrNull() ?: 0.5,
+                        createdAtMillis = parts[4].toLongOrNull() ?: 0L,
+                        accessCount = parts[5].toIntOrNull() ?: 0,
+                    )
+                }
+                val floor = minScore.coerceIn(0.0, 1.0)
+                val hits = MemoryRanking.rank(query.trim(), records, count, nowMillis, floor)
+                if (hits.isEmpty()) {
+                    return ToolOutcome(
+                        "没有找到综合得分不低于 " + String.format(Locale.US, "%.2f", floor) +
+                            " 的记忆；可以降低 min_score 或换个关键词。",
+                    )
+                }
+                val text = hits.joinToString("\n") { hit ->
+                    val finalScore = String.format(Locale.US, "%.3f", hit.finalScore)
+                    val vectorScore = String.format(Locale.US, "%.3f", hit.record.vectorScore)
+                    "• [#" + hit.record.id + " 综合 " + finalScore + " · 向量 " + vectorScore +
+                        " · " + hit.record.kind + "] " + hit.record.content
+                }
+                ToolOutcome("找到 ${hits.size} 条相关记忆（综合向量、关键词、关键标识与时间因素排序）：\n" + text.take(outputLimit))
             }
 
             else -> {
                 if (rows.isEmpty()) return ToolOutcome("记忆库还是空的，可以先调用 memory 的 store 保存内容。")
+                val nowSec = System.currentTimeMillis() / 1000L
                 val text = rows.map { line ->
-                    val parts = line.split('\t', limit = 3)
-                    if (parts.size >= 3) {
-                        val minutes = (parts[1].toLongOrNull() ?: 0L) / 60L
-                        "[#" + parts[0] + " · " + minutes + " 分钟前] " + parts[2]
+                    val parts = line.split('\t', limit = 5)
+                    if (parts.size >= 5) {
+                        val minutes = ((nowSec - (parts[1].toLongOrNull() ?: nowSec)).coerceAtLeast(0L)) / 60L
+                        "[#" + parts[0] + " · " + parts[2] + " · " + minutes + " 分钟前] " + parts[4]
                     } else {
                         line
                     }
                 }.joinToString("\n")
-                ToolOutcome("最近 " + rows.size + " 条记忆：\n" + text.take(outputLimit))
+                ToolOutcome("最近 ${rows.size} 条记忆：\n" + text.take(outputLimit))
             }
         }
     }

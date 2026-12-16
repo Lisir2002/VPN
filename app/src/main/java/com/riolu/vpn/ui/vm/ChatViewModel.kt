@@ -225,8 +225,11 @@ class ChatViewModel(
             }
             round++
             if (round > 1) {
-                // 多轮工具之后上下文可能变长，每轮开始前再检查一次自动压缩
-                history = autoCompressHistory(history)
+                // 多轮工具之后上下文可能变长，每轮开始前把工具往返也纳入自动压缩
+                val (nextHistory, remainingRounds) = autoCompressContext(history, toolRounds)
+                history = nextHistory
+                toolRounds.clear()
+                toolRounds.addAll(remainingRounds)
             }
             currentSegmentId = UUID.randomUUID().toString()
             liveThinking = StringBuilder()
@@ -275,8 +278,9 @@ class ChatViewModel(
 
             val roundText = liveReply?.toString().orEmpty()
             finalizeSegment()
-            val (results, nextHistory) = runTools(calls, history)
+            val (results, nextHistory, foldedRounds) = runTools(calls, history, toolRounds)
             history = nextHistory
+            if (foldedRounds) toolRounds.clear()
             toolRounds += AiToolRound(text = roundText, calls = calls, results = results)
         }
     }
@@ -286,18 +290,35 @@ class ChatViewModel(
      *
      * 已经有摘要但未达到新阈值时，直接把摘要与未覆盖消息拼成请求上下文。
      */
-    private fun autoCompressHistory(history: List<ChatMessage>): List<ChatMessage> {
+    private fun autoCompressHistory(history: List<ChatMessage>): List<ChatMessage> =
+        autoCompressContext(history, emptyList()).first
+
+    /**
+     * 检查并压缩上下文，同时把尚未写入历史的工具往返算进 token 预算。
+     *
+     * 触发压缩时工具往返会折叠成摘要消息并清空原轮次，避免同一批工具输出既在摘要里又在协议轮次里重复；
+     * 未触发时历史与工具轮次保持原样。
+     */
+    private fun autoCompressContext(
+        history: List<ChatMessage>,
+        rounds: List<AiToolRound>,
+    ): Pair<List<ChatMessage>, List<AiToolRound>> {
         val existing = repo.conversationContextSummary(conversationId)
-        val plan = ContextCompressionEngine.plan(history, existing)
+        val combined = if (rounds.isEmpty()) {
+            history
+        } else {
+            history + ContextCompressionEngine.flattenToolRounds(rounds)
+        }
+        val plan = ContextCompressionEngine.plan(combined, existing)
         if (plan != null) {
             saveCompressionPlan(plan)
             RioluLogger.i(
                 TOOL_LOG_TAG,
                 "自动压缩上下文：${plan.compressedMessages} 条消息，估算 ${plan.beforeTokens}→${plan.afterTokens} token（${plan.triggerReason}）",
             )
-            return plan.history
+            return plan.history to emptyList()
         }
-        return ContextCompressionEngine.applySummary(history, existing)
+        return ContextCompressionEngine.applySummary(history, existing) to rounds
     }
 
     private fun saveCompressionPlan(plan: ContextCompressionPlan): ConversationContextSummary {
@@ -371,7 +392,8 @@ class ChatViewModel(
     private suspend fun runTools(
         calls: List<AiToolCall>,
         history: List<ChatMessage>,
-    ): Pair<List<AiToolResult>, List<ChatMessage>> {
+        completedRounds: List<AiToolRound>,
+    ): Triple<List<AiToolResult>, List<ChatMessage>, Boolean> {
         val opsId = UUID.randomUUID().toString()
         val items = calls.map { call ->
             val tool = repo.agentTools.firstOrNull { it.spec.name == call.name }
@@ -389,6 +411,8 @@ class ChatViewModel(
 
         val results = mutableListOf<AiToolResult>()
         var workingHistory = history
+        var workingRounds = completedRounds
+        var foldedRounds = false
         calls.forEachIndexed { index, call ->
             val tool = repo.agentTools.firstOrNull { it.spec.name == call.name }
             if (tool == null) {
@@ -405,8 +429,15 @@ class ChatViewModel(
             // 上下文压缩需要读写当前会话的摘要，由聊天状态机直接执行
             if (call.name == CONTEXT_COMPRESS_TOOL) {
                 val started = System.currentTimeMillis()
-                val (outcome, nextHistory) = compressContext(args, workingHistory)
+                val combined = if (workingRounds.isEmpty()) {
+                    workingHistory
+                } else {
+                    workingHistory + ContextCompressionEngine.flattenToolRounds(workingRounds)
+                }
+                val (outcome, nextHistory) = compressContext(args, combined)
                 workingHistory = nextHistory
+                workingRounds = emptyList()
+                foldedRounds = true
                 if (outcome.isError) {
                     Log.w(TOOL_LOG_TAG, "context_compress 返回失败：" + outcome.output.take(500))
                 }
@@ -464,7 +495,7 @@ class ChatViewModel(
             publishOps(opsId, items)
             results += AiToolResult(call.id, call.name, outcome.output, outcome.isError)
         }
-        return results to workingHistory
+        return Triple(results, workingHistory, foldedRounds)
     }
 
     /** 解析工具参数 */

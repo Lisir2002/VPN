@@ -14,9 +14,16 @@ internal object ContainerProvision {
     const val PGPORT = "54329"
     const val DATABASE = "riolu_memory"
     const val MARKER = "/var/lib/riolu/.provisioned"
-    const val SCHEMA_VERSION = 1
+    const val SCHEMA_VERSION = 2
 
     fun markerFile(rootfsDir: File): File = File(rootfsDir, MARKER.removePrefix("/"))
+
+    /** 读取根文件系统里已完成的表结构版本，旧版容器或未预置时为 0 */
+    fun markerSchema(rootfsDir: File): Int {
+        val file = markerFile(rootfsDir)
+        if (!file.isFile) return 0
+        return runCatching { file.readText().trim().toIntOrNull() ?: 0 }.getOrDefault(0)
+    }
 
     /** 容器用户与软件包安装脚本：以 root 角色运行，给运行时 uid 建一条 guest 账号供 PostgreSQL 使用 */
     fun packageScript(runtimeUid: Int): String = """
@@ -30,7 +37,7 @@ internal object ContainerProvision {
         }
     """.trimIndent()
 
-    /** 数据库初始化脚本：以普通容器用户运行，初始化数据目录并建好向量表和索引 */
+    /** 数据库初始化与结构迁移脚本：以普通容器用户运行，重复执行不会丢数据 */
     fun databaseInitScript(): String = """
         set -e
         PGDATA="$PGDATA"
@@ -58,8 +65,20 @@ CREATE TABLE IF NOT EXISTS riolu_memories (
   embedding vector(256) NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS riolu_memories_embedding_idx
-  ON riolu_memories USING hnsw (embedding vector_cosine_ops);
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'fact';
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS importance REAL NOT NULL DEFAULT 0.5;
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '';
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS content_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS access_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS last_accessed TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;
+UPDATE riolu_memories SET content_hash = encode(sha256(convert_to(regexp_replace(lower(btrim(content, E' \t\r\n')), '\s+', ' ', 'g'), 'UTF8')), 'hex') WHERE content_hash = '';
+DROP INDEX IF EXISTS riolu_memories_embedding_idx;
+CREATE INDEX riolu_memories_embedding_idx
+  ON riolu_memories USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 128);
+CREATE INDEX IF NOT EXISTS riolu_memories_kind_idx ON riolu_memories(kind);
+CREATE INDEX IF NOT EXISTS riolu_memories_hash_idx ON riolu_memories(content_hash);
 SQL
         mkdir -p /var/lib/riolu
         echo "$SCHEMA_VERSION" > "$MARKER"
@@ -77,7 +96,7 @@ SQL
               /usr/bin/pg_ctl -D "${'$'}PGDATA" -m fast -w stop >/dev/null 2>&1 || true
             }
             trap cleanup EXIT
-            /usr/bin/psql -h /tmp -p $PGPORT -U postgres -d $DATABASE -v ON_ERROR_STOP=1 $flags ${shellQuote(sql)}
+            PGOPTIONS='-c hnsw.ef_search=80' /usr/bin/psql -h /tmp -p $PGPORT -U postgres -d $DATABASE -v ON_ERROR_STOP=1 $flags ${shellQuote(sql)}
         """.trimIndent()
     }
 

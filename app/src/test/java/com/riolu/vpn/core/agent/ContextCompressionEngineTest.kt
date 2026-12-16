@@ -1,5 +1,8 @@
 package com.riolu.vpn.core.agent
 
+import com.riolu.vpn.core.model.AiToolCall
+import com.riolu.vpn.core.model.AiToolResult
+import com.riolu.vpn.core.model.AiToolRound
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.core.model.ConversationContextSummary
@@ -133,5 +136,81 @@ class ContextCompressionEngineTest {
         assertNull(ContextCompressionEngine.plan(short, null, force = true))
         val three = short + msg("3", ChatRole.User, "再来一条消息")
         assertNull(ContextCompressionEngine.plan(three, null, force = true))
+    }
+
+    @Test
+    fun 工具往返折叠后保留关键错误与路径且每次编号不重复() {
+        val rounds = listOf(
+            AiToolRound(
+                text = "先检查目录",
+                calls = listOf(AiToolCall("c1", "shell", "{\"command\":\"ls -la /var/lib/riolu\"}")),
+                results = listOf(
+                    AiToolResult(
+                        "c1",
+                        "shell",
+                        "\u001B[31mERROR permission denied /var/lib/riolu/pgdata\u001B[0m\n" + "普通日志行 ".repeat(120),
+                        isError = true,
+                    ),
+                ),
+            ),
+        )
+        val first = ContextCompressionEngine.flattenToolRounds(rounds, "a")
+        val second = ContextCompressionEngine.flattenToolRounds(rounds, "b")
+        assertEquals(1, first.size)
+        assertTrue(first[0].text.contains("ERROR permission denied"))
+        assertTrue(first[0].text.contains("/var/lib/riolu/pgdata"))
+        assertTrue(!first[0].text.contains("\u001B"))
+        assertTrue(first[0].id != second[0].id)
+    }
+
+    @Test
+    fun 工具往返计入自动压缩预算并保留关键路径() {
+        val base = (1..12).map { index ->
+            msg("base$index", if (index % 2 == 0) ChatRole.Assistant else ChatRole.User, "普通进度说明".repeat(120) + " 第 $index 条")
+        }
+        assertNull(ContextCompressionEngine.plan(base, null))
+        val rounds = (1..6).map { index ->
+            AiToolRound(
+                calls = listOf(AiToolCall("c$index", "shell", "{\"command\":\"cat log\"}")),
+                results = listOf(
+                    AiToolResult(
+                        "c$index",
+                        "shell",
+                        "工具输出内容".repeat(600) + "\nERROR 失败发生在 /var/lib/riolu/pgdata\n" + "尾部输出".repeat(80),
+                        isError = true,
+                    ),
+                ),
+            )
+        }
+        val flattened = ContextCompressionEngine.flattenToolRounds(rounds, "fixed")
+        val plan = ContextCompressionEngine.plan(base + flattened, null)
+        assertNotNull(plan)
+        plan!!
+        assertTrue(plan.triggerReason.contains("token") || plan.triggerReason.contains("未压缩消息"))
+        assertTrue(plan.summary.contains("/var/lib/riolu/pgdata"))
+    }
+
+    @Test
+    fun 摘要保留路径链接版本等关键标识并去除重复噪声() {
+        val messages = listOf(
+            msg(
+                "1",
+                ChatRole.User,
+                "请检查 /var/lib/riolu/pgdata 和 https://github.com/Lisir2002/VPN ，版本 v0.0.1-rc55，参考 ContainerProvision.kt。",
+            ),
+            msg("2", ChatRole.Assistant, "重复日志行".repeat(20)),
+            msg("3", ChatRole.Assistant, "重复日志行".repeat(20)),
+            msg("4", ChatRole.User, "继续处理"),
+            msg("5", ChatRole.Assistant, "收到"),
+            msg("6", ChatRole.User, "好的"),
+        )
+        val plan = ContextCompressionEngine.plan(messages, null, keepRecent = 2, force = true)
+        assertNotNull(plan)
+        plan!!
+        assertTrue(plan.summary.contains("关键标识"))
+        assertTrue(plan.summary.contains("/var/lib/riolu/pgdata"))
+        assertTrue(plan.summary.contains("https://github.com/Lisir2002/VPN"))
+        assertTrue(plan.summary.contains("v0.0.1-rc55"))
+        assertTrue(plan.summary.split("重复日志行").size - 1 <= 2)
     }
 }
