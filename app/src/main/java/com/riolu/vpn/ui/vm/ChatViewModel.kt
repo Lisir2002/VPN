@@ -10,6 +10,7 @@ import com.riolu.vpn.core.agent.AgentTool
 import com.riolu.vpn.core.agent.ContextCompressionEngine
 import com.riolu.vpn.core.agent.ContextCompressionPlan
 import com.riolu.vpn.core.agent.ToolOutcome
+import com.riolu.vpn.core.agent.normalizeLegacyCancellationMessage
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AiToolCall
 import com.riolu.vpn.core.model.AiToolResult
@@ -190,7 +191,7 @@ class ChatViewModel(
     /** 停止生成：取消请求，已流出的部分保留并标记「已停止」 */
     fun stop() {
         if (!_uiState.value.generating) return
-        job?.cancel()
+        job?.cancel(CancellationException("用户已停止生成"))
     }
 
     /**
@@ -701,7 +702,7 @@ class ChatViewModel(
         val lines = ops.takeLast(8).map { op ->
             val state = if (op.state == ChatOpState.Failed) "失败" else "完成"
             val detail = op.detail.replace('\n', ' ').take(80)
-            val output = op.output.replace('\n', ' ').take(240)
+            val output = normalizeLegacyCancellationMessage(op.output).replace('\n', ' ').take(240)
             "[" + state + "] " + op.name + " " + detail + " => " + output
         }
         return "（此前执行过的操作）\n" + lines.joinToString("\n")

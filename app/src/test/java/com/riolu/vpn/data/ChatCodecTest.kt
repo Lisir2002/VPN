@@ -98,6 +98,20 @@ class ChatCodecTest {
     }
 
     @Test
+    fun 旧版取消异常记录读取时归一为已停止() {
+        val raw = """[
+            {"id":"a1","role":"assistant","blocks":[
+                {"type":"operations","id":"o1","items":[{
+                    "id":"t1","kind":"tool","name":"shell","detail":"cat index.html",
+                    "state":"failed","output":"工具执行失败：pf2 was cancelled"
+                }]}
+            ]}
+        ]"""
+        val ops = ChatCodec.decode(raw).single().blocks.single() as ChatBlock.Operations
+        assertEquals("已停止，没有拿到完整结果。", ops.items.single().output)
+    }
+
+    @Test
     fun 字段缺失与损坏JSON回落默认值() {
         assertTrue(ChatCodec.decode(null).isEmpty())
         assertTrue(ChatCodec.decode("不是 JSON").isEmpty())

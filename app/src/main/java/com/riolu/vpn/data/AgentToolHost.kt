@@ -7,6 +7,8 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import com.riolu.vpn.core.agent.ContainerFiles
+import com.riolu.vpn.core.agent.rethrowIfCancellation
+import com.riolu.vpn.core.agent.runCatchingCancellable
 import com.riolu.vpn.core.agent.ContainerGlob
 import com.riolu.vpn.core.agent.ContainerHttp
 import com.riolu.vpn.core.agent.ContainerHttpResponse
@@ -208,7 +210,7 @@ class AgentToolHost(
             val reason = readResult.output.trim().ifEmpty { "退出码 " + readResult.exitCode }
             return ToolOutcome("读取待编辑文件失败：" + cleaned + "\n" + reason.take(600), true)
         }
-        val bytes = runCatching { Base64.getMimeDecoder().decode(readResult.output.trim()) }.getOrNull()
+        val bytes = runCatchingCancellable { Base64.getMimeDecoder().decode(readResult.output.trim()) }.getOrNull()
             ?: return ToolOutcome("待编辑文件内容无法解码，请确认它是 UTF-8 文本文件。", true)
         if (bytes.any { it == 0.toByte() }) {
             return ToolOutcome("待编辑文件包含二进制内容，edit_file 只能处理文本文件。", true)
@@ -393,7 +395,7 @@ class AgentToolHost(
             return ToolOutcome("搜索内容不能包含换行符或空字符", true)
         }
         if (regex) {
-            val invalid = runCatching { Regex(pattern) }.exceptionOrNull()
+            val invalid = runCatchingCancellable { Regex(pattern) }.exceptionOrNull()
             if (invalid != null) return ToolOutcome("正则表达式不合法：" + (invalid.message ?: "语法错误"), true)
         }
         val cleanGlob = glob.trim()
@@ -403,7 +405,7 @@ class AgentToolHost(
         val matcher = if (cleanGlob.isBlank()) {
             null
         } else {
-            runCatching { ContainerGlob.Matcher(cleanGlob) }.getOrNull()
+            runCatchingCancellable { ContainerGlob.Matcher(cleanGlob) }.getOrNull()
                 ?: return ToolOutcome("glob 不合法：" + cleanGlob, true)
         }
         val cleanedPath = path.trim().ifEmpty { "." }
@@ -505,7 +507,7 @@ class AgentToolHost(
         if (cleanPattern.length > 500 || cleanPattern.any { it == '\n' || it == '\r' || it == '\u0000' }) {
             return ToolOutcome("pattern 不合法，请控制在 500 字符以内且不要包含换行", true)
         }
-        val matcher = runCatching { ContainerGlob.Matcher(cleanPattern) }.getOrNull()
+        val matcher = runCatchingCancellable { ContainerGlob.Matcher(cleanPattern) }.getOrNull()
             ?: return ToolOutcome("pattern 不合法：" + cleanPattern, true)
         val cleanedPath = path.trim().ifEmpty { "." }
         val guest = ContainerFiles.resolveWorkPath(cleanedPath)
@@ -797,7 +799,7 @@ class AgentToolHost(
                     val location = Regex("(?im)^location:\\s*(.+?)\\s*$").findAll(headerText)
                         .map { it.groupValues[1] }.lastOrNull()
                         ?: return ToolOutcome("下载失败：HTTP $status 没有 Location 响应头", true)
-                    val next = runCatching { current.resolve(location) }.getOrNull()
+                    val next = runCatchingCancellable { current.resolve(location) }.getOrNull()
                         ?: return ToolOutcome("下载失败：重定向地址无效", true)
                     if (!isAllowedHttpUri(next)) return ToolOutcome("下载失败：重定向目标不在允许范围（" + (next.host ?: "无效地址") + "）", true)
                     current = next
@@ -840,7 +842,7 @@ class AgentToolHost(
             val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
             return ToolOutcome("读取待导出文件失败：" + displayWorkPath(guest) + "\n" + reason.take(500), true)
         }
-        val bytes = runCatching { Base64.getMimeDecoder().decode(result.output.trim()) }.getOrNull()
+        val bytes = runCatchingCancellable { Base64.getMimeDecoder().decode(result.output.trim()) }.getOrNull()
             ?: return ToolOutcome("导出失败：无法解码文件内容", true)
         if (bytes.size > ContainerFiles.EXPORT_MAX_BYTES) {
             return ToolOutcome("导出失败：文件超过 " + ContainerFiles.EXPORT_MAX_BYTES + " 字节上限", true)
@@ -873,7 +875,7 @@ class AgentToolHost(
                     val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                     resolver.update(uri, done, null, null)
                 } catch (error: Throwable) {
-                    runCatching { resolver.delete(uri, null, null) }
+                    runCatchingCancellable { resolver.delete(uri, null, null) }
                     return ToolOutcome("导出失败：" + (error.message ?: "写入系统下载目录出错"), true)
                 }
                 ToolOutcome("已导出到手机「下载」目录：$safeName（" + formatBytes(bytes.size.toLong()) + "）")
@@ -886,6 +888,7 @@ class AgentToolHost(
                 ToolOutcome("已导出到应用下载目录：" + target.absolutePath + "（" + formatBytes(bytes.size.toLong()) + "）")
             }
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             ToolOutcome("导出失败：" + (error.message ?: "未知原因"), true)
         }
     }
@@ -924,7 +927,7 @@ class AgentToolHost(
             val location = response.location
             if (response.status in redirectCodes && !location.isNullOrBlank()) {
                 if (hops >= maxRedirects) return ToolOutcome("重定向次数过多", true)
-                val next = runCatching { current.resolve(location.trim()) }.getOrNull()
+                val next = runCatchingCancellable { current.resolve(location.trim()) }.getOrNull()
                 if (next == null || !isAllowedHttpUri(next)) {
                     return ToolOutcome("重定向目标不在允许范围：" + (next?.host ?: "无效地址"), true)
                 }
@@ -964,7 +967,7 @@ class AgentToolHost(
         val trimmed = value.trim()
         if (trimmed.isEmpty()) return null
         if (trimmed.any { it == '\u0000' || it == '\n' || it == '\r' }) return null
-        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        val uri = runCatchingCancellable { URI(trimmed) }.getOrNull() ?: return null
         val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
         if (scheme != "http" && scheme != "https") return null
         if (uri.host.isNullOrBlank()) return null
@@ -1342,6 +1345,7 @@ class AgentToolHost(
             }
             finalOutcome
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             ToolOutcome("网页搜索失败：" + (error.message ?: "未知原因"), true)
         }
     }
@@ -1361,6 +1365,7 @@ class AgentToolHost(
         val html = try {
             fetchPublicTextRetry(cleaned, mapOf("User-Agent" to mobileUserAgent, "Accept" to "text/html,application/xhtml+xml"))
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             return ToolOutcome("网页抓取失败：" + (error.message ?: "未知原因"), true)
         }
         if (html.indexOf('\u0000') >= 0) {
@@ -1443,7 +1448,7 @@ class AgentToolHost(
         val candidateLimit = (count * 2).coerceIn(5, 20)
         val attempts = coroutineScope {
             queries.map { item ->
-                async { runCatching { bingSearch(item, candidateLimit) } }
+                async { runCatchingCancellable { bingSearch(item, candidateLimit) } }
             }.awaitAll()
         }
         val lists = attempts.mapNotNull { it.getOrNull() }
@@ -1486,7 +1491,7 @@ class AgentToolHost(
         val attempts = coroutineScope {
             queries.map { item ->
                 async {
-                    runCatching {
+                    runCatchingCancellable {
                         val url = base + "?q=" + encode(item) + "&format=json&language=zh-CN&safesearch=1"
                         val json = fetchPublicTextRetry(url, headers)
                         WebSearchParser.parseSearxngJson(json, candidateLimit)
@@ -1544,6 +1549,7 @@ class AgentToolHost(
                 attempts = 1,
             )
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             return ToolOutcome("Tavily 搜索失败：" + (error.message ?: "未知原因") + "（请检查 API Key、额度或网络）", true)
         }
         val hits = WebSearchOptimizer.rank(text, listOf(WebSearchParser.parseTavilyJson(json, count)), count)
@@ -1583,6 +1589,7 @@ class AgentToolHost(
                 attempts = 1,
             )
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             return ToolOutcome("博查搜索失败：" + (error.message ?: "未知原因") + "（请检查 API Key、额度或网络）", true)
         }
         val hits = WebSearchOptimizer.rank(text, listOf(WebSearchParser.parseBochaJson(json, count)), count)
@@ -1608,6 +1615,7 @@ class AgentToolHost(
                 ),
             )
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             return ToolOutcome(
                 "GitHub 搜索失败：" + (error.message ?: "未知原因") +
                     "。未认证的 GitHub Search API 约每分钟 10 次，请稍后再试；普通仓库访问可改用网页搜索。",
@@ -1632,7 +1640,7 @@ class AgentToolHost(
         topPages: Int,
     ): ToolOutcome {
         val candidateLimit = (count * 2).coerceIn(5, 20)
-        val page = runCatching {
+        val page = runCatchingCancellable {
             fetchPublicTextRetry(
                 url = "https://www.douyin.com/search/" + encode(text),
                 headers = mapOf("User-Agent" to mobileUserAgent, "Accept" to "text/html,application/xhtml+xml"),
@@ -1651,7 +1659,7 @@ class AgentToolHost(
             )
         }
         val fallbackQuery = "site:" + site.ifBlank { "douyin.com" } + " " + text
-        val fallback = runCatching { bingSearch(fallbackQuery, candidateLimit) }.getOrElse { emptyList() }
+        val fallback = runCatchingCancellable { bingSearch(fallbackQuery, candidateLimit) }.getOrElse { emptyList() }
         val hits = WebSearchOptimizer.rank(text, listOf(fallback), count)
         if (hits.isEmpty()) {
             return ToolOutcome(
@@ -1668,7 +1676,7 @@ class AgentToolHost(
     }
 
     private suspend fun bingSearch(query: String, limit: Int): List<WebSearchHit> {
-        val rss = runCatching {
+        val rss = runCatchingCancellable {
             fetchPublicTextRetry(
                 url = "https://www.bing.com/search?q=" + encode(query) + "&format=rss&count=" + limit +
                     "&setmkt=zh-CN&setlang=zh-CN",
@@ -1701,7 +1709,7 @@ class AgentToolHost(
         val excerpts = coroutineScope {
             targets.map { hit ->
                 async {
-                    runCatching {
+                    runCatchingCancellable {
                         val html = fetchPublicTextRetry(
                             url = hit.url,
                             headers = mapOf(
@@ -1752,6 +1760,7 @@ class AgentToolHost(
             try {
                 return fetchPublicText(url, headers, method, body)
             } catch (error: Throwable) {
+                error.rethrowIfCancellation()
                 last = error
                 if (index < total - 1) delay(700L)
             }
@@ -1779,7 +1788,7 @@ class AgentToolHost(
             val location = response.location
             if (response.status in redirectCodes && !location.isNullOrBlank()) {
                 if (hops >= maxRedirects) throw IllegalStateException("重定向次数过多")
-                val next = runCatching { current.resolve(location.trim()) }.getOrNull()
+                val next = runCatchingCancellable { current.resolve(location.trim()) }.getOrNull()
                     ?: throw IllegalStateException("重定向地址无效")
                 if (!isAllowedHttpUri(next)) throw IllegalStateException("重定向目标不在允许范围")
                 if (response.status == 303 || (response.status in 301..302 && currentMethod == "POST")) {
@@ -1822,7 +1831,7 @@ class AgentToolHost(
 
     private fun formatTime(epochSeconds: Long): String {
         if (epochSeconds <= 0L) return "未知"
-        return runCatching {
+        return runCatchingCancellable {
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(epochSeconds * 1000L)) +
                 "（" + epochSeconds + "）"
         }.getOrDefault(epochSeconds.toString())
@@ -1871,7 +1880,7 @@ class AgentToolHost(
                 error = out.ifEmpty { "退出码 " + result.exitCode }.take(400),
             )
         }
-        val bytes = runCatching { Base64.getMimeDecoder().decode(result.output.trim()) }.getOrNull()
+        val bytes = runCatchingCancellable { Base64.getMimeDecoder().decode(result.output.trim()) }.getOrNull()
             ?: return PatchRead(ok = false, exists = false, content = null, error = "文件内容无法解码")
         if (bytes.any { it == 0.toByte() }) {
             return PatchRead(ok = false, exists = false, content = null, error = "文件包含二进制内容，apply_patch 只处理文本")
