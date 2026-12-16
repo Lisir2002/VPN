@@ -101,6 +101,13 @@ class AgentToolHost(
     /** 目录与查找结果输出上限 */
     private val listingCharLimit = 12_000
 
+    /** 容器命令列表缓存：同一容器短时间内不重复扫描，避免多次超时与结果波动 */
+    @Volatile
+    private var cachedContainerTools: ToolOutcome? = null
+
+    @Volatile
+    private var cachedContainerToolsAt = 0L
+
     /** 手动跟随重定向的回应码与次数上限 */
     private val redirectCodes = setOf(301, 302, 303, 307, 308)
     private val maxRedirects = 5
@@ -109,13 +116,21 @@ class AgentToolHost(
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
     override suspend fun listContainerTools(): ToolOutcome {
-        // 固定命令，不拼接任何外部输入：先列 busybox 自带 applet，再补 PATH 里的可执行文件
+        val now = System.currentTimeMillis()
+        cachedContainerTools?.let { cached ->
+            if (now - cachedContainerToolsAt < 300_000L) return cached
+        }
+        // 固定命令，不拼接任何外部输入：先列 busybox 自带 applet，再补 PATH 里的可执行文件。
+        // 用 shell 参数展开取文件名，避免为每个文件启动一次 basename 进程导致超时。
         val command = "{ busybox --list 2>/dev/null; " +
             "for d in /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin; do " +
-            "[ -d \"\$d\" ] && for f in \"\$d\"/*; do " +
-            "[ -x \"\$f\" ] && [ ! -d \"\$f\" ] && basename \"\$f\"; " +
+            "[ -d \"\$d\" ] || continue; for f in \"\$d\"/*; do " +
+            "[ -x \"\$f\" ] && [ ! -d \"\$f\" ] && printf '%s\\n' \"\${f##*/}\"; " +
             "done; done; } | sort -u"
         val result = linux.run(command, 20_000L)
+        if (result.exitCode == -1) {
+            return ToolOutcome("读取容器工具列表超时或被中断，已经获取的列表不完整；可以直接使用常见命令，或稍后再试。", true)
+        }
         val names = result.output.lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.contains(' ') && !it.startsWith("\"") }
@@ -125,15 +140,24 @@ class AgentToolHost(
             val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
             return ToolOutcome("获取容器工具列表失败：" + reason, true)
         }
-        val text = "容器内可用工具（" + names.size + " 个）：\n" + names.joinToString("  ")
-        return ToolOutcome(text.take(outputLimit))
+        val header = "容器内可用工具（" + names.size + " 个）。提示：列表已获取，同一对话中不要再次调用 list_tools，" +
+            "直接从已有工具开始任务；确认单个命令是否存在可在 shell 里执行 command -v 名称。\n"
+        val outcome = ToolOutcome((header + names.joinToString("  ")).take(outputLimit))
+        cachedContainerTools = outcome
+        cachedContainerToolsAt = now
+        return outcome
     }
 
     override suspend fun runShell(command: String): ToolOutcome {
         val result = linux.run(command, 120_000L)
         val body = result.output.trim().ifEmpty { "（没有输出）" }
+        val prefix = if (result.exitCode == -1) {
+            "命令超时或被中断（退出码 -1）；耗时或常驻任务请改用 job 工具后台运行。\n"
+        } else {
+            "退出码 " + result.exitCode + "\n"
+        }
         return ToolOutcome(
-            output = "退出码 " + result.exitCode + "\n" + body.take(outputLimit),
+            output = prefix + body.take(outputLimit),
             isError = result.exitCode != 0,
         )
     }
@@ -1058,6 +1082,10 @@ class AgentToolHost(
             else -> return ToolOutcome("不支持的 action：" + action + "，可用 search / info / list / install / update", true)
         }
         val result = linux.run(command, timeout)
+        if (verb == "install" && result.exitCode == 0) {
+            cachedContainerTools = null
+            cachedContainerToolsAt = 0L
+        }
         val body = result.output.trim().ifEmpty { "（没有输出）" }
         val prefix = if (verb == "install" && result.exitCode == 0) {
             "安装完成，可以重新执行刚才缺少命令的操作。\n"

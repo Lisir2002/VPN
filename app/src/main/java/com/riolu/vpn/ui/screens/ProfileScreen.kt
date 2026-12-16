@@ -61,6 +61,7 @@ import com.riolu.vpn.ui.screens.profile.LineSheet
 import com.riolu.vpn.ui.screens.profile.LogsScreen
 import com.riolu.vpn.ui.screens.profile.PermissionsScreen
 import com.riolu.vpn.ui.screens.profile.SearchSettingsScreen
+import com.riolu.vpn.ui.screens.profile.AgentPromptScreen
 import com.riolu.vpn.ui.screens.profile.TerminalScreen
 import com.riolu.vpn.ui.screens.profile.UpdateScreen
 import com.riolu.vpn.ui.screens.profile.ProfilePage
@@ -103,6 +104,7 @@ fun ProfileScreen(
     val routingSummary = AppRouting.summary(routingMode, routingAllowed, routingDenied)
     val aiProviders = state.aiProviders
     val searchConfig by repo.searchProviders.config.collectAsState()
+    val customInstructions by repo.agentCustomInstructions.collectAsState()
     val context = LocalContext.current
     val t = LocalTokens.current
     // 主题摘要里的字体名要跟着资源包目录走，目录里加了字体这里也能显示对
@@ -153,6 +155,10 @@ fun ProfileScreen(
                 onBack = { page = null },
             )
             ProfilePage.Search -> SearchSettingsScreen(
+                repo = repo,
+                onBack = { page = null },
+            )
+            ProfilePage.AgentPrompt -> AgentPromptScreen(
                 repo = repo,
                 onBack = { page = null },
             )
@@ -323,6 +329,12 @@ fun ProfileScreen(
                         title = "搜索服务",
                         value = searchConfig.primaryLabel(),
                         onClick = { page = ProfilePage.Search.name },
+                    )
+                    RioluDivider()
+                    RioluNavRow(
+                        title = "Agent 指令",
+                        value = if (customInstructions.isBlank()) "默认" else "已自定义",
+                        onClick = { page = ProfilePage.AgentPrompt.name },
                     )
                     RioluDivider()
                     RioluNavRow(

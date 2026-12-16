@@ -221,7 +221,9 @@ object AgentTools {
         spec = AiToolSpec(
             name = "list_tools",
             title = "查看容器工具",
-            description = "查看当前 Linux 容器里可用的工具列表（可执行命令），不需要参数。执行命令前可以先调用它确认容器里有哪些工具可用。",
+            description = "查看当前 Linux 容器里装了哪些可执行命令，不需要参数。" +
+                "只在确实需要挑选容器命令时调用一次；同一会话内结果不会变化，不要重复调用，也不要每轮任务前都先调用它。" +
+                "普通任务可直接开始；只想知道某个命令是否存在，在 shell 里执行 command -v 名称即可。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put("properties", JSONObject()),

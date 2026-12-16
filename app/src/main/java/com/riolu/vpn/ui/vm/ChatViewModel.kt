@@ -55,6 +55,13 @@ data class ChatUiState(
     val pendingQuestion: List<AskQuestion>? = null,
 )
 
+/** 一次回答里同类工具调用的计数，用于拦截原地打转的重复调用 */
+private data class CallHistory(
+    val calls: Int = 0,
+    val successes: Int = 0,
+    val failures: Int = 0,
+)
+
 /**
  * 聊天页 ViewModel。
  *
@@ -243,6 +250,14 @@ class ChatViewModel(
     private suspend fun runRounds(provider: AiProvider, model: String, initialHistory: List<ChatMessage>) {
         // 整个回答过程中已经发生的工具往返都要带给模型，不能只保留最后一轮
         val toolRounds = mutableListOf<AiToolRound>()
+        val callHistory = mutableMapOf<String, CallHistory>()
+        val lastUserText = initialHistory.lastOrNull { it.role == ChatRole.User }?.text.orEmpty()
+        val agentPrompt = repo.buildAgentPrompt(model, lastUserText)
+        RioluLogger.i(
+            TOOL_LOG_TAG,
+            "Agent 提示词：静态 " + agentPrompt.staticChars + " 字（hash " + agentPrompt.staticHash + "），动态 " +
+                agentPrompt.dynamicChars + " 字，区块 " + agentPrompt.sectionIds.joinToString(","),
+        )
         var history = initialHistory
         var round = 0
         while (true) {
@@ -271,6 +286,7 @@ class ChatViewModel(
             val turn = AiTurn(
                 history = history,
                 tools = repo.agentTools.map { it.spec },
+                systemPrompt = agentPrompt.text,
                 rounds = toolRounds.toList(),
             )
             repo.streamAiChat(provider, model, turn).collect { event ->
@@ -305,11 +321,17 @@ class ChatViewModel(
             }
 
             val roundText = liveReply?.toString().orEmpty()
+            val roundThinking = liveThinking?.toString().orEmpty()
             finalizeSegment()
-            val (results, nextHistory, foldedRounds) = runTools(calls, history, toolRounds)
+            val (results, nextHistory, foldedRounds) = runTools(calls, history, toolRounds, callHistory)
             history = nextHistory
             if (foldedRounds) toolRounds.clear()
-            toolRounds += AiToolRound(text = roundText, calls = calls, results = results)
+            toolRounds += AiToolRound(
+                text = roundText,
+                calls = calls,
+                results = results,
+                thinking = roundThinking,
+            )
         }
     }
 
@@ -421,6 +443,7 @@ class ChatViewModel(
         calls: List<AiToolCall>,
         history: List<ChatMessage>,
         completedRounds: List<AiToolRound>,
+        callHistory: MutableMap<String, CallHistory>,
     ): Triple<List<AiToolResult>, List<ChatMessage>, Boolean> {
         val opsId = UUID.randomUUID().toString()
         val items = calls.map { call ->
@@ -520,6 +543,29 @@ class ChatViewModel(
                 results += AiToolResult(call.id, call.name, outcome.output, outcome.isError)
                 return@forEachIndexed
             }
+            // 防止模型对同一个只读调用反复查询或对连续失败的调用盲目重试
+            val signature = callSignature(call)
+            val previous = callHistory[signature]
+            val repeatedListTools = call.name == "list_tools" && previous != null && previous.successes > 0
+            val repeatedFailure = previous != null && previous.failures >= 2
+            if (repeatedListTools || repeatedFailure) {
+                val message = if (repeatedListTools) {
+                    "循环保护：list_tools 在本次回答里已经成功返回过，工具列表见上文，不会变化；" +
+                        "请停止重复查询，直接使用已有工具开始下一步。确认单个命令是否存在可在 shell 里执行 command -v 名称。"
+                } else {
+                    "循环保护：完全相同的调用已经连续失败 2 次，继续原样重试不会改变结果；" +
+                        "请检查错误原因、调整参数或换一种方式，必要时向用户说明阻塞点。"
+                }
+                items[index] = items[index].copy(
+                    state = ChatOpState.Done,
+                    output = message,
+                    durationMs = 0L,
+                )
+                publishOps(opsId, items)
+                results += AiToolResult(call.id, call.name, message, false)
+                return@forEachIndexed
+            }
+
             // 需要确认的工具先在时间线上挂起，等用户点头才动手
             if (tool.requiresApproval(args) && tool.spec.name !in trustedTools) {
                 items[index] = items[index].copy(approval = ChatApproval.Pending)
@@ -564,8 +610,23 @@ class ChatViewModel(
             )
             publishOps(opsId, items)
             results += AiToolResult(call.id, call.name, outcome.output, outcome.isError)
+            val old = callHistory[signature] ?: CallHistory()
+            callHistory[signature] = old.copy(
+                calls = old.calls + 1,
+                successes = old.successes + if (outcome.isError) 0 else 1,
+                failures = if (outcome.isError) old.failures + 1 else 0,
+            )
         }
         return Triple(results, workingHistory, foldedRounds)
+    }
+
+    /** 工具名 + 排序后的参数，用来识别完全相同的重复调用 */
+    private fun callSignature(call: AiToolCall): String {
+        val args = parseArguments(call.arguments)
+        val canonical = args.keys().asSequence().toList().sorted().joinToString("|") { key ->
+            key + "=" + args.opt(key)?.toString().orEmpty()
+        }
+        return call.name + "|" + canonical
     }
 
     /** 解析工具参数 */

@@ -35,6 +35,8 @@ data class AiToolRound(
     val text: String = "",
     val calls: List<AiToolCall> = emptyList(),
     val results: List<AiToolResult> = emptyList(),
+    /** 本轮模型返回的思考内容，思考模型多轮工具调用时需原样回传，保持推理连续 */
+    val thinking: String = "",
 )
 
 /**
@@ -46,6 +48,8 @@ data class AiToolRound(
 data class AiTurn(
     val history: List<ChatMessage> = emptyList(),
     val tools: List<AiToolSpec> = emptyList(),
+    /** 应用层组装好的完整系统提示词，空串表示本次请求不带系统消息 */
+    val systemPrompt: String = "",
     val toolCalls: List<AiToolCall> = emptyList(),
     val toolResults: List<AiToolResult> = emptyList(),
     val rounds: List<AiToolRound> = emptyList(),
