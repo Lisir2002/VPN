@@ -39,11 +39,12 @@
 
 /*
  * 命名空间标志位。
- * CLONE_NEW* 系列的高位标志用 0x7f000000 一次比完，
- * CLONE_NEWNS 落在低位，单开一条规则补上。
+ * CLONE_NEW* 分布在低位与高位，而且高位里并不连续：
+ * 0x01000000 是普通的 CLONE_CHILD_SETTID，不是命名空间标志，
+ * 不能用一个连续掩码把整段高位都拦掉，否则正常的 fork/clone 都会返回 EPERM。
+ * 这里按每个命名空间标志逐位组合：NEWTIME/NEWNS/NEWCGROUP/NEWUTS/NEWIPC/NEWUSER/NEWPID/NEWNET。
  */
-#define CLONE_NEW_MASK 0x7f000000u
-#define CLONE_NEWNS_FLAG 0x00020000u
+#define CLONE_NS_MASK 0x7e020080u
 
 /*
  * 要拦掉的系统调用。
@@ -105,19 +106,17 @@ static void put_jump(struct filter_builder *builder, unsigned short code, unsign
  * clone 是 220；x86_64 的 56 在 aarch64 上是 openat，按 56 过滤会把打开文件全拦掉。
  * 规则布局（相对块首）：
  *   0 载入系统调用号
- *   1 不是 clone 就跳过整块
+ *   1 不是 clone 就跳过整块（跳过 4 条，落到下一块开头）
  *   2 载入标志位
- *   3 命中高位命名空间标志 → 拒绝
- *   4 命中 CLONE_NEWNS → 拒绝
- *   5 放行
- *   6 拒绝
+ *   3 命中任一命名空间标志 → 跳过 1 条到拒绝
+ *   4 放行
+ *   5 拒绝
  */
 static void build_clone_rule(struct filter_builder *builder) {
     put_stmt(builder, BPF_LD | BPF_W | BPF_ABS, (unsigned int)offsetof(struct seccomp_data, nr));
-    put_jump(builder, BPF_JMP | BPF_JEQ | BPF_K, (unsigned int)__NR_clone, 0, 5);
+    put_jump(builder, BPF_JMP | BPF_JEQ | BPF_K, (unsigned int)__NR_clone, 0, 4);
     put_stmt(builder, BPF_LD | BPF_W | BPF_ABS, (unsigned int)offsetof(struct seccomp_data, args[0]));
-    put_jump(builder, BPF_JMP | BPF_JSET | BPF_K, CLONE_NEW_MASK, 2, 0);
-    put_jump(builder, BPF_JMP | BPF_JSET | BPF_K, CLONE_NEWNS_FLAG, 1, 0);
+    put_jump(builder, BPF_JMP | BPF_JSET | BPF_K, CLONE_NS_MASK, 1, 0);
     put_stmt(builder, BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     put_stmt(builder, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
 }
@@ -125,41 +124,19 @@ static void build_clone_rule(struct filter_builder *builder) {
 /*
  * clone3 的处理。
  *
- * clone3 的第一个参数是指向 clone_args 的指针，命名空间标志在结构体的第一个字段里，
- * 直接拿指针去比标志位会误判成"带命名空间"，把正常的线程创建也一起挡掉，
- * 所以要先把结构体里的标志位读出来再比。
- *
- * read_args 为真时用的是读用户内存的写法，内核的经典 BPF 校验不一定认：
- * 实测多数内核会直接拒绝整张规则表（EINVAL）。
- * 这时退回另一种写法，让 clone3 返回 ENOSYS，
- * 调用方会改用 clone，clone 那边照样检查标志位。
+ * clone3 的标志位藏在 clone_args 结构体里，经典 BPF 过滤器读不到用户内存，
+ * 无法安全地逐位检查命名空间标志。这里统一让 clone3 返回 ENOSYS，
+ * 调用方会回退到 clone，clone 的规则会完整检查命名空间标志。
  *
  * 规则布局（相对块首）：
  *   0 载入系统调用号
  *   1 不是 clone3 就跳过整块
- *   2 载入结构体指针
- *   3 指针送进 X 寄存器
- *   4 读出结构体里的标志位
- *   5 命中高位命名空间标志 → 拒绝
- *   6 命中 CLONE_NEWNS → 拒绝
- *   7 放行
- *   8 拒绝
+ *   2 返回 ENOSYS
  */
-static void build_clone3_rule(struct filter_builder *builder, int read_args) {
+static void build_clone3_rule(struct filter_builder *builder) {
     put_stmt(builder, BPF_LD | BPF_W | BPF_ABS, (unsigned int)offsetof(struct seccomp_data, nr));
-    if (!read_args) {
-        put_jump(builder, BPF_JMP | BPF_JEQ | BPF_K, (unsigned int)__NR_clone3, 0, 1);
-        put_stmt(builder, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA));
-        return;
-    }
-    put_jump(builder, BPF_JMP | BPF_JEQ | BPF_K, (unsigned int)__NR_clone3, 0, 7);
-    put_stmt(builder, BPF_LD | BPF_W | BPF_ABS, (unsigned int)offsetof(struct seccomp_data, args[0]));
-    put_stmt(builder, BPF_MISC | BPF_TAX, 0);
-    put_stmt(builder, BPF_LDX | BPF_W | BPF_MEM, 0);
-    put_jump(builder, BPF_JMP | BPF_JSET | BPF_K, CLONE_NEW_MASK, 2, 0);
-    put_jump(builder, BPF_JMP | BPF_JSET | BPF_K, CLONE_NEWNS_FLAG, 1, 0);
-    put_stmt(builder, BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-    put_stmt(builder, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+    put_jump(builder, BPF_JMP | BPF_JEQ | BPF_K, (unsigned int)__NR_clone3, 0, 1);
+    put_stmt(builder, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA));
 }
 
 /*
@@ -169,7 +146,7 @@ static void build_clone3_rule(struct filter_builder *builder, int read_args) {
  * 处理 clone 与 clone3 → 其余放行。
  * 每个分支块都自己重新载入系统调用号，谁也不依赖别人的寄存器状态。
  */
-static void build_filter(struct filter_builder *builder, int clone3_read_args) {
+static void build_filter(struct filter_builder *builder) {
     put_stmt(builder, BPF_LD | BPF_W | BPF_ABS, (unsigned int)offsetof(struct seccomp_data, arch));
     /* 架构对上就跳过这条，架构对不上说明规则里的系统调用号不能按这套解释 */
     put_jump(builder, BPF_JMP | BPF_JEQ | BPF_K, SANDBOX_AUDIT_ARCH, 1, 0);
@@ -194,7 +171,7 @@ static void build_filter(struct filter_builder *builder, int clone3_read_args) {
     }
 
     build_clone_rule(builder);
-    build_clone3_rule(builder, clone3_read_args);
+    build_clone3_rule(builder);
 
     put_stmt(builder, BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
 }
@@ -205,7 +182,7 @@ static void build_filter(struct filter_builder *builder, int clone3_read_args) {
  * 过滤器一旦装上就撤不下来，只能在 execve 之前的子进程里用，
  * 所以调用点必须落在 fork 之后的子进程分支里。
  */
-static int install_filter(int clone3_read_args) {
+static int install_filter(void) {
     struct sock_filter insns[FILTER_MAX_INSNS];
     struct sock_fprog program;
     struct filter_builder builder;
@@ -214,7 +191,7 @@ static int install_filter(int clone3_read_args) {
     builder.count = 0;
     builder.capacity = FILTER_MAX_INSNS;
 
-    build_filter(&builder, clone3_read_args);
+    build_filter(&builder);
     if (builder.count == 0) {
         return -1;
     }
@@ -239,17 +216,7 @@ static int install_filter(int clone3_read_args) {
  * 给当前进程装上系统调用过滤，成功返回 0。
  */
 int riolu_install_sandbox(void) {
-    /*
-     * 首选能读结构体的版本：只有这样才能看出 clone3 有没有带命名空间标志。
-     */
-    if (install_filter(1) == 0) {
-        return 0;
-    }
-    /*
-     * 内核不让过滤器读用户内存时退一步：
-     * 让 clone3 返回 ENOSYS，调用方会改用 clone，clone 那边照样检查标志位。
-     */
-    return install_filter(0);
+    return install_filter();
 }
 
 /*
