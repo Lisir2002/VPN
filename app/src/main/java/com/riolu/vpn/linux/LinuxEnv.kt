@@ -254,6 +254,9 @@ class LinuxEnv(private val context: Context) {
                 return@withLock true
             }
             store.prepareDirs()
+            if (!ContainerProvision.ensureContainerUser(store.rootfsDir, context.applicationInfo.uid)) {
+                return@withLock failProvisioning("无法在 rootfs 内写入容器用户条目")
+            }
             val previousSchema = ContainerProvision.markerSchema(store.rootfsDir)
             val previousRuntime = ContainerProvision.runtimeMarker(store.rootfsDir)
             if (previousSchema > 0) {
@@ -275,6 +278,15 @@ class LinuxEnv(private val context: Context) {
                     "LinuxEnv",
                     "使用环境包内置 PostgreSQL ${ContainerProvision.BUNDLED_POSTGRES} 与 pgvector ${ContainerProvision.BUNDLED_PGVECTOR}",
                 )
+                val setup = runInternal(
+                    command = ContainerProvision.userSetupScript(context.applicationInfo.uid),
+                    timeoutMs = 30_000L,
+                    fakeRoot = true,
+                )
+                if (setup.exitCode != 0) {
+                    val detail = provisioningFailureDetail(setup, "容器用户与目录准备失败", runtimeVersion)
+                    return@withLock failProvisioning(detail)
+                }
             } else {
                 RioluLogger.w("LinuxEnv", "当前环境包缺少内置组件：" + missing.joinToString("、") + "，尝试 apk 兼容安装")
                 val installed = installFallbackPackages()
@@ -290,7 +302,12 @@ class LinuxEnv(private val context: Context) {
             if (database.exitCode != 0 ||
                 !ContainerProvision.isProvisioned(store.rootfsDir, runtimeVersion)
             ) {
-                val detail = databaseFailureDetail(database, runtimeVersion, missing.isEmpty())
+                val title = if (missing.isEmpty()) {
+                    "初始化内置 PostgreSQL 记忆库失败"
+                } else {
+                    "初始化 PostgreSQL 记忆库失败"
+                }
+                val detail = provisioningFailureDetail(database, title, runtimeVersion)
                 return@withLock failProvisioning(detail)
             }
             provisionError = null
@@ -336,19 +353,29 @@ class LinuxEnv(private val context: Context) {
         return false
     }
 
-    /** 组装数据库初始化失败信息，保证任何失败都有退出码与日志依据 */
-    private fun databaseFailureDetail(result: RunResult, runtimeVersion: String, bundled: Boolean): String {
+    /** 组装预置失败信息，保证任何失败都有退出码、用户条目与日志依据 */
+    private fun provisioningFailureDetail(
+        result: RunResult,
+        title: String,
+        runtimeVersion: String,
+    ): String {
         val outputTail = result.output.trim().takeLast(800)
         val initdbTail = rootfsTail("var/lib/riolu/initdb.log", maxLines = 30, maxChars = 600)
         val postgresTail = rootfsTail("var/lib/riolu/postgres.log", maxLines = 20, maxChars = 400)
         val schema = ContainerProvision.markerSchema(store.rootfsDir)
         val runtime = ContainerProvision.runtimeMarker(store.rootfsDir).ifBlank { "无" }
+        val runtimeUid = context.applicationInfo.uid
+        val passwdHas = ContainerProvision.hasContainerPasswd(store.rootfsDir, runtimeUid)
+        val groupHas = ContainerProvision.hasContainerGroup(store.rootfsDir, runtimeUid)
         return buildString {
-            append(if (bundled) "初始化内置 PostgreSQL 记忆库失败" else "初始化 PostgreSQL 记忆库失败")
+            append(title)
             append("（退出码 ").append(result.exitCode)
             if (result.exitCode < 0) append("，执行超时被终止")
             append("；schema=").append(schema).append("，环境记录=").append(runtime)
-            append("，目标环境=").append(runtimeVersion).append("）")
+            append("，目标环境=").append(runtimeVersion)
+            append("；当前 uid=").append(runtimeUid)
+            append("，passwd=").append(if (passwdHas) "存在" else "缺失")
+            append("，group=").append(if (groupHas) "存在" else "缺失").append("）")
             when {
                 outputTail.isNotEmpty() -> append("：").append(outputTail)
                 initdbTail.isNotEmpty() -> append("：").append(initdbTail)

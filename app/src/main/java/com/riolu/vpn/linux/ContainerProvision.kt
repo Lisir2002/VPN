@@ -11,6 +11,7 @@ import java.io.File
  */
 internal object ContainerProvision {
 
+    const val DATA_DIR = "/var/lib/riolu"
     const val PGDATA = "/var/lib/riolu/pgdata"
     const val PGPORT = "54329"
     const val DATABASE = "riolu_memory"
@@ -133,27 +134,95 @@ internal object ContainerProvision {
         rm -f $MIRROR_MARKER
     """.trimIndent()
 
+    private fun passwdEntry(runtimeUid: Int): String =
+        "riolu:x:$runtimeUid:$runtimeUid:Riolu Container:/root:/bin/sh"
+
+    private fun groupEntry(runtimeUid: Int): String = "riolu:x:$runtimeUid:"
+
     /**
-     * 容器用户与软件包安装脚本：以 root 角色运行，给运行时 uid 建一条 guest 账号供 PostgreSQL 使用。
+     * 宿主 rootfs 内补运行时用户条目，并准备记忆库目录。
+     *
+     * 解包后的 rootfs 仍在应用数据目录内，直接写本机文件可保留后续会话与重试结果；
+     * 返回值只表示本机文件写入是否成功，容器内权限映射由 [userSetupScript] 完成。
+     */
+    fun ensureContainerUser(rootfsDir: File, runtimeUid: Int): Boolean = runCatching {
+        val etc = File(rootfsDir, "etc")
+        etc.mkdirs()
+        val passwd = File(etc, "passwd")
+        val group = File(etc, "group")
+        if (!passwd.isFile) passwd.writeText("root:x:0:0:root:/root:/bin/sh\n")
+        if (!group.isFile) group.writeText("root:x:0:\n")
+        appendIfMissing(passwd, passwdEntry(runtimeUid))
+        appendIfMissing(group, groupEntry(runtimeUid))
+        val dataDir = File(rootfsDir, DATA_DIR.removePrefix("/"))
+        dataDir.mkdirs()
+        dataDir.setReadable(true, false)
+        dataDir.setExecutable(true, false)
+        dataDir.setWritable(true, false)
+        val pgData = File(rootfsDir, PGDATA.removePrefix("/"))
+        pgData.mkdirs()
+        pgData.setReadable(true, false)
+        pgData.setExecutable(true, false)
+        pgData.setWritable(true, false)
+        true
+    }.getOrDefault(false)
+
+    /** 容器内是否已存在该运行时 uid 的用户条目 */
+    fun hasContainerUser(rootfsDir: File, runtimeUid: Int): Boolean =
+        hasContainerPasswd(rootfsDir, runtimeUid) && hasContainerGroup(rootfsDir, runtimeUid)
+
+    fun hasContainerPasswd(rootfsDir: File, runtimeUid: Int): Boolean = runCatching {
+        File(rootfsDir, "etc/passwd").let {
+            it.isFile && it.readLines().any { line -> line.startsWith("riolu:x:$runtimeUid:") }
+        }
+    }.getOrDefault(false)
+
+    fun hasContainerGroup(rootfsDir: File, runtimeUid: Int): Boolean = runCatching {
+        File(rootfsDir, "etc/group").let {
+            it.isFile && it.readLines().any { line -> line.startsWith("riolu:x:$runtimeUid:") }
+        }
+    }.getOrDefault(false)
+
+    private fun appendIfMissing(file: File, line: String) {
+        val existing = file.readText()
+        if (existing.lines().any { it == line }) return
+        val needsNewline = existing.isNotEmpty() && !existing.endsWith("\n")
+        file.appendText(if (needsNewline) "\n$line\n" else "$line\n")
+    }
+
+    /**
+     * 容器内用户与目录准备脚本：以 fakeRoot 运行，给运行时 uid 补 passwd/group 条目，
+     * 并把记忆库目录归属到该 uid，避免 PostgreSQL 初始化时查不到当前用户。
+     */
+    fun userSetupScript(runtimeUid: Int): String = """
+        set -e
+        mkdir -p $DATA_DIR "$PGDATA"
+        grep -q ":x:$runtimeUid:" /etc/passwd 2>/dev/null || echo '${passwdEntry(runtimeUid)}' >> /etc/passwd
+        grep -q ":x:$runtimeUid:" /etc/group 2>/dev/null || echo '${groupEntry(runtimeUid)}' >> /etc/group
+        chown -R $runtimeUid:$runtimeUid $DATA_DIR 2>/dev/null || true
+        chmod 755 $DATA_DIR
+        chmod 700 "$PGDATA"
+    """.trimIndent()
+
+    /**
+     * 容器用户与软件包安装脚本：以 root 角色运行，先补齐用户条目与目录，再安装 PostgreSQL。
      *
      * 下载缓存保留在 /var/lib/riolu/apk-cache，网络缓慢或中途失败后重试不必从头下载；
      * apk 输出同时写入 apk.log 并回传会话，超时被杀时宿主仍能读取日志尾部定位原因。
      */
     fun packageScript(runtimeUid: Int): String = """
-        set -e
+        ${userSetupScript(runtimeUid)}
         set -o pipefail
-        grep -q ":x:$runtimeUid:" /etc/passwd 2>/dev/null || echo "riolu:x:$runtimeUid:$runtimeUid:Riolu Container:/root:/bin/sh" >> /etc/passwd
-        grep -q ":x:$runtimeUid:" /etc/group 2>/dev/null || echo "riolu:x:$runtimeUid:" >> /etc/group
-        mkdir -p /var/lib/riolu /var/lib/riolu/apk-cache
-        : > /var/lib/riolu/apk.log
+        mkdir -p $DATA_DIR/apk-cache
+        : > $DATA_DIR/apk.log
         install_packages() {
-          apk add --cache-dir /var/lib/riolu/apk-cache --cache-packages --timeout 60 postgresql19 postgresql-pgvector curl 2>&1 | tee -a /var/lib/riolu/apk.log
+          apk add --cache-dir $DATA_DIR/apk-cache --cache-packages --timeout 60 postgresql19 postgresql-pgvector curl 2>&1 | tee -a $DATA_DIR/apk.log
         }
         if ! install_packages; then
           sleep 2
           if ! install_packages; then
             echo "__APK_INSTALL_FAILED__"
-            tail -n 40 /var/lib/riolu/apk.log
+            tail -n 40 $DATA_DIR/apk.log
             exit 1
           fi
         fi
