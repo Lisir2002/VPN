@@ -240,12 +240,12 @@ internal object ContainerProvision {
         if [ -f "${'$'}PG_BIN/postgres.real" ]; then
           cat > "${'$'}PG_BIN/postgres.wrap" <<'WRAP'
 #!/bin/sh
-for arg in "$@"; do
-  case "${'$'}arg" in
-    -V|--version) exec /usr/libexec/postgresql/postgres.real "${'$'}@" ;;
-  esac
-done
-exec /usr/libexec/postgresql/postgres.real -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap "${'$'}@"
+case "${'$'}1" in
+  -V|--version) exec /usr/libexec/postgresql/postgres.real "${'$'}@" ;;
+esac
+FIRST="${'$'}1"
+if [ "${'$'}#" -gt 0 ]; then shift; fi
+exec /usr/libexec/postgresql/postgres.real "${'$'}FIRST" -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap "${'$'}@"
 WRAP
           chmod 755 "${'$'}PG_BIN/postgres.wrap"
           mv "${'$'}PG_BIN/postgres.wrap" "${'$'}PG_BIN/postgres"
