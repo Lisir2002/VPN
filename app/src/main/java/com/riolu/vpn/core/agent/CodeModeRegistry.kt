@@ -1,0 +1,170 @@
+package com.riolu.vpn.core.agent
+
+import org.json.JSONObject
+
+/**
+ * 一个工具在 Code Mode 下的可检索元信息。
+ *
+ * 只描述「这个工具做什么、属于哪一组、是否修改状态」，完整的参数 schema
+ * 仍然以工具自身声明为准，避免出现两份不一致的定义。
+ */
+data class CodeToolMeta(
+    val name: String,
+    val group: String,
+    val summary: String,
+    val keywords: List<String>,
+    val readOnly: Boolean,
+)
+
+/** 一次工具检索的结果 */
+data class CodeToolMatch(
+    val tool: AgentTool,
+    val meta: CodeToolMeta,
+    val score: Int,
+)
+
+/**
+ * Code Mode 统一工具注册表。
+ *
+ * 模型可见的工具只有 code_search / code_describe / code_execute，现有全部工具
+ * 经由本注册表在沙箱脚本里通过 tools.<name>(...) 调用；后续新增工具只要加进
+ * [AgentTools.registry] 并补齐元信息，就会自动出现在检索与描述结果中。
+ */
+class CodeModeRegistry(val tools: List<AgentTool>) {
+
+    private val byName: Map<String, AgentTool> = tools.associateBy { it.spec.name }
+    private val metaByName: Map<String, CodeToolMeta> = tools.associate { tool ->
+        val meta = METADATA[tool.spec.name] ?: fallbackMeta(tool)
+        tool.spec.name to meta
+    }
+
+    val names: List<String> get() = tools.map { it.spec.name }
+    val groups: List<String> get() = metaByName.values.map { it.group }.distinct().sorted()
+
+    fun tool(name: String): AgentTool? = byName[name.trim()]
+
+    fun meta(name: String): CodeToolMeta? = metaByName[name.trim()]
+
+    fun requiresApproval(tool: AgentTool, args: JSONObject): Boolean = tool.requiresApproval(args)
+
+    /** 审批策略的人读说明，供 code_describe 返回 */
+    fun approvalText(tool: AgentTool): String = when {
+        tool.needsApproval -> "每次调用都需要用户审批"
+        tool.approvalCheck != null -> "按 action 判断，修改/删除/恢复类操作需要用户审批"
+        metaByName[tool.spec.name]?.readOnly == true -> "只读，无需审批"
+        else -> "无需审批"
+    }
+
+    /** 搜索提示标签：只读 / 需审批 / 会话操作 */
+    fun riskLabel(tool: AgentTool): String = when {
+        tool.needsApproval -> "需审批"
+        tool.approvalCheck != null -> "按操作审批"
+        metaByName[tool.spec.name]?.readOnly == true -> "只读"
+        else -> "无需审批"
+    }
+
+    /**
+     * 按关键词检索工具。
+     *
+     * 支持工具名、标题、说明、分组与关键词匹配；对中文查询额外按二元组重合度评分，
+     * 因此「搜索网页」「写文件」这类连续中文词也能命中对应的英文工具名。
+     */
+    fun search(query: String, group: String = "", limit: Int = 6): List<CodeToolMatch> {
+        val q = query.trim().lowercase()
+        val groupFilter = group.trim().lowercase()
+        val candidates = tools.filter { tool ->
+            if (groupFilter.isEmpty()) return@filter true
+            val meta = metaByName.getValue(tool.spec.name)
+            meta.group.lowercase().contains(groupFilter) || groupFilter.contains(meta.group.lowercase())
+        }
+        if (q.isEmpty()) {
+            return candidates.take(limit.coerceAtLeast(1)).map { tool ->
+                CodeToolMatch(tool, metaByName.getValue(tool.spec.name), 0)
+            }
+        }
+        val tokens = q.split(Regex("[\\s,，、/|]+")).filter { it.isNotEmpty() }
+        val queryBigrams = bigrams(q)
+        val matches = candidates.mapNotNull { tool ->
+            val meta = metaByName.getValue(tool.spec.name)
+            val name = tool.spec.name.lowercase()
+            val title = tool.spec.title.lowercase()
+            val summary = meta.summary.lowercase()
+            val keywords = meta.keywords.joinToString(" ").lowercase()
+            val description = tool.spec.description.lowercase()
+            val haystack = listOf(name, title, summary, keywords, meta.group.lowercase()).joinToString(" ")
+            var score = 0
+            if (name == q) score += 120
+            if (keywords.contains(q)) score += 45
+            if (summary.contains(q) || title.contains(q)) score += 20
+            tokens.forEach { token ->
+                if (name.contains(token)) score += 40
+                if (title.contains(token)) score += 24
+                if (keywords.contains(token)) score += 18
+                if (summary.contains(token)) score += 12
+                if (description.contains(token)) score += 4
+            }
+            if (q.length >= 2) {
+                val target = bigrams(haystack)
+                val overlap = queryBigrams.count { it in target }
+                score += overlap * 7
+            }
+            if (score > 0) CodeToolMatch(tool, meta, score) else null
+        }
+        return matches
+            .sortedWith(compareByDescending<CodeToolMatch> { it.score }.thenBy { it.meta.name })
+            .take(limit.coerceIn(1, 20))
+    }
+
+    private fun bigrams(text: String): Set<String> {
+        if (text.length < 2) return emptySet()
+        val result = LinkedHashSet<String>()
+        for (i in 0 until text.length - 1) result += text.substring(i, i + 2)
+        return result
+    }
+
+    private fun fallbackMeta(tool: AgentTool): CodeToolMeta = CodeToolMeta(
+        name = tool.spec.name,
+        group = "其他",
+        summary = tool.spec.description.lineSequence().firstOrNull()?.trim().orEmpty().take(80),
+        keywords = listOf(tool.spec.title, tool.spec.name),
+        readOnly = !tool.needsApproval && tool.approvalCheck == null,
+    )
+
+    companion object {
+        /** 现有全部工具的元信息；新增工具时必须同步补一行，单测会校验没有遗漏 */
+        val METADATA: Map<String, CodeToolMeta> = listOf(
+            CodeToolMeta("list_tools", "环境与命令", "列出容器内可用的命令与常用工具，确认环境里有什么。", listOf("工具列表", "列出工具", "命令", "容器", "工具", "list", "tools", "command"), true),
+            CodeToolMeta("shell", "环境与命令", "在容器里执行一条 shell 命令，返回退出码与输出；输出过长会落盘并截断。", listOf("命令", "终端", "执行", "脚本", "运行命令", "shell", "bash", "sh", "run", "command"), false),
+            CodeToolMeta("apk_tool", "环境与命令", "查询或安装 Alpine apk 软件包，例如 python3、node。", listOf("安装", "安装软件", "软件包", "apk", "package", "python", "依赖", "环境"), false),
+            CodeToolMeta("job", "环境与命令", "管理后台任务：启动、查看状态与日志、停止、列出。", listOf("后台任务", "后台", "任务", "服务", "日志", "常驻", "job", "background", "server"), false),
+            CodeToolMeta("read_file", "文件", "按行分页读取容器内文本文件，支持 offset 与 limit。", listOf("读文件", "读取文件", "读取", "文件", "查看", "内容", "read", "file", "cat", "page"), true),
+            CodeToolMeta("write_file", "文件", "写入或追加工作区文件，内容较大时分块写入。", listOf("写文件", "写入文件", "写入", "创建", "文件", "保存", "write", "file", "save"), false),
+            CodeToolMeta("edit_file", "文件", "对已有文本文件做精确字符串替换编辑。", listOf("改文件", "修改文件", "编辑", "修改", "替换", "更新", "edit", "file", "replace"), false),
+            CodeToolMeta("apply_patch", "文件", "应用统一的多文件补丁（diff/patch）。", listOf("打补丁", "应用补丁", "补丁", "patch", "diff", "修改", "apply"), false),
+            CodeToolMeta("list_dir", "文件", "列出目录内容，可递归查看多层目录。", listOf("列目录", "查看目录", "目录", "列表", "文件夹", "ls", "list", "dir"), true),
+            CodeToolMeta("make_dir", "文件", "创建目录，可一次创建多级父目录。", listOf("创建目录", "新建目录", "文件夹", "mkdir", "make", "dir"), false),
+            CodeToolMeta("copy_path", "文件", "复制文件或目录，复制目录需 recursive。", listOf("复制", "拷贝", "copy", "cp", "文件", "目录"), false),
+            CodeToolMeta("move_path", "文件", "移动或重命名文件、目录。", listOf("移动文件", "重命名", "move", "mv", "rename"), false),
+            CodeToolMeta("delete_path", "文件", "删除文件或目录，删除目录需 recursive。", listOf("删除文件", "删文件", "删除", "移除", "delete", "rm", "remove"), false),
+            CodeToolMeta("search_files", "文件", "按关键字或正则搜索文件内容，返回匹配行。", listOf("搜索内容", "搜索文件", "搜文件", "查找", "文本", "grep", "search", "file"), true),
+            CodeToolMeta("find_files", "文件", "按文件名 glob 查找文件或目录，按修改时间从新到旧返回。", listOf("查找文件", "找文件", "文件名", "glob", "find", "files"), true),
+            CodeToolMeta("stat_path", "文件", "查看路径类型、大小、权限、修改时间与软链接目标。", listOf("属性", "状态", "大小", "权限", "stat", "info"), true),
+            CodeToolMeta("chmod_path", "文件", "修改文件或目录的权限位。", listOf("权限", "chmod", "permission", "mode"), false),
+            CodeToolMeta("diff_file", "文件", "查看文件的标准统一 diff：对比检查点或对比两个文件。", listOf("差异", "diff", "比较", "文件", "改动"), true),
+            CodeToolMeta("extract_data", "网页与数据", "从工作区 JSON/HTML 文件的内嵌数据中取结构摘要或按路径分页提取字段。", listOf("提取数据", "数据提取", "提取", "JSON", "HTML", "解析", "内嵌", "extract", "data", "RENDER_DATA"), true),
+            CodeToolMeta("http_request", "网页与数据", "在容器内发起一次 HTTP 请求（GET/POST 等）。", listOf("HTTP", "请求", "接口", "API", "request", "post", "get"), false),
+            CodeToolMeta("download_file", "网页与数据", "把 URL 内容下载到工作区文件，可覆盖已存在文件。", listOf("下载", "URL", "download", "http", "文件"), false),
+            CodeToolMeta("export_file", "网页与数据", "把工作区文件导出到手机系统下载目录。", listOf("导出", "下载目录", "发送到手机", "export", "文件"), false),
+            CodeToolMeta("web_search", "网页与数据", "网页搜索，支持 GitHub、抖音等搜索场景，返回标题、链接和摘要。", listOf("搜索网页", "网页搜索", "搜索", "网页", "搜索引擎", "web", "search", "github", "抖音", "douyin"), true),
+            CodeToolMeta("web_fetch", "网页与数据", "抓取网页正文并转成可读文本，支持分页读取。", listOf("抓取网页", "网页抓取", "抓取", "网页", "正文", "链接", "fetch", "url", "web"), true),
+            CodeToolMeta("search_and_fetch", "网页与数据", "先搜索再抓取靠前网页正文，一次返回摘要与内容。", listOf("搜索", "抓取", "网页", "汇总", "search", "fetch"), true),
+            CodeToolMeta("memory", "记忆与任务", "读写或检索长期记忆向量库，按 action 区分查询、保存、删除。", listOf("长期记忆", "记忆", "回忆", "保存偏好", "长期", "memory", "remember"), false),
+            CodeToolMeta("todo", "记忆与任务", "读取或写入当前任务清单，用于多步骤计划跟踪。", listOf("任务", "计划", "待办", "清单", "todo", "plan"), false),
+            CodeToolMeta("scratch", "记忆与任务", "查看当前任务临时目录与临时记忆，写入临时记忆，或清理临时目录。", listOf("临时目录", "临时记忆", "草稿", "清理", "scratch", "tmp"), false),
+            CodeToolMeta("checkpoint", "记忆与任务", "创建、列出、对比或恢复工作区检查点。", listOf("检查点", "快照", "回滚", "恢复", "checkpoint", "backup", "restore"), false),
+            CodeToolMeta("workspace", "记忆与任务", "检查工作区状态、长期记忆，或回滚到历史检查点。", listOf("工作区状态", "工作区", "状态", "记忆", "回滚", "workspace", "status", "rollback"), false),
+            CodeToolMeta("ask_user", "会话控制", "向用户展示结构化选择题并等待回答，一次最多 4 题。", listOf("询问用户", "向用户提问", "提问", "询问", "用户", "选择", "澄清", "ask", "question"), false),
+            CodeToolMeta("context_compress", "会话控制", "主动把更早的对话上下文压缩成摘要，释放上下文空间。", listOf("压缩上下文", "压缩", "上下文", "摘要", "context", "compress", "token"), false),
+        ).associateBy { it.name }
+    }
+}

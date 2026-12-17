@@ -56,8 +56,11 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.riolu.vpn.core.model.LatexSupport
 import com.riolu.vpn.core.model.MarkdownBlock
 import com.riolu.vpn.core.model.MarkdownInline
 import com.riolu.vpn.core.model.MarkdownParser
@@ -67,9 +70,9 @@ import com.riolu.vpn.ui.theme.RioluType
 import ru.noties.jlatexmath.JLatexMathDrawable
 
 /**
- * 聊天正文的 Markdown 渲染：标题、段落、粗体斜体、行内代码、列表、引用、分隔线、代码块，
- * 以及 $$ 公式块与 $...$ 行内公式。公式由 JLatexMath 画成位图，按当前文字颜色渲染，
- * 超出可用宽度时等比缩小；公式解析失败会退回原始 LaTeX，不会让整段正文消失。
+ * 聊天正文的 Markdown 渲染：标题、段落、粗体斜体、删除线、行内代码、列表、引用、表格、
+ * 分隔线、代码块，以及 $$ / \[ 公式块与 $...$ / \(...\) 行内公式。公式由 JLatexMath
+ * 画成位图，按当前文字颜色渲染，超出可用宽度时等比缩小；解析失败会退回原始 LaTeX。
  */
 @Composable
 internal fun MarkdownText(
@@ -77,6 +80,7 @@ internal fun MarkdownText(
     modifier: Modifier = Modifier,
     baseStyle: TextStyle = RioluType.body,
     color: Color = LocalTokens.current.textPrimary,
+    compact: Boolean = false,
 ) {
     val blocks = remember(markdown) { MarkdownParser.parse(markdown) }
     if (blocks.isEmpty()) {
@@ -87,14 +91,19 @@ internal fun MarkdownText(
     }
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 7.dp),
     ) {
-        blocks.forEach { block -> MarkdownBlockView(block, baseStyle, color) }
+        blocks.forEach { block -> MarkdownBlockView(block, baseStyle, color, compact) }
     }
 }
 
 @Composable
-private fun MarkdownBlockView(block: MarkdownBlock, baseStyle: TextStyle, color: Color) {
+private fun MarkdownBlockView(
+    block: MarkdownBlock,
+    baseStyle: TextStyle,
+    color: Color,
+    compact: Boolean,
+) {
     val t = LocalTokens.current
     when (block) {
         is MarkdownBlock.Heading -> {
@@ -166,8 +175,9 @@ private fun MarkdownBlockView(block: MarkdownBlock, baseStyle: TextStyle, color:
             }
         }
 
+        is MarkdownBlock.Table -> MarkdownTableView(block, baseStyle, color, compact)
         is MarkdownBlock.CodeBlock -> CodeBlockView(block)
-        is MarkdownBlock.Formula -> FormulaBlock(block.latex)
+        is MarkdownBlock.Formula -> FormulaBlock(block.latex, color)
         MarkdownBlock.Divider -> Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -179,30 +189,38 @@ private fun MarkdownBlockView(block: MarkdownBlock, baseStyle: TextStyle, color:
 
 /** 行内文字：粗体、斜体、行内代码与行内公式；公式按文字高度渲染成行内占位内容 */
 @Composable
-private fun InlineMarkdown(
+internal fun InlineMarkdown(
     text: String,
     style: TextStyle,
     color: Color,
     modifier: Modifier = Modifier,
+    textAlign: TextAlign = TextAlign.Start,
 ) {
     val t = LocalTokens.current
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
     val tokens = remember(text) { MarkdownParser.parseInline(text) }
     val formulas = remember(tokens) {
-        tokens.filterIsInstance<MarkdownInline.Formula>().map { it.latex }
+        tokens.filterIsInstance<MarkdownInline.Formula>().map { it.latex to it.display }
     }
     if (formulas.isEmpty()) {
         val annotated = remember(tokens, style, color, t.bgFill) {
             buildInlineAnnotated(tokens, style, t.bgFill, emptyList())
         }
-        Text(text = annotated, style = style, color = color, modifier = modifier)
+        Text(text = annotated, style = style, color = color, modifier = modifier, textAlign = textAlign)
         return
     }
     val textSizePx = with(density) { style.fontSize.toPx() }
     val maxWidthPx = with(density) { configuration.screenWidthDp.dp.toPx() }.toInt()
     val bitmaps = remember(formulas, textSizePx, color, maxWidthPx) {
-        formulas.map { latex -> renderFormula(latex, textSizePx * 1.12f, color, maxWidthPx) }
+        formulas.map { (latex, display) ->
+            renderFormula(
+                latex,
+                textSizePx * if (display) 1.3f else 1.12f,
+                color,
+                maxWidthPx,
+            )
+        }
     }
     val inlineContent = buildMap {
         var index = 0
@@ -243,6 +261,7 @@ private fun InlineMarkdown(
         modifier = modifier,
         style = style,
         color = color,
+        textAlign = textAlign,
         inlineContent = inlineContent,
     )
 }
@@ -278,7 +297,8 @@ private fun buildInlineAnnotated(
                     var span = SpanStyle()
                     if (token.bold) span = span.copy(fontWeight = FontWeight.SemiBold)
                     if (token.italic) span = span.copy(fontStyle = FontStyle.Italic)
-                    if (token.bold || token.italic) {
+                    if (token.strike) span = span.copy(textDecoration = TextDecoration.LineThrough)
+                    if (token.bold || token.italic || token.strike) {
                         builder.addStyle(span, start = start, end = builder.length)
                     }
                 }
@@ -289,7 +309,8 @@ private fun buildInlineAnnotated(
                 if (bitmap != null) {
                     builder.appendInlineContent("formula_" + formulaIndex, token.latex)
                 } else {
-                    builder.append("\$" + token.latex + "\$")
+                    val delimiter = if (token.display) "$$" else "\$"
+                    builder.append(delimiter + token.latex + delimiter)
                 }
                 formulaIndex++
             }
@@ -300,7 +321,7 @@ private fun buildInlineAnnotated(
 
 /** 独立成段的公式：宽度不够时等比缩小，左对齐；解析失败显示原始 LaTeX */
 @Composable
-private fun FormulaBlock(latex: String) {
+private fun FormulaBlock(latex: String, color: Color) {
     val t = LocalTokens.current
     val density = LocalDensity.current
     if (latex.isBlank()) return
@@ -311,8 +332,8 @@ private fun FormulaBlock(latex: String) {
     ) {
         val sizePx = with(density) { (RioluType.body.fontSize.value * 1.3f).sp.toPx() }
         val maxWidthPx = constraints.maxWidth
-        val bitmap = remember(latex, sizePx, t.textPrimary, maxWidthPx) {
-            renderFormula(latex, sizePx, t.textPrimary, maxWidthPx)
+        val bitmap = remember(latex, sizePx, color, maxWidthPx) {
+            renderFormula(latex, sizePx, color, maxWidthPx)
         }
         if (bitmap != null) {
             val width = with(density) { bitmap.width.toDp() }
@@ -410,11 +431,13 @@ private val formulaCache = object : LruCache<String, ImageBitmap>(64) {}
  * 相同（公式、字号、颜色、最大宽度）的结果会缓存，滚动回看时不会重复排版。
  */
 private fun renderFormula(
-    latex: String,
+    rawLatex: String,
     sizePx: Float,
     color: Color,
     maxWidthPx: Int,
 ): ImageBitmap? {
+    val latex = LatexSupport.normalize(rawLatex)
+    if (latex.isEmpty()) return null
     val key = latex + "|" + sizePx.toInt() + "|" + color.toArgb() + "|" + maxWidthPx
     formulaCache.get(key)?.let { return it }
     val result = runCatching {

@@ -68,6 +68,13 @@ object WebSearchOptimizer {
         return if (hasIn) base else "$base in:name,description,readme"
     }
 
+    /** 生成 GitHub 直连失败时用于 Bing 站内兜底的查询：清理后的关键词 + site:github.com */
+    fun buildGithubFallbackQuery(raw: String): String {
+        val base = buildGithubQuery(raw)
+        if (base.isEmpty()) return ""
+        return applySite(base, "github.com")
+    }
+
     /**
      * 生成抖音移动端搜索页地址。
      *

@@ -546,7 +546,13 @@ private fun ThinkingContent(text: String, streaming: Boolean) {
                 .then(observeTouch)
                 .verticalScroll(scroll),
         ) {
-            Text(text = text, style = style, color = thinkingTextColor())
+            MarkdownText(
+                markdown = if (streaming) text + "▍" else text,
+                baseStyle = style,
+                color = thinkingTextColor(),
+                compact = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }
@@ -1030,6 +1036,9 @@ private fun blockId(block: ChatBlock): String = when (block) {
 /** 操作子组摘要：项数与用时，例如「工具 2 · 技能 1 · 用时 6 秒」 */
 /** 工具参数仍在生成时的状态文案，按操作类型给出更具体的反馈 */
 internal fun opGeneratingLabel(op: ChatOp): String = when (op.name) {
+    "code_execute" -> "正在生成脚本"
+    "code_search" -> "正在检索工具"
+    "code_describe" -> "正在查看工具说明"
     "write_file" -> "正在生成文件"
     "edit_file" -> "正在生成修改"
     "read_file" -> "准备读取"
@@ -1043,6 +1052,9 @@ internal fun opGeneratingLabel(op: ChatOp): String = when (op.name) {
 
 /** 工具开始执行后的状态文案，写文件、改文件等耗时操作不再只显示笼统的「执行中」 */
 internal fun opRunningLabel(op: ChatOp): String = when (op.name) {
+    "code_execute" -> "正在执行脚本"
+    "code_search" -> "正在检索工具"
+    "code_describe" -> "正在查看工具说明"
     "write_file" -> "正在写入"
     "edit_file" -> "正在修改"
     "read_file" -> "正在读取"

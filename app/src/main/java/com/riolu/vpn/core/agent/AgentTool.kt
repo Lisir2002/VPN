@@ -971,7 +971,7 @@ object AgentTools {
                 "bing（必应网页搜索）、github（GitHub 开源仓库搜索）、douyin（抖音内容搜索）。" +
                 "复杂问题会自动拆分查询，多路结果会按规范化 URL 去重并用相关性融合重排；" +
                 "可用 site 限定域名，用 fetch_top 抓取前几条结果的正文摘录。返回带编号的标题、链接、来源和摘要，回答时请引用对应编号。" +
-                "github 引擎会自动匹配仓库名称、描述和 README，并优先走网页通道避免 API 限流；直接调用本工具即可，不需要再用 shell 或 curl 调用 GitHub API。",
+                "github 引擎会自动匹配仓库名称、描述和 README，优先走网页通道避免 API 限流；网页与公开 API 都不可用时自动回退到 Bing 的 site:github.com 站内检索，失败会返回 [错误码] 和可行动建议。直接调用本工具即可，不需要再用 shell 或 curl 调用 GitHub API。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(

@@ -2,6 +2,8 @@ package com.riolu.vpn.data
 
 import com.riolu.vpn.core.agent.AgentTool
 import com.riolu.vpn.core.agent.AgentTools
+import com.riolu.vpn.core.agent.CodeModeRegistry
+import com.riolu.vpn.core.agent.CodeModeTools
 import com.riolu.vpn.core.agent.MemoryAudit
 import com.riolu.vpn.core.agent.ScratchWorkspace
 import com.riolu.vpn.core.agent.prompt.AgentPrompt
@@ -139,8 +141,17 @@ class Repository(
     /** 工具宿主：工具调用与后台记忆审计共用同一个实例，数据库访问统一串行 */
     private val toolHost = AgentToolHost(linuxEnv, appContext)
 
-    /** 模型可以调用的工具清单 */
-    val agentTools: List<AgentTool> = AgentTools.registry(toolHost)
+    /** 内部全部能力工具：仅供 Code Mode 沙箱 Broker 与提示词能力判断使用，不直接暴露给模型 */
+    val capabilityTools: List<AgentTool> = AgentTools.registry(toolHost)
+
+    /** Code Mode 统一注册表：检索、说明与脚本内调用的唯一来源 */
+    val codeModeRegistry: CodeModeRegistry = CodeModeRegistry(capabilityTools)
+
+    /** 模型可见的工具清单：只有 Code Mode 元工具，不保留任何直连工具 */
+    val agentTools: List<AgentTool> = CodeModeTools.registry(codeModeRegistry)
+
+    /** 提示词按能力名判断是否输出对应规则，而不是按模型可见的元工具判断 */
+    val agentCapabilityNames: Set<String> = capabilityTools.map { it.spec.name }.toSet()
 
     /** 串行执行每轮记忆审计，保证多轮快速发送时写入顺序稳定 */
     private val memoryAuditMutex = Mutex()
@@ -375,7 +386,7 @@ class Repository(
         workspaceId: String = activeWorkspaceId.value,
         taskId: String = "",
     ): AgentPrompt = withContext(Dispatchers.IO) {
-        val toolNames = agentTools.map { it.spec.name }.toSet()
+        val toolNames = agentCapabilityNames
         val ready = linuxEnv.isReady()
         val workDir = linuxEnv.workDir(workspaceId)
         // 工作区规则与任务清单直接读容器工作目录文件，不启动 proot，避免拖慢首包
