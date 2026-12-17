@@ -67,6 +67,7 @@ import com.riolu.vpn.data.Repository
 import com.riolu.vpn.core.agent.TodoResolver
 import com.riolu.vpn.ui.chat.AskUserDialog
 import com.riolu.vpn.ui.chat.AssistantTimeline
+import com.riolu.vpn.ui.chat.SuspendTaskDialog
 import com.riolu.vpn.ui.chat.TodoDock
 import com.riolu.vpn.ui.chat.ToolDetailSheet
 import com.riolu.vpn.ui.components.HelpContent
@@ -345,6 +346,14 @@ fun ChatScreen(
                 questions = questions,
                 onSubmit = { answers -> vm.answerQuestion(answers) },
                 onCancel = { vm.cancelQuestion() },
+            )
+        }
+        state.pendingSuspend?.let { evidence ->
+            SuspendTaskDialog(
+                evidence = evidence,
+                onContinue = vm::respondSuspendContinue,
+                onAbort = vm::respondSuspendAbort,
+                onRewrite = vm::respondSuspendRewrite,
             )
         }
     }

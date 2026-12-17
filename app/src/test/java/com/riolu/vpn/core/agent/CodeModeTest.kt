@@ -5,6 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Proxy
@@ -108,10 +110,8 @@ class CodeModeTest {
         assertTrue(caught.output.contains("blocked:权限不足"))
         assertEquals(1, attempts)
 
-        val uncaught = run(
-            """tools.write_file({path: "a.txt", content: "x"});""",
-            invoke = { _, _ -> ToolOutcome("磁盘只读", true) },
-        )
+        val uncaught = run("""tools.write_file({path: "a.txt", content: "x"});""",
+            invoke = { _, _ -> ToolOutcome("磁盘只读", true) })
         assertTrue(uncaught.isError)
         assertTrue(uncaught.output.contains("磁盘只读"))
     }
@@ -154,39 +154,134 @@ class CodeModeTest {
     }
 
     @Test
-    fun 沙箱限制指令数超时调用次数输出与代码长度() {
-        val loop = run("while (true) {}", sandbox = CodeModeSandbox(maxInstructions = 50_000))
-        assertTrue(loop.isError)
-        assertTrue(loop.output.contains("指令数") || loop.output.contains("超时"))
+    fun 纯本地计算过久会挂起而不是按步数或CPU中止() {
+        val tracker = CodeProgressTracker(stallMs = 1, longComputeMs = 1, graceMs = 0)
+        val sandbox = CodeModeSandbox(stallMs = 1, longComputeMs = 1, graceMs = 0)
+        val result = sandbox.execute("while (true) {}", registry, tracker, null) { _, _ -> ToolOutcome("ok") }
+        assertEquals(CodeExecutionState.SUSPENDED, result.state)
+        assertNotNull(result.evidence)
+        assertEquals(CodeProgressReason.LONG_COMPUTE.name, result.evidence!!.reasonCode)
+        assertTrue(result.output.contains("长时间本地计算"))
+    }
 
-        val timeout = run("while (true) {}", sandbox = CodeModeSandbox(maxInstructions = 100_000_000, timeoutMs = 20))
-        assertTrue(timeout.isError)
-        assertTrue(timeout.output.contains("超时") || timeout.output.contains("指令数"))
+    @Test
+    fun 进展判定区分副作用新数据与重复空结果重复报错() {
+        val clock = mutableListOf(0L)
+        val tracker = CodeProgressTracker(stallMs = 1_000, longComputeMs = 1_000, graceMs = 0) { clock.first() }
 
-        val recursion = run("function f(n){ return f(n + 1); } return f(1);")
-        assertTrue(recursion.isError)
-
-        val manyCalls = run(
-            "for (var i = 0; i < 3; i++) { tools.scratch({action: \"status\"}); }",
-            invoke = { _, _ -> ToolOutcome("ok") },
-            sandbox = CodeModeSandbox(maxToolCalls = 2),
+        val writeArgs = JSONObject().put("path", "a.txt")
+        val writeProgress = tracker.recordCall(
+            "write_file",
+            writeArgs,
+            ToolOutcome("written"),
+            CodeModePolicy.isStateChange("write_file"),
         )
-        assertTrue(manyCalls.isError)
-        assertTrue(manyCalls.output.contains("最多"))
+        assertTrue(writeProgress)
+        assertEquals(1, tracker.stateChanges)
 
-        val big = run("console.log(\"x\".repeat(200));", sandbox = CodeModeSandbox(maxOutputChars = 50))
-        assertFalse(big.isError)
-        assertTrue(big.output.contains("已截断"))
+        val writeRepeat = tracker.recordCall(
+            "write_file",
+            writeArgs,
+            ToolOutcome("written"),
+            CodeModePolicy.isStateChange("write_file"),
+        )
+        assertFalse(writeRepeat)
 
-        val tooLong = run("var s = \"" + "a".repeat(100) + "\";", sandbox = CodeModeSandbox(maxCodeChars = 30))
-        assertTrue(tooLong.isError)
-        assertTrue(tooLong.output.contains("过长"))
+        val readArgs = JSONObject().put("path", "a.txt")
+        assertTrue(tracker.recordCall("read_file", readArgs, ToolOutcome("line1"), false))
+        assertFalse(tracker.recordCall("read_file", readArgs, ToolOutcome(""), false))
+        assertFalse(tracker.recordCall("read_file", readArgs, ToolOutcome("失败", true), false))
 
-        val unknown = run("""tools.call("not_exist", {});""")
-        assertTrue(unknown.isError)
-        assertTrue(unknown.output.contains("没有名为"))
-        val typo = run("""tools.not_exist({});""")
-        assertTrue(typo.isError)
+        val dataChanged = tracker.recordCall(
+            "read_file",
+            JSONObject().put("path", "b.txt"),
+            ToolOutcome("line2"),
+            false,
+        )
+        assertTrue(dataChanged)
+    }
+
+    @Test
+    fun 停滞与长计算按时间分类宽限内不挂起() {
+        val clock = mutableListOf(0L)
+        val grace = 5_000L
+        val tracker = CodeProgressTracker(stallMs = 18_000, longComputeMs = 60_000, graceMs = grace) { clock.first() }
+        assertNull(tracker.reasonAt())
+
+        clock[0] = 6_000
+        tracker.recordCall("read_file", JSONObject(), ToolOutcome(""), false)
+        assertNull(tracker.reasonAt())
+
+        clock[0] = 25_000
+        assertEquals(CodeProgressReason.STALL, tracker.reasonAt())
+
+        val localTracker = CodeProgressTracker(stallMs = 1_000L, longComputeMs = 10L, graceMs = 0L)
+        Thread.sleep(20)
+        assertEquals(CodeProgressReason.LONG_COMPUTE, localTracker.reasonAt())
+    }
+
+    @Test
+    fun 阶段账本回放已完成调用且脚本变化后作废() {
+        val store = InMemoryCodeStageStore()
+        val script = "return tools.write_file({path: \"a.txt\", content: \"x\"});"
+        val hash = CodeProgressTracker.scriptHash(script)
+        val ledger = CodeStageLedger(store, "stage-1", hash)
+        val args = JSONObject().put("path", "a.txt")
+        ledger.recordEntry("write_file", args, ToolOutcome("written"), true)
+
+        val replay = ledger.replay("write_file", args)
+        assertNotNull(replay)
+        assertEquals("written", replay!!.output)
+        assertNull(ledger.replay("write_file", JSONObject().put("path", "b.txt")))
+
+        val errorArgs = JSONObject().put("path", "c.txt")
+        ledger.recordEntry("write_file", errorArgs, ToolOutcome("失败", true), true)
+        assertNull(ledger.replay("write_file", errorArgs))
+
+        ledger.complete("final-output")
+        assertEquals("final-output", ledger.completedReplayOutput())
+
+        val changed = CodeStageLedger(store, "stage-1", CodeProgressTracker.scriptHash("other"))
+        assertNull(changed.completedReplayOutput())
+        assertNull(changed.replay("write_file", args))
+    }
+
+    @Test
+    fun 续跑时已落账调用不重复回宿主执行() {
+        val store = InMemoryCodeStageStore()
+        val ledger = CodeStageLedger(store, "stage-2", CodeProgressTracker.scriptHash("x"))
+        var invokeCount = 0
+        val first = run(
+            """tools.write_file({path: "a.txt", content: "x"}); return "done";""",
+            invoke = { _, _ -> invokeCount++; ToolOutcome("written") },
+            ledger = ledger,
+        )
+        assertFalse(first.isError)
+        assertEquals(1, invokeCount)
+
+        val second = run(
+            """tools.write_file({path: "a.txt", content: "x"}); return "done";""",
+            invoke = { _, _ -> invokeCount++; ToolOutcome("written") },
+            ledger = ledger,
+        )
+        assertFalse(second.isError)
+        assertEquals(1, invokeCount)
+        assertTrue(second.output.contains("done"))
+    }
+
+    @Test
+    fun 静态提示标记无退出循环与自递归但不阻断() {
+        val loop = CodeModePolicy.staticHints("while (true) { }")
+        assertTrue(loop.any { it.contains("无退出条件") })
+
+        val recursion = CodeModePolicy.staticHints("function f(n) { return f(n + 1); }")
+        assertTrue(recursion.any { it.contains("自递归") })
+
+        val plain = CodeModePolicy.staticHints("function f(n) { return n; }")
+        assertTrue(plain.isEmpty())
+
+        val normal = CodeModePolicy.staticHints("for (var i = 0; i < 3; i++) { console.log(i); }")
+        assertTrue(normal.isEmpty())
     }
 
     @Test
@@ -234,11 +329,22 @@ class CodeModeTest {
         assertEquals(listOf("echo 1"), executed)
     }
 
+    @Test
+    fun 未知工具在脚本内抛错() {
+        val unknown = run("""tools.call("not_exist", {});""")
+        assertTrue(unknown.isError)
+        assertTrue(unknown.output.contains("没有名为"))
+        val typo = run("""tools.not_exist({});""")
+        assertTrue(typo.isError)
+    }
+
     private fun run(
         code: String,
         invoke: (String, JSONObject) -> ToolOutcome = { _, _ -> ToolOutcome("ok") },
         sandbox: CodeModeSandbox = CodeModeSandbox(),
-    ): CodeExecutionResult = sandbox.execute(code, registry, invoke)
+        tracker: CodeProgressTracker = CodeProgressTracker(),
+        ledger: CodeStageLedger? = null,
+    ): CodeExecutionResult = sandbox.execute(code, registry, tracker, ledger, invoke)
 
     private fun fakeHost(): ToolHost = Proxy.newProxyInstance(
         ToolHost::class.java.classLoader,

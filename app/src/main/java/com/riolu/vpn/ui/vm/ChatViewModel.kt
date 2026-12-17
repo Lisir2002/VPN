@@ -12,6 +12,15 @@ import com.riolu.vpn.core.agent.AskUser
 import com.riolu.vpn.core.agent.CodeModePolicy
 import com.riolu.vpn.core.agent.CodeModeSandbox
 import com.riolu.vpn.core.agent.CodeModeTools
+import com.riolu.vpn.core.agent.CodeExecutionState
+import com.riolu.vpn.core.agent.CodeEvidencePack
+import com.riolu.vpn.core.agent.CodeProgressTracker
+import com.riolu.vpn.core.agent.CodeProgressReason
+import com.riolu.vpn.core.agent.CodeStageLedger
+import com.riolu.vpn.core.agent.CodeStageEntry
+import com.riolu.vpn.core.agent.CodeStageRecord
+import com.riolu.vpn.core.agent.CodeStageStore
+import com.riolu.vpn.core.agent.CodeSuspendDecision
 import com.riolu.vpn.core.agent.ContextCompressionEngine
 import com.riolu.vpn.core.agent.ContextCompressionPlan
 import com.riolu.vpn.core.agent.ToolOutcome
@@ -56,6 +65,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 /** 聊天页状态：消息列表、是否正在生成、最近一次错误 */
@@ -65,6 +75,8 @@ data class ChatUiState(
     val error: String? = null,
     /** 模型正在等用户回答的一组问题；为 null 时不显示提问弹窗 */
     val pendingQuestion: List<AskQuestion>? = null,
+    /** 停滞/长任务挂起的证据包；为 null 时不显示挂起决策弹窗 */
+    val pendingSuspend: CodeEvidencePack? = null,
 )
 
 /** 一次回答里同类工具调用的计数，用于拦截原地打转的重复调用 */
@@ -295,6 +307,10 @@ class ChatViewModel(
     /** 等待用户回答的一次提问，结果为每个问题的答案下标映射，null 表示取消 */
     private var pendingQuestion: CompletableDeferred<Map<Int, String>?>? = null
 
+    /** 等待用户对停滞/长任务挂起做决策；3 分钟未操作自动交模型改写 */
+    private var pendingSuspend: CompletableDeferred<CodeSuspendDecision>? = null
+    private var suspendTakeoverJob: Job? = null
+
     /** 本次会话（当前对话页）里已经放行的工具，跨多轮消息持续有效，离开对话页后随之释放 */
     private val trustedTools = mutableSetOf<String>()
 
@@ -428,6 +444,62 @@ class ChatViewModel(
         pendingQuestion = null
         _uiState.value = _uiState.value.copy(pendingQuestion = null)
         deferred.complete(null)
+    }
+
+    /** 挂起决策：继续运行 */
+    fun respondSuspendContinue() = respondSuspend(CodeSuspendDecision.CONTINUE)
+
+    /** 挂起决策：中止本次脚本 */
+    fun respondSuspendAbort() = respondSuspend(CodeSuspendDecision.ABORT)
+
+    /** 挂起决策：交回模型结合上下文改写 */
+    fun respondSuspendRewrite() = respondSuspend(CodeSuspendDecision.REWRITE)
+
+    private fun respondSuspend(decision: CodeSuspendDecision) {
+        val deferred = pendingSuspend ?: return
+        pendingSuspend = null
+        suspendTakeoverJob?.cancel()
+        suspendTakeoverJob = null
+        _uiState.value = _uiState.value.copy(pendingSuspend = null)
+        deferred.complete(decision)
+    }
+
+    /** 挂起等待用户决策；超时未操作自动交模型接管 */
+    private suspend fun awaitSuspensionDecision(evidence: CodeEvidencePack): CodeSuspendDecision {
+        val deferred = CompletableDeferred<CodeSuspendDecision>()
+        pendingSuspend = deferred
+        _uiState.value = _uiState.value.copy(pendingSuspend = evidence)
+        suspendTakeoverJob = viewModelScope.launch {
+            delay(SUSPEND_TAKEOVER_TIMEOUT_MS)
+            if (!deferred.isCompleted) deferred.complete(CodeSuspendDecision.REWRITE)
+        }
+        val decision = deferred.await()
+        suspendTakeoverJob?.cancel()
+        suspendTakeoverJob = null
+        if (pendingSuspend === deferred) pendingSuspend = null
+        _uiState.value = _uiState.value.copy(pendingSuspend = null)
+        return decision
+    }
+
+    private fun renderSuspensionEvidence(evidence: CodeEvidencePack): String = buildString {
+        append("脚本已挂起，需要结合当前任务决策：继续、中止或改写脚本。\n")
+        append("- 原因：").append(evidence.reason).append("\n")
+        append("- 已耗时：").append(evidence.elapsedMs).append(" ms；距上次有效进展：").append(evidence.lastProgressMs).append(" ms\n")
+        if (evidence.actions.isNotEmpty()) {
+            append("- 最近动作：\n")
+            evidence.actions.take(8).forEach { action ->
+                append("  - ").append(action.tool).append(" · ").append(action.argsSummary)
+                    .append(if (action.resultIsError) "（失败）" else "（成功）").append("\n")
+            }
+        }
+        if (evidence.repeatedCalls > 0) append("- 重复调用：").append(evidence.repeatedCalls).append(" 次\n")
+        if (evidence.outputTail.isNotBlank()) {
+            append("- 输出尾部：\n").append(evidence.outputTail.take(800)).append("\n")
+        }
+        if (evidence.codeSnippet.isNotBlank()) {
+            append("- 脚本片段：\n").append(evidence.codeSnippet.take(800)).append("\n")
+        }
+        append("请选择：拆成更小批次继续、明确中止，或改写脚本后重新 code_execute。")
     }
 
     /**
@@ -920,15 +992,84 @@ class ChatViewModel(
                     return innerOutcome
                 }
 
-                val execution = withContext(Dispatchers.IO) {
-                    val bridge: (String, JSONObject) -> ToolOutcome = { name, innerArgs ->
-                        runBlocking {
-                            withContext(Dispatchers.Main.immediate) { handleInner(name, innerArgs) }
+                val stageId = args.optString("stage").trim().ifBlank { conversationId }
+                val ledger = CodeStageLedger(FileCodeStageStore(), stageId, CodeProgressTracker.scriptHash(code))
+                ledger.completedReplayOutput()?.let { replayOutput ->
+                    items[index] = items[index].copy(
+                        detail = codeExecuteDetail(args),
+                        state = ChatOpState.Done,
+                        output = replayOutput,
+                        durationMs = 0L,
+                    )
+                    publishOps(opsId, items)
+                    results += AiToolResult(call.id, call.name, replayOutput, false)
+                    recordCallHistory(call.name, args, ToolOutcome(replayOutput, false), callHistory)
+                    return@forEachIndexed
+                }
+
+                val tracker = CodeProgressTracker()
+                var decision = CodeSuspendDecision.CONTINUE
+                var outcome: ToolOutcome = ToolOutcome("脚本未产生结果", true)
+                while (decision == CodeSuspendDecision.CONTINUE) {
+                    val execution = withContext(Dispatchers.IO) {
+                        val bridge: (String, JSONObject) -> ToolOutcome = { name, innerArgs ->
+                            runBlocking {
+                                withContext(Dispatchers.Main.immediate) { handleInner(name, innerArgs) }
+                            }
+                        }
+                        codeModeSandbox.execute(code, repo.codeModeRegistry, tracker, ledger, bridge)
+                    }
+                    when (execution.state) {
+                        CodeExecutionState.COMPLETED -> {
+                            ledger.complete(execution.output)
+                            outcome = ToolOutcome(execution.output, false)
+                            decision = CodeSuspendDecision.CONTINUE
+                            break
+                        }
+
+                        CodeExecutionState.SUSPENDED -> {
+                            ledger.suspend()
+                            val evidence = execution.evidence
+                                ?: tracker.evidence(CodeProgressReason.STALL, code, "脚本长时间没有有效进展。")
+                            decision = awaitSuspensionDecision(evidence)
+                            when (decision) {
+                                CodeSuspendDecision.CONTINUE -> {
+                                    tracker.resetForResume()
+                                    continue
+                                }
+
+                                CodeSuspendDecision.ABORT -> {
+                                    ledger.abort()
+                                    outcome = ToolOutcome("用户中止了本次脚本。", true)
+                                    break
+                                }
+
+                                CodeSuspendDecision.REWRITE -> {
+                                    outcome = ToolOutcome(renderSuspensionEvidence(evidence), false)
+                                    break
+                                }
+                            }
+                        }
+
+                        CodeExecutionState.RESOURCE_CRASH -> {
+                            ledger.abort()
+                            outcome = ToolOutcome(execution.output, true)
+                            break
+                        }
+
+                        CodeExecutionState.ABORTED -> {
+                            ledger.abort()
+                            outcome = ToolOutcome(execution.output, true)
+                            break
+                        }
+
+                        CodeExecutionState.FAILED -> {
+                            ledger.abort()
+                            outcome = ToolOutcome(execution.output, true)
+                            break
                         }
                     }
-                    codeModeSandbox.execute(code, repo.codeModeRegistry, bridge)
                 }
-                val outcome = ToolOutcome(execution.output, execution.isError)
                 if (outcome.isError) {
                     Log.w(TOOL_LOG_TAG, "code_execute 返回失败：" + outcome.output.take(500))
                 }
@@ -1385,12 +1526,21 @@ class ChatViewModel(
         }
         pendingApproval = null
         pendingToolName = null
+        pendingSuspend?.let { deferred ->
+            if (!deferred.isCompleted) deferred.complete(CodeSuspendDecision.ABORT)
+        }
+        pendingSuspend = null
+        suspendTakeoverJob?.cancel()
+        suspendTakeoverJob = null
         pendingQuestion?.let { deferred ->
             if (!deferred.isCompleted) deferred.complete(null)
         }
         pendingQuestion = null
         if (_uiState.value.pendingQuestion != null) {
             _uiState.value = _uiState.value.copy(pendingQuestion = null)
+        }
+        if (_uiState.value.pendingSuspend != null) {
+            _uiState.value = _uiState.value.copy(pendingSuspend = null)
         }
         finalizeSegment()
         val id = liveMessageId
@@ -1528,10 +1678,79 @@ class ChatViewModel(
         return lines.joinToString("\n").take(1400)
     }
 
+    /** 把 Code Mode 阶段账本落到会话 scratch 目录，续跑时跳过已完成的工具调用 */
+    private inner class FileCodeStageStore : CodeStageStore {
+        private val dir = File(
+            ScratchWorkspace.taskDir(repo.linuxEnv.workDir(workspaceId), conversationId),
+            "codemode",
+        )
+
+        override fun load(stageId: String): CodeStageRecord? {
+            val file = File(dir, ScratchWorkspace.safeTaskId(stageId) + ".json")
+            if (!file.isFile) return null
+            val root = runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull() ?: return null
+            return decodeStageRecord(root)
+        }
+
+        override fun save(record: CodeStageRecord) {
+            runCatching {
+                dir.mkdirs()
+                File(dir, ScratchWorkspace.safeTaskId(record.stageId) + ".json")
+                    .writeText(encodeStageRecord(record).toString(), Charsets.UTF_8)
+            }
+        }
+    }
+
+    private fun encodeStageRecord(record: CodeStageRecord): JSONObject {
+        val entries = JSONArray()
+        record.entries.forEach { entry ->
+            entries.put(
+                JSONObject()
+                    .put("index", entry.index)
+                    .put("tool", entry.tool)
+                    .put("args", entry.args)
+                    .put("outcome", entry.outcome)
+                    .put("isError", entry.isError)
+                    .put("sideEffect", entry.sideEffect),
+            )
+        }
+        return JSONObject()
+            .put("stageId", record.stageId)
+            .put("scriptHash", record.scriptHash)
+            .put("status", record.status)
+            .put("entries", entries)
+            .put("finalOutput", record.finalOutput)
+            .put("updatedAt", record.updatedAt)
+    }
+
+    private fun decodeStageRecord(root: JSONObject): CodeStageRecord {
+        val array = root.optJSONArray("entries") ?: JSONArray()
+        val entries = (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            CodeStageEntry(
+                index = item.optInt("index"),
+                tool = item.optString("tool"),
+                args = item.optString("args"),
+                outcome = item.optString("outcome"),
+                isError = item.optBoolean("isError"),
+                sideEffect = item.optBoolean("sideEffect"),
+            )
+        }
+        return CodeStageRecord(
+            stageId = root.optString("stageId"),
+            scriptHash = root.optString("scriptHash"),
+            status = root.optString("status"),
+            entries = entries,
+            finalOutput = root.optString("finalOutput"),
+            updatedAt = root.optLong("updatedAt"),
+        )
+    }
+
     companion object {
         private const val TOOL_LOG_TAG = "RioluAgent"
         private const val CONTEXT_COMPRESS_TOOL = "context_compress"
         private const val ASK_USER_TOOL = "ask_user"
+        private const val SUSPEND_TAKEOVER_TIMEOUT_MS = 3 * 60 * 1000L
         private val COMMAND_PATTERN = Regex("\"command\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)(?:\"|$)")
 
         /** 一轮回答里最多允许模型来回调用工具的次数，超过后给出提示并保留过程 */
