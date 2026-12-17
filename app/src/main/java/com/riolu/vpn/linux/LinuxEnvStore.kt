@@ -41,6 +41,7 @@ enum class LinuxEnvPhase(val label: String) {
     Downloading("正在下载"),
     Verifying("正在校验"),
     Extracting("正在解包"),
+    Provisioning("正在预置记忆库"),
 }
 
 /** 本地 Linux 环境的状态 */
@@ -730,6 +731,26 @@ class LinuxEnvStore(private val context: Context) {
         }
         partFile.delete()
         _state.value = LinuxEnvState.Ready
+        true
+    }
+
+    /** 容器解包完成后先展示记忆库预置阶段，预置完成前不把环境标成可用 */
+    fun markProvisioning() {
+        _state.value = LinuxEnvState.Installing(
+            phase = LinuxEnvPhase.Provisioning,
+            progress = 99,
+            message = "正在容器内预置 PostgreSQL 记忆库…",
+        )
+    }
+
+    /** 记忆库也预置完成，整个容器安装才算结束 */
+    fun markReady() {
+        _state.value = LinuxEnvState.Ready
+    }
+
+    /** 记忆库预置失败时让安装页显示失败原因和重试入口 */
+    fun markProvisionFailed(message: String) {
+        _state.value = LinuxEnvState.Failed(message)
     }
 
     /** 把网络异常翻成用户能看懂的原因 */

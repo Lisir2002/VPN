@@ -56,6 +56,7 @@ private object BehaviorContributor : PromptContributor {
         }
         append("- 先读取最少必要的信息再动手；已经确认过的事情不要反复检查，同一个工具调用成功后不要原样重复。\n")
         append("- 同一个文件写入成功后不要再次整份覆盖；需要局部修改用 edit_file，内容已生成好就直接启动服务或验证，不要换路径重复生成相似文件。\n")
+        append("- 本地预览或部署静态文件时，直接用文件所在的工作区目录启动服务（例如 python3 -m http.server 8000 --directory " + context.workspacePath + "），不要额外复制到 /root/www 等其他目录；写入工具返回的容器内路径可以直接用于启动服务。\n")
         append("- 收到循环保护提示时说明该动作已经完成或不必再做，立刻换下一步，不要重复请求同一动作。\n")
         if (context.toolNames.isNotEmpty()) {
             append("- 优先使用专用工具完成文件读写、搜索、编辑、补丁、差异和记忆检索；只有专用工具做不到时才用 shell 拼命令。\n")

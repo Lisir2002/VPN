@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -560,9 +561,12 @@ private fun OpsCard(
     val rowBackground = if (nested) t.bgSurface else t.bgFill
     val waiting = ops.items.any { it.approval == ChatApproval.Pending }
     val running = ops.items.any { it.state == ChatOpState.Running }
+    val generating = ops.items.any { it.state == ChatOpState.Generating }
+    val runningItem = ops.items.firstOrNull { it.state == ChatOpState.Running }
+    val active = running || generating
     val key = "ops_" + ops.id
     // 等待用户确认时强制展开，避免把确认入口折叠隐藏
-    val expanded = if (waiting) true else toggles[key] ?: running
+    val expanded = if (waiting) true else toggles[key] ?: active
     val meta = remember(ops) { opsMeta(ops) }
 
     Column(
@@ -591,7 +595,7 @@ private fun OpsCard(
                     modifier = Modifier.size(15.dp),
                 )
 
-                running -> CircularProgressIndicator(
+                running || generating -> CircularProgressIndicator(
                     modifier = Modifier.size(14.dp),
                     strokeWidth = 1.5.dp,
                     color = t.textSecondary,
@@ -609,7 +613,11 @@ private fun OpsCard(
                 Text(
                     text = when {
                         waiting -> "操作 · 等待确认"
+                        running && runningItem?.progressPercent != null -> {
+                            "操作 · " + opRunningLabel(runningItem) + " " + runningItem.progressPercent + "%"
+                        }
                         running -> "操作 · 执行中"
+                        generating -> "操作 · 正在生成"
                         else -> "操作 · " + ops.items.size + " 项"
                     },
                     style = RioluType.captionLarge.copy(fontWeight = FontWeight.Medium),
@@ -711,14 +719,20 @@ private fun OpRow(
                     Text(text = "已完成", style = RioluType.caption, color = t.successColor)
                 }
 
-                ChatOpState.Running -> Row(verticalAlignment = Alignment.CenterVertically) {
+                ChatOpState.Running, ChatOpState.Generating -> Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(10.dp),
                         strokeWidth = 1.5.dp,
                         color = t.textTertiary,
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text(text = "执行中", style = RioluType.caption, color = t.textSecondary)
+                    Text(
+                        text = opStatusText(item),
+                        style = RioluType.caption,
+                        color = t.textSecondary,
+                    )
                 }
 
                 ChatOpState.Failed -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -749,6 +763,32 @@ private fun OpRow(
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        val percent = item.progressPercent
+        val inProgress = item.state == ChatOpState.Running || item.state == ChatOpState.Generating
+        if (inProgress && (percent != null || item.progress.isNotBlank())) {
+            Spacer(modifier = Modifier.height(6.dp))
+            if (percent != null) {
+                LinearProgressIndicator(
+                    progress = { (percent.coerceIn(0, 100)) / 100f },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = t.textPrimary,
+                    trackColor = t.divider,
+                )
+                Spacer(modifier = Modifier.height(5.dp))
+            }
+            if (item.progress.isNotBlank()) {
+                Text(
+                    text = item.progress,
+                    style = RioluType.caption,
+                    color = t.textTertiary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         val shownOutput = cleanTerminalText(item.output)
         if (shownOutput.isNotBlank()) {
@@ -958,6 +998,43 @@ private fun blockId(block: ChatBlock): String = when (block) {
 }
 
 /** 操作子组摘要：项数与用时，例如「工具 2 · 技能 1 · 用时 6 秒」 */
+/** 工具参数仍在生成时的状态文案，按操作类型给出更具体的反馈 */
+internal fun opGeneratingLabel(op: ChatOp): String = when (op.name) {
+    "write_file" -> "正在生成文件"
+    "edit_file" -> "正在生成修改"
+    "read_file" -> "准备读取"
+    "shell" -> "正在生成命令"
+    "apk_tool" -> "准备安装"
+    else -> "正在生成参数"
+}
+
+/** 工具开始执行后的状态文案，写文件、改文件等耗时操作不再只显示笼统的「执行中」 */
+internal fun opRunningLabel(op: ChatOp): String = when (op.name) {
+    "write_file" -> "正在写入"
+    "edit_file" -> "正在修改"
+    "read_file" -> "正在读取"
+    "shell" -> "正在执行"
+    "list_tools" -> "正在读取工具列表"
+    "apk_tool" -> "正在安装"
+    else -> "执行中"
+}
+
+/** 操作行右侧的状态文案，有下载百分比时带上进度 */
+internal fun opStatusText(op: ChatOp): String {
+    val base = when (op.state) {
+        ChatOpState.Generating -> opGeneratingLabel(op)
+        ChatOpState.Running -> opRunningLabel(op)
+        ChatOpState.Done -> "已完成"
+        ChatOpState.Failed -> "失败"
+    }
+    val percent = op.progressPercent
+    return if (op.state == ChatOpState.Running && percent != null && percent in 0..99) {
+        base + " " + percent + "%"
+    } else {
+        base
+    }
+}
+
 private fun opsMeta(ops: ChatBlock.Operations): String {
     val parts = mutableListOf<String>()
     ChatOpKind.entries.forEach { kind ->

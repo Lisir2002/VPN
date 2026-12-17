@@ -14,7 +14,7 @@ enum class ChatOpKind(val label: String) {
 }
 
 /** 操作项的执行状态 */
-enum class ChatOpState { Running, Done, Failed }
+enum class ChatOpState { Generating, Running, Done, Failed }
 
 /**
  * 一段思考：文字与用时。流式输出期间文字逐步追加，结束后补上用时；
@@ -50,6 +50,10 @@ data class ChatOp(
     val state: ChatOpState = ChatOpState.Done,
     val args: String = "",
     val output: String = "",
+    /** 流式生成参数或执行过程中的实时进度说明，例如已生成字符数或安装阶段 */
+    val progress: String = "",
+    /** 可确定百分比时的实时进度，例如软件包下载安装进度 */
+    val progressPercent: Int? = null,
     val exitCode: Int? = null,
     val durationMs: Long = 0L,
     val approval: ChatApproval? = null,

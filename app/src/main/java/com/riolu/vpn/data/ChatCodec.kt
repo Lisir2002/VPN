@@ -71,6 +71,8 @@ internal object ChatCodec {
                                                     put("state", item.state.name.lowercase())
                                                     put("args", item.args)
                                                     put("output", item.output)
+                                                    if (item.progress.isNotBlank()) put("progress", item.progress)
+                                                    if (item.progressPercent != null) put("progressPercent", item.progressPercent)
                                                     if (item.exitCode != null) put("exitCode", item.exitCode)
                                                     put("durationMs", item.durationMs)
                                                     item.approval?.let { approval -> put("approval", approval.name.lowercase()) }
@@ -156,12 +158,15 @@ internal object ChatCodec {
                                 name = item.optString("name"),
                                 detail = item.optString("detail"),
                                 state = when (item.optString("state").lowercase()) {
+                                    "generating" -> ChatOpState.Generating
                                     "running" -> ChatOpState.Running
                                     "failed" -> ChatOpState.Failed
                                     else -> ChatOpState.Done
                                 },
                                 args = item.optString("args"),
                                 output = normalizeLegacyCancellationMessage(item.optString("output")),
+                                progress = item.optString("progress"),
+                                progressPercent = if (item.has("progressPercent")) item.optInt("progressPercent") else null,
                                 exitCode = if (item.has("exitCode")) item.optInt("exitCode") else null,
                                 durationMs = item.optLong("durationMs", 0L).coerceAtLeast(0L),
                                 approval = when (item.optString("approval").lowercase()) {

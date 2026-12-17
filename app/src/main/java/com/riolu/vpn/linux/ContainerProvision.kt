@@ -14,6 +14,7 @@ internal object ContainerProvision {
     const val PGPORT = "54329"
     const val DATABASE = "riolu_memory"
     const val MARKER = "/var/lib/riolu/.provisioned"
+    const val MIRROR_MARKER = "/var/lib/riolu/.apk-mirror"
     const val SCHEMA_VERSION = 3
 
     fun markerFile(rootfsDir: File): File = File(rootfsDir, MARKER.removePrefix("/"))
@@ -25,6 +26,44 @@ internal object ContainerProvision {
         return runCatching { file.readText().trim().toIntOrNull() ?: 0 }.getOrDefault(0)
     }
 
+    /**
+     * 把容器内的 apk 软件源切换成可用的国内镜像。
+     *
+     * 逐个探测镜像上的 APKINDEX，优先阿里云、腾讯云、清华、中科大与华为云，
+     * 都不通时保留原有官方源。成功后写入标记，后续安装不再重复探测。
+     */
+    fun mirrorScript(): String = """
+        set -e
+        [ -f $MIRROR_MARKER ] && exit 0
+        mkdir -p /var/lib/riolu /etc/apk
+        VER="v$(cut -d. -f1,2 /etc/alpine-release 2>/dev/null || echo 3.25)"
+        case "${'$'}VER" in
+          v[0-9]*.[0-9]*) ;;
+          *) VER="v3.25" ;;
+        esac
+        ARCH="$(apk --print-arch 2>/dev/null || uname -m)"
+        [ -n "${'$'}ARCH" ] || ARCH="aarch64"
+        CHOSEN=""
+        for BASE in \
+          https://mirrors.aliyun.com/alpine \
+          https://mirrors.cloud.tencent.com/alpine \
+          https://mirrors.tuna.tsinghua.edu.cn/alpine \
+          https://mirrors.ustc.edu.cn/alpine \
+          https://repo.huaweicloud.com/alpine \
+          http://mirrors.aliyun.com/alpine \
+          http://mirrors.cloud.tencent.com/alpine \
+          http://mirrors.ustc.edu.cn/alpine \
+          https://dl-cdn.alpinelinux.org/alpine; do
+          if wget -q -T 5 -O /dev/null "${'$'}BASE/${'$'}VER/main/${'$'}ARCH/APKINDEX.tar.gz" 2>/dev/null; then
+            CHOSEN="${'$'}BASE"
+            break
+          fi
+        done
+        if [ -z "${'$'}CHOSEN" ]; then exit 0; fi
+        printf '%s\n' "${'$'}CHOSEN/${'$'}VER/main" "${'$'}CHOSEN/${'$'}VER/community" > /etc/apk/repositories
+        printf '%s %s\n' "${'$'}CHOSEN" "${'$'}VER" > $MIRROR_MARKER
+    """.trimIndent()
+
     /** 容器用户与软件包安装脚本：以 root 角色运行，给运行时 uid 建一条 guest 账号供 PostgreSQL 使用 */
     fun packageScript(runtimeUid: Int): String = """
         set -e
@@ -32,8 +71,11 @@ internal object ContainerProvision {
         grep -q ":x:$runtimeUid:" /etc/group 2>/dev/null || echo "riolu:x:$runtimeUid:" >> /etc/group
         mkdir -p /var/lib/riolu
         apk add --no-cache postgresql19 postgresql-pgvector curl >/var/lib/riolu/apk.log 2>&1 || {
-          tail -n 30 /var/lib/riolu/apk.log
-          exit 1
+          sleep 2
+          apk add --no-cache postgresql19 postgresql-pgvector curl >>/var/lib/riolu/apk.log 2>&1 || {
+            tail -n 30 /var/lib/riolu/apk.log
+            exit 1
+          }
         }
     """.trimIndent()
 
