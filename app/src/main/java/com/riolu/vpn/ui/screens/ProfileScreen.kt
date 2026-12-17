@@ -337,14 +337,23 @@ fun ProfileScreen(
                         onClick = { page = ProfilePage.AgentPrompt.name },
                     )
                     RioluDivider()
+                    val envUpgradePending = repo.linuxEnv.upgradePending()
                     RioluNavRow(
                         title = "Linux 环境",
                         value = when (val envState = linuxEnvState) {
-                            is LinuxEnvState.Absent -> "未安装"
-                            is LinuxEnvState.Paused -> "已暂停"
-                            is LinuxEnvState.Installing -> "安装中 " + envState.progress + "%"
+                            is LinuxEnvState.Absent -> if (envUpgradePending) "可升级" else "未安装"
+                            is LinuxEnvState.Paused -> if (envUpgradePending) "升级已暂停" else "已暂停"
+                            is LinuxEnvState.Installing -> when (envState.phase) {
+                                com.riolu.vpn.linux.LinuxEnvPhase.Provisioning -> "初始化记忆库"
+                                else -> "安装中 " + envState.progress + "%"
+                            }
                             is LinuxEnvState.Ready -> "已就绪"
-                            is LinuxEnvState.Failed -> "安装失败"
+                            is LinuxEnvState.Failed -> if (envUpgradePending) "升级失败" else "安装失败"
+                        },
+                        valueColor = when {
+                            linuxEnvState is LinuxEnvState.Failed -> t.dangerColor
+                            linuxEnvState is LinuxEnvState.Absent && envUpgradePending -> t.warningColor
+                            else -> null
                         },
                         onClick = { page = ProfilePage.LinuxEnv.name },
                     )

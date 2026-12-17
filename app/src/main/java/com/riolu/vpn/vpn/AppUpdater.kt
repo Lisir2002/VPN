@@ -45,8 +45,8 @@ object AppUpdater {
                 IOException(error.message ?: "连不上发布页，请稍后重试"),
             )
         }
-            // 内核与字体资源包也挂在发布页，它们不是应用版本，要从版本列表里剔掉
-            .filterNot { it.first.contains("-kernel") || it.first.contains("-fonts") }
+            // 内核、字体与 Linux 环境包也挂在发布页，它们不是应用版本，要从版本列表里剔掉
+            .filterNot { !isAppReleaseTag(it.first) }
         if (entries.isEmpty()) {
             return@withContext Result.failure(IOException("发布页上还没有安装包"))
         }
@@ -95,6 +95,10 @@ object AppUpdater {
         }
         throw IOException(failure.message ?: "连不上发布页，请稍后重试")
     }
+
+    /** 发布页里只有应用版本参与更新检查，资源包标签直接跳过 */
+    internal fun isAppReleaseTag(tag: String): Boolean =
+        !tag.contains("-kernel") && !tag.contains("-fonts") && !tag.startsWith("rootfs-")
 
     /** 订阅流必须成对出现 feed 标签；广告页、错误页这类 HTML 不算订阅流 */
     internal fun isAtomFeed(xml: String): Boolean =

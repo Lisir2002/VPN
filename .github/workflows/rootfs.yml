@@ -1,0 +1,90 @@
+name: Linux rootfs
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: rootfs 版本号（x.y.z）
+        required: true
+        default: '1.0.0'
+  push:
+    tags:
+      - 'rootfs-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rootfs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 构建 arm64 rootfs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: 解析版本号
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION="${GITHUB_REF_NAME#rootfs-v}"
+          fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::rootfs 版本号格式应为 x.y.z：$VERSION"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: 启用 arm64 仿真
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+        with:
+          platforms: arm64
+
+      - name: 构建 rootfs 包
+        env:
+          ROOTFS_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          bash scripts/rootfs/build-rootfs.sh \
+            --version "$ROOTFS_VERSION" \
+            --out dist
+          cat "dist/riolu-rootfs-${ROOTFS_VERSION}-aarch64.files.txt" | head -20
+          cat dist/riolu-rootfs-manifest.json
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: linux-rootfs-${{ steps.meta.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: 发布 rootfs Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: rootfs-v${{ steps.meta.outputs.version }}
+          name: rootfs-v${{ steps.meta.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          make_latest: 'false'
+          prerelease: false
+          body: |
+            Linux 环境 rootfs ${{ steps.meta.outputs.version }}（Alpine 3.25.1 / arm64）
+
+            - 内置 PostgreSQL 19.0-r1 与 pgvector 0.8.7-r0，首次安装无需再联网装包
+            - 内置 curl 8.24.0-r0、busybox 1.38.0-r9 与 CA 证书
+            - 压缩包、SHA-256、文件清单与清单 JSON 同页发布
+          files: |
+            dist/riolu-rootfs-${{ steps.meta.outputs.version }}-aarch64.tar.gz
+            dist/riolu-rootfs-${{ steps.meta.outputs.version }}-aarch64.tar.gz.sha256
+            dist/riolu-rootfs-${{ steps.meta.outputs.version }}-aarch64.files.txt
+            dist/riolu-rootfs-manifest.json

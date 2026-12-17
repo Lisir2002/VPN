@@ -38,4 +38,11 @@ class AppUpdaterTest {
     fun 缺结尾标签的订阅流视为不完整() {
         assertFalse(AppUpdater.isAtomFeed("<feed><entry></entry>"))
     }
+
+    @Test
+    fun 环境包标签不参与应用更新() {
+        assertTrue(AppUpdater.isAppReleaseTag("v0.0.1-rc64"))
+        assertFalse(AppUpdater.isAppReleaseTag("rootfs-v1.0.0"))
+        assertFalse(AppUpdater.isAppReleaseTag("v0.0.1-rc1-kernel"))
+    }
 }
