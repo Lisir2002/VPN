@@ -5,6 +5,9 @@ import com.riolu.vpn.core.agent.AgentTools
 import com.riolu.vpn.core.agent.CodeModeRegistry
 import com.riolu.vpn.core.agent.CodeModeTools
 import com.riolu.vpn.core.agent.MemoryAudit
+import com.riolu.vpn.core.agent.MemoryDraft
+import com.riolu.vpn.core.agent.MemoryRecord
+import com.riolu.vpn.core.agent.MemoryRefinement
 import com.riolu.vpn.core.agent.ScratchWorkspace
 import com.riolu.vpn.core.agent.prompt.AgentPrompt
 import com.riolu.vpn.core.agent.prompt.AgentPromptBuilder
@@ -14,6 +17,7 @@ import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.AiModel
 import com.riolu.vpn.core.model.AiTurn
 import com.riolu.vpn.core.model.ChatMessage
+import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AuthState
@@ -155,6 +159,13 @@ class Repository(
 
     /** 串行执行每轮记忆审计，保证多轮快速发送时写入顺序稳定 */
     private val memoryAuditMutex = Mutex()
+
+    /** 最近一次自动记忆审计用的供应商与模型，对话删除时复用做提升审计；没有配置时退回本地规则 */
+    @Volatile
+    private var lastMemoryAuditProvider: AiProvider? = null
+
+    @Volatile
+    private var lastMemoryAuditModel: String = ""
 
     /** 公共下载镜像是否开启：关闭后所有下载只直连官方源 */
     private val _downloadMirrorsEnabled = MutableStateFlow(DownloadMirrors.enabled)
@@ -306,9 +317,17 @@ class Repository(
     fun deleteConversation(id: String) {
         if (conversation.isBuiltIn(id)) return
         val workspaceId = conversation.workspaceIdOf(id)
+        val recentContext = runCatching {
+            conversation.messages(id).takeLast(6).joinToString("\n") { message ->
+                val role = if (message.role == ChatRole.User) "用户" else "助手"
+                "$role：" + message.finalReplyText().replace('\n', ' ').take(300)
+            }
+        }.getOrDefault("")
         conversation.delete(id)
         val workDir = linuxEnv.workDir(workspaceId)
         scope.launch(Dispatchers.IO) {
+            // 先提炼对话级记忆，再清理该对话自己的对话级条目；工作区级与全局级不受影响
+            runCatching { refineAndPurgeConversationMemories(id, workspaceId, recentContext) }
             runCatching { ScratchWorkspace.clearTask(workDir, id) }
         }
     }
@@ -417,7 +436,7 @@ class Repository(
         val query = userText.trim()
         val memories = if (query.isNotEmpty() && toolNames.any { it == "memory" || it == "workspace" }) {
             withTimeoutOrNull(1200L) {
-                withContext(WorkspaceContext(workspaceId)) {
+                withContext(WorkspaceContext(workspaceId, taskId.ifBlank { "default" })) {
                     runCatching { recallMemoriesForPrompt(query) }.getOrDefault(emptyList())
                 }
             } ?: emptyList()
@@ -455,13 +474,19 @@ class Repository(
     private suspend fun recallMemoriesForPrompt(query: String): List<String> {
         // 只在记忆库已经初始化时做预检索，不在发消息路径里触发耗时的首次安装
         if (!linuxEnv.isReady() || !linuxEnv.isProvisioned()) return emptyList()
-        val outcome = toolHost.memoryTool("search", "", query.take(500), -1L, 5, "", 0.0)
+        val outcome = toolHost.memoryTool("search", "", query.take(500), -1L, 8, "", 0.0)
         if (outcome.isError) return emptyList()
         return outcome.output.lines().mapNotNull { line ->
             val text = line.trim()
             if (!text.startsWith("•")) return@mapNotNull null
-            text.substringAfter("] ", "").trim().takeIf { it.isNotEmpty() }?.take(260)
-        }.take(5)
+            val prefix = text.substringAfter("[", "").substringBefore("]", "")
+            val scopeLabel = prefix.substringBefore(" ·").trim()
+            val score = Regex("综合\\s+([0-9.]+)").find(prefix)?.groupValues?.get(1).orEmpty()
+            val content = text.substringAfter("] ", "").trim().take(260)
+            if (content.isEmpty()) return@mapNotNull null
+            val shortScope = if (scopeLabel.startsWith("全局")) "全局背景" else scopeLabel
+            if (score.isNotEmpty()) "【$shortScope·$score】$content" else "【$shortScope】$content"
+        }.take(8)
     }
 
     /**
@@ -477,15 +502,93 @@ class Repository(
         assistantText: String,
         recentContext: String = "",
         workspaceId: String = activeWorkspaceId.value,
+        conversationId: String = "",
     ) {
         if (userText.isBlank() && assistantText.isBlank()) return
+        lastMemoryAuditProvider = provider
+        lastMemoryAuditModel = model
         scope.launch(Dispatchers.IO) {
-            withContext(WorkspaceContext(workspaceId)) {
+            withContext(WorkspaceContext(workspaceId, conversationId.ifBlank { "default" })) {
                 memoryAuditMutex.withLock {
                     runMemoryAudit(provider, model, userText, assistantText, recentContext)
                 }
             }
         }
+    }
+
+    /**
+     * 对话删除前的记忆提炼：先把对话级记忆提升为工作区级（自动写入）或全局级（进入待审批队列），
+     * 再清除该对话的对话级条目。模型审计不可用时按本地规则提升稳定内容。
+     */
+    private suspend fun refineAndPurgeConversationMemories(
+        conversationId: String,
+        workspaceId: String,
+        recentContext: String,
+    ) {
+        withContext(WorkspaceContext(workspaceId, conversationId)) {
+            runCatching {
+                val records = toolHost.conversationMemoriesForRefinement(conversationId, workspaceId)
+                if (records.isNotEmpty()) {
+                    val drafts = refineConversationMemories(records, conversationId, recentContext)
+                    if (drafts.isNotEmpty()) {
+                        val outcome = toolHost.memoryStoreBatch(drafts)
+                        if (outcome.isError) {
+                            RioluLogger.w("MemoryAudit", "对话结束记忆提升失败：" + outcome.output.take(200))
+                        } else {
+                            RioluLogger.i("MemoryAudit", "对话结束记忆提升：" + outcome.output)
+                        }
+                    }
+                }
+            }.onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                RioluLogger.w("MemoryAudit", "对话结束记忆提炼异常：" + (error.message?.take(200) ?: "未知原因"))
+            }
+            runCatching { toolHost.purgeConversationMemories(conversationId, workspaceId) }
+        }
+    }
+
+    private suspend fun refineConversationMemories(
+        records: List<MemoryRecord>,
+        conversationId: String,
+        recentContext: String,
+    ): List<MemoryDraft> {
+        val provider = lastMemoryAuditProvider
+        val model = lastMemoryAuditModel
+        if (provider != null && model.isNotBlank()) {
+            val prompt = MemoryAudit.buildRefinementPrompt(records, recentContext)
+            val turn = AiTurn(
+                history = listOf(
+                    ChatMessage(
+                        id = "__memory_refine__",
+                        role = ChatRole.User,
+                        createdAt = System.currentTimeMillis(),
+                        text = prompt,
+                    ),
+                ),
+            )
+            val reply = StringBuilder()
+            var failure: String? = null
+            try {
+                streamAiChat(provider, model, turn).collect { event ->
+                    when (event) {
+                        is AiChatEvent.Text -> reply.append(event.delta)
+                        is AiChatEvent.Error -> failure = event.message
+                        else -> Unit
+                    }
+                }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                failure = error.message ?: "记忆提炼请求异常"
+            }
+            if (failure == null) {
+                val drafts = MemoryAudit.parseRefinementResponse(reply.toString(), conversationId)
+                if (drafts.isNotEmpty()) return drafts
+            } else {
+                RioluLogger.w("MemoryAudit", "对话结束提炼请求失败，改用本地规则：" + failure.take(200))
+            }
+        }
+        return MemoryRefinement.refine(records, conversationId)
     }
 
     private suspend fun runMemoryAudit(

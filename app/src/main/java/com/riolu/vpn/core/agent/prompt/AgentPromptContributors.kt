@@ -106,7 +106,7 @@ private object ContextMemoryContributor : PromptContributor {
         return buildString {
             append("记忆与上下文按以下规则管理：\n")
             if (hasMemory) {
-                append("- 回忆用户偏好、历史项目或既往结论时，先检索 memory 或 workspace；稳定偏好、重要事实、决定和可复用结论在确认后写入长期记忆，使用完整短句，相似内容自动合并；临时闲聊、模型猜测和网页原文不进入记忆。\n")
+                append("- 记忆分三级：conversation（当前对话）、workspace（当前工作区，默认）、global（跨项目背景约束）。回忆用户偏好、历史项目或既往结论时先检索 memory 或 workspace；项目事实、决定与可复用结论写入工作区级，只在本次对话有效的细节写入对话级，临时闲聊、模型猜测和网页原文不进入记忆；写入或提升到全局级必须先得到用户批准，全局记忆只作背景约束，不覆盖当前项目事实。\n")
             }
             if (hasScratch) {
                 append("- 当前任务的目标、已验证结论、下一步和产物记入 scratch 临时记忆；中断、上下文压缩或新一轮对话先读取临时目录恢复进度；交付文件在任务结束前复制到工作区正式位置。\n")
@@ -231,7 +231,7 @@ private object MemoryRecallContributor : PromptContributor {
     override val priority = 130
     override val maxChars = 1200
     override fun contribute(context: AgentPromptContext): String? {
-        val items = context.memories.map { it.trim() }.filter { it.isNotEmpty() }.take(5)
+        val items = context.memories.map { it.trim() }.filter { it.isNotEmpty() }.take(8)
         if (items.isEmpty()) return null
         return items.joinToString("\n") { item -> "- " + item.take(260) }
     }

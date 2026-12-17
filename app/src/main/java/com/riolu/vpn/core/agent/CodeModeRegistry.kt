@@ -158,7 +158,7 @@ class CodeModeRegistry(val tools: List<AgentTool>) {
             CodeToolMeta("web_search", "网页与数据", "网页搜索，支持 GitHub、抖音等搜索场景，返回标题、链接和摘要。", listOf("搜索网页", "网页搜索", "搜索", "网页", "搜索引擎", "web", "search", "github", "抖音", "douyin"), true),
             CodeToolMeta("web_fetch", "网页与数据", "抓取网页正文并转成可读文本，支持分页读取。", listOf("抓取网页", "网页抓取", "抓取", "网页", "正文", "链接", "fetch", "url", "web"), true),
             CodeToolMeta("search_and_fetch", "网页与数据", "先搜索再抓取靠前网页正文，一次返回摘要与内容。", listOf("搜索", "抓取", "网页", "汇总", "search", "fetch"), true),
-            CodeToolMeta("memory", "记忆与任务", "读写或检索长期记忆向量库，按 action 区分查询、保存、删除。", listOf("长期记忆", "记忆", "回忆", "保存偏好", "长期", "memory", "remember"), false),
+            CodeToolMeta("memory", "记忆与任务", "读写或检索三级作用域记忆向量库（对话 / 工作区 / 全局），按 action 区分查询、保存、删除与待审批全局提升；写入全局需用户审批。", listOf("长期记忆", "记忆", "回忆", "保存偏好", "长期", "memory", "remember"), false),
             CodeToolMeta("todo", "记忆与任务", "读取或写入当前任务清单，用于多步骤计划跟踪。", listOf("任务", "计划", "待办", "清单", "todo", "plan"), false),
             CodeToolMeta("scratch", "记忆与任务", "查看当前任务临时目录与临时记忆，写入临时记忆，或清理临时目录。", listOf("临时目录", "临时记忆", "草稿", "清理", "scratch", "tmp"), false),
             CodeToolMeta("checkpoint", "记忆与任务", "创建、列出、对比或恢复工作区检查点。", listOf("检查点", "快照", "回滚", "恢复", "checkpoint", "backup", "restore"), false),

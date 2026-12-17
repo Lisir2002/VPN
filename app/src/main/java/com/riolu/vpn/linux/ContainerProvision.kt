@@ -15,7 +15,9 @@ internal object ContainerProvision {
     const val DATABASE = "riolu_memory"
     const val MARKER = "/var/lib/riolu/.provisioned"
     const val MIRROR_MARKER = "/var/lib/riolu/.apk-mirror"
-    const val SCHEMA_VERSION = 3
+    const val SCHEMA_VERSION = 4
+    /** 官方软件源，镜像安装失败时兜底重试 */
+    const val OFFICIAL_REPOS = "https://dl-cdn.alpinelinux.org/alpine"
 
     fun markerFile(rootfsDir: File): File = File(rootfsDir, MARKER.removePrefix("/"))
 
@@ -54,7 +56,8 @@ internal object ContainerProvision {
           http://mirrors.cloud.tencent.com/alpine \
           http://mirrors.ustc.edu.cn/alpine \
           https://dl-cdn.alpinelinux.org/alpine; do
-          if wget -q -T 5 -O /dev/null "${'$'}BASE/${'$'}VER/main/${'$'}ARCH/APKINDEX.tar.gz" 2>/dev/null; then
+          if wget -q -T 5 -O /dev/null "${'$'}BASE/${'$'}VER/main/${'$'}ARCH/APKINDEX.tar.gz" 2>/dev/null && \
+             wget -q -T 5 -O /dev/null "${'$'}BASE/${'$'}VER/community/${'$'}ARCH/APKINDEX.tar.gz" 2>/dev/null; then
             CHOSEN="${'$'}BASE"
             break
           fi
@@ -64,19 +67,42 @@ internal object ContainerProvision {
         printf '%s %s\n' "${'$'}CHOSEN" "${'$'}VER" > $MIRROR_MARKER
     """.trimIndent()
 
-    /** 容器用户与软件包安装脚本：以 root 角色运行，给运行时 uid 建一条 guest 账号供 PostgreSQL 使用 */
+    /** 切回 Alpine 官方源，镜像安装失败时兜底 */
+    fun officialRepositoriesScript(): String = """
+        mkdir -p /etc/apk /var/lib/riolu
+        VER="v$(cut -d. -f1,2 /etc/alpine-release 2>/dev/null || echo 3.25)"
+        case "${'$'}VER" in
+          v[0-9]*.[0-9]*) ;;
+          *) VER="v3.25" ;;
+        esac
+        printf '%s\n' "$OFFICIAL_REPOS/${'$'}VER/main" "$OFFICIAL_REPOS/${'$'}VER/community" > /etc/apk/repositories
+        rm -f $MIRROR_MARKER
+    """.trimIndent()
+
+    /**
+     * 容器用户与软件包安装脚本：以 root 角色运行，给运行时 uid 建一条 guest 账号供 PostgreSQL 使用。
+     *
+     * 下载缓存保留在 /var/lib/riolu/apk-cache，网络缓慢或中途失败后重试不必从头下载；
+     * apk 输出同时写入 apk.log 并回传会话，超时被杀时宿主仍能读取日志尾部定位原因。
+     */
     fun packageScript(runtimeUid: Int): String = """
         set -e
+        set -o pipefail
         grep -q ":x:$runtimeUid:" /etc/passwd 2>/dev/null || echo "riolu:x:$runtimeUid:$runtimeUid:Riolu Container:/root:/bin/sh" >> /etc/passwd
         grep -q ":x:$runtimeUid:" /etc/group 2>/dev/null || echo "riolu:x:$runtimeUid:" >> /etc/group
-        mkdir -p /var/lib/riolu
-        apk add --no-cache postgresql19 postgresql-pgvector curl >/var/lib/riolu/apk.log 2>&1 || {
-          sleep 2
-          apk add --no-cache postgresql19 postgresql-pgvector curl >>/var/lib/riolu/apk.log 2>&1 || {
-            tail -n 30 /var/lib/riolu/apk.log
-            exit 1
-          }
+        mkdir -p /var/lib/riolu /var/lib/riolu/apk-cache
+        : > /var/lib/riolu/apk.log
+        install_packages() {
+          apk add --cache-dir /var/lib/riolu/apk-cache --cache-packages --timeout 60 postgresql19 postgresql-pgvector curl 2>&1 | tee -a /var/lib/riolu/apk.log
         }
+        if ! install_packages; then
+          sleep 2
+          if ! install_packages; then
+            echo "__APK_INSTALL_FAILED__"
+            tail -n 40 /var/lib/riolu/apk.log
+            exit 1
+          fi
+        fi
     """.trimIndent()
 
     /** 数据库初始化与结构迁移脚本：以普通容器用户运行，重复执行不会丢数据 */
@@ -116,14 +142,38 @@ ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS last_accessed TIMESTAMPTZ NO
 ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'default';
-CREATE INDEX IF NOT EXISTS riolu_memories_workspace_idx ON riolu_memories(workspace_id);
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'workspace';
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS scope_key TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS parent_workspace_id TEXT;
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS promoted_from TEXT NOT NULL DEFAULT '';
 UPDATE riolu_memories SET workspace_id = 'default' WHERE workspace_id IS NULL OR workspace_id = '';
+UPDATE riolu_memories SET scope = 'workspace' WHERE scope IS NULL OR scope = '';
+UPDATE riolu_memories SET scope_key = workspace_id WHERE scope = 'workspace' AND (scope_key IS NULL OR scope_key = '' OR scope_key = 'default');
+UPDATE riolu_memories SET parent_workspace_id = workspace_id WHERE scope = 'conversation' AND (parent_workspace_id IS NULL OR parent_workspace_id = '');
+UPDATE riolu_memories SET parent_workspace_id = NULL WHERE scope = 'workspace' AND parent_workspace_id = '';
+CREATE INDEX IF NOT EXISTS riolu_memories_workspace_idx ON riolu_memories(workspace_id);
+CREATE INDEX IF NOT EXISTS riolu_memories_scope_idx ON riolu_memories(scope, scope_key, active);
 UPDATE riolu_memories SET content_hash = encode(sha256(convert_to(regexp_replace(lower(btrim(content, E' \t\r\n')), '\s+', ' ', 'g'), 'UTF8')), 'hex') WHERE content_hash = '';
 DROP INDEX IF EXISTS riolu_memories_embedding_idx;
 CREATE INDEX riolu_memories_embedding_idx
   ON riolu_memories USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 128);
 CREATE INDEX IF NOT EXISTS riolu_memories_kind_idx ON riolu_memories(kind);
 CREATE INDEX IF NOT EXISTS riolu_memories_hash_idx ON riolu_memories(content_hash);
+CREATE TABLE IF NOT EXISTS riolu_memory_promotions (
+  id BIGSERIAL PRIMARY KEY,
+  content TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'fact',
+  importance REAL NOT NULL DEFAULT 0.5,
+  content_hash TEXT NOT NULL DEFAULT '',
+  target_scope TEXT NOT NULL DEFAULT 'global',
+  source_conversation_id TEXT NOT NULL DEFAULT '',
+  source_memory_id BIGINT NOT NULL DEFAULT 0,
+  promoted_from TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  decided_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS riolu_memory_promotions_status_idx ON riolu_memory_promotions(status, created_at);
 SQL
         mkdir -p /var/lib/riolu
         echo "$SCHEMA_VERSION" > "$MARKER"

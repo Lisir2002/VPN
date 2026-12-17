@@ -110,7 +110,7 @@ interface ToolHost {
     /** 在容器里查询或安装 Alpine 软件包 */
     suspend fun apkTool(action: String, packages: String): ToolOutcome
 
-    /** 读写容器内 PostgreSQL 向量记忆库 */
+    /** 读写容器内 PostgreSQL 向量记忆库，scope 区分全局 / 工作区 / 对话三级 */
     suspend fun memoryTool(
         action: String,
         content: String,
@@ -119,6 +119,7 @@ interface ToolHost {
         limit: Int,
         kind: String,
         minScore: Double,
+        scope: String = "",
     ): ToolOutcome
 
     /** 一次数据库会话内批量写入记忆审计结果，自动去重合并 */
@@ -902,10 +903,12 @@ object AgentTools {
         spec = AiToolSpec(
             name = "memory",
             title = "容器记忆库",
-            description = "连接容器内的 PostgreSQL 向量数据库，保存和检索跨对话的长期记忆。" +
-                "每轮对话结束后系统会自动审计并写入高价值信息；用户明确要求立刻记住时也可以主动 store（相似内容会自动去重合并）；" +
-                "开始新任务或需要回忆以前内容时用 search 做语义 + 关键词混合检索；" +
-                "recent 查看最近记忆，status 查看记忆数量，delete 按 id 删除。",
+            description = "连接容器内的 PostgreSQL 向量数据库，按 global（全局）/ workspace（工作区）/ conversation（对话）三级作用域保存和检索记忆。" +
+                "每轮对话结束后系统会自动审计并写入；用户明确要求立刻记住时也可以主动 store（同一作用域内相似内容自动去重合并）；" +
+                "写入 global 必须经用户审批，审批前可用 workspace 或 conversation；" +
+                "search 做语义 + 关键词混合检索并按作用域配额返回，带作用域标签与得分；" +
+                "recent 查看当前上下文最近的记忆，status 查看各级数量与待审批数；" +
+                "pending 查看待审批的全局提升，approve / keep_local / reject 处理一条待审批提升；delete 按 id 删除。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -914,7 +917,7 @@ object AgentTools {
                         .put(
                             "action",
                             JSONObject().put("type", "string")
-                                .put("description", "store 保存、search 语义检索、recent 最近记忆、status 状态、delete 删除"),
+                                .put("description", "store 保存、search 语义检索、recent 最近记忆、status 状态、pending 待审批全局提升、approve 批准写入全局、keep_local 留在工作区、reject 丢弃、delete 删除"),
                         )
                         .put(
                             "content",
@@ -924,12 +927,12 @@ object AgentTools {
                         .put(
                             "query",
                             JSONObject().put("type", "string")
-                                .put("description", "search 时的检索问题或关键词"),
+                                .put("description", "search 时的检索问题或关键词，保持原查询不做宽泛改写"),
                         )
                         .put(
                             "id",
                             JSONObject().put("type", "integer")
-                                .put("description", "delete 时要删除的记忆编号"),
+                                .put("description", "delete 时的记忆编号，或 approve / keep_local / reject 时的待审批提升编号"),
                         )
                         .put(
                             "limit",
@@ -945,11 +948,21 @@ object AgentTools {
                             "min_score",
                             JSONObject().put("type", "number")
                                 .put("description", "search 时的最低综合得分，默认 0，范围 0-1"),
+                        )
+                        .put(
+                            "scope",
+                            JSONObject().put("type", "string")
+                                .put("description", "store 时的目标作用域：workspace（默认，当前工作区）、conversation（仅本次对话）、global（跨项目长期记忆，需用户审批）"),
                         ),
                 )
                 .put("required", JSONArray().put("action")),
         ),
-        approvalCheck = { args -> args.optString("action").trim().lowercase() == "delete" },
+        approvalCheck = { args ->
+            val action = args.optString("action").trim().lowercase()
+            val scope = MemoryScope.parseOrNull(args.optString("scope"))
+            action == "delete" || action == "approve" ||
+                (action == "store" && scope == MemoryScope.GLOBAL)
+        },
         run = { args ->
             host.memoryTool(
                 action = args.optString("action"),
@@ -959,6 +972,7 @@ object AgentTools {
                 limit = args.optInt("limit", 5),
                 kind = args.optString("kind"),
                 minScore = args.optDouble("min_score", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                scope = args.optString("scope"),
             )
         },
     )

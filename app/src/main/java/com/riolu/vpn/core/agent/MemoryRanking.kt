@@ -16,6 +16,11 @@ data class MemoryRecord(
     val importance: Double = 0.5,
     val createdAtMillis: Long = 0L,
     val accessCount: Int = 0,
+    val lastAccessedMillis: Long = 0L,
+    val scope: String = MemoryScope.WORKSPACE.wire,
+    val scopeKey: String = "",
+    val parentWorkspaceId: String = "",
+    val promotedFrom: String = "",
 )
 
 /** 混合重排后的记忆结果 */
@@ -25,6 +30,23 @@ data class MemoryRankedHit(
     val lexicalScore: Double,
     val anchorScore: Double,
     val recencyFactor: Double,
+)
+
+/** 带作用域标签的检索命中 */
+data class ScopedMemoryHit(
+    val record: MemoryRecord,
+    val scope: MemoryScope,
+    val finalScore: Double,
+    val lexicalScore: Double,
+    val anchorScore: Double,
+    val recencyFactor: Double,
+    val matchedKeywords: List<String> = emptyList(),
+)
+
+/** 三级分池检索结果：命中列表与可回看的检索留痕 */
+data class MemoryRetrieval(
+    val hits: List<ScopedMemoryHit>,
+    val trace: String,
 )
 
 /**
@@ -217,5 +239,144 @@ object MemoryRanking {
                     .thenByDescending { it.record.createdAtMillis },
             )
             .take(limit)
+    }
+
+    /**
+     * 三级分池检索：
+     * - 严格按当前工作区与当前对话过滤；
+     * - 对话/工作区/全局各自门槛与配额，全局必须强匹配；
+     * - 查询里出现稀有标识时，未字面匹配的候选不采信；
+     * - 跨级重复只保留最具体的一条（对话 > 工作区 > 全局）；
+     * - 输出按作用域优先级排序，并生成包含级别、得分与关键词的检索留痕。
+     */
+    fun retrieve(
+        query: String,
+        candidates: List<MemoryRecord>,
+        workspaceId: String,
+        conversationId: String,
+        limit: Int = 8,
+        nowMillis: Long = System.currentTimeMillis(),
+        minScore: Double = 0.0,
+    ): MemoryRetrieval {
+        if (candidates.isEmpty() || limit <= 0) return MemoryRetrieval(emptyList(), "检索留痕：无候选")
+        val temporal = isTemporalQuery(query)
+        val floor = minScore.coerceIn(0.0, 1.0)
+        val queryTerms = termSet(query)
+        val queryAnchors = extractAnchors(query)
+        val scopePools = MemoryTierPolicy.SCOPE_ORDER.associateWith { mutableListOf<ScopedMemoryHit>() }
+        var droppedLow = 0
+        var droppedAnchor = 0
+        var droppedScope = 0
+
+        for (record in candidates) {
+            val scope = MemoryScope.parseOrNull(record.scope) ?: MemoryScope.WORKSPACE
+            if (!MemoryTierPolicy.accepts(record, scope, workspaceId, conversationId)) {
+                droppedScope++
+                continue
+            }
+            val base = scoreHit(query, record, nowMillis, temporal)
+            val required = maxOf(floor, MemoryTierPolicy.minScore(scope))
+            if (base.finalScore < required) {
+                droppedLow++
+                continue
+            }
+            if (queryAnchors.isNotEmpty() && base.anchorScore <= 0.0) {
+                droppedAnchor++
+                continue
+            }
+            if (scope == MemoryScope.GLOBAL && !MemoryTierPolicy.globalStrongMatch(base)) {
+                droppedLow++
+                continue
+            }
+            val keywords = queryTerms.filter { record.content.lowercase(Locale.ROOT).contains(it) }.take(6).toList()
+            scopePools.getValue(scope) += ScopedMemoryHit(
+                record = record,
+                scope = scope,
+                finalScore = base.finalScore,
+                lexicalScore = base.lexicalScore,
+                anchorScore = base.anchorScore,
+                recencyFactor = base.recencyFactor,
+                matchedKeywords = keywords,
+            )
+        }
+
+        val comparator = compareByDescending<ScopedMemoryHit> { it.finalScore }
+            .thenByDescending { it.record.vectorScore }
+            .thenByDescending { it.lexicalScore }
+            .thenByDescending { it.record.importance }
+            .thenByDescending { maxOf(it.record.lastAccessedMillis, it.record.createdAtMillis) }
+
+        var droppedDuplicate = 0
+        val kept = mutableListOf<ScopedMemoryHit>()
+        for (scope in MemoryTierPolicy.SCOPE_ORDER) {
+            val pool = scopePools.getValue(scope).sortedWith(comparator).take(MemoryTierPolicy.quota(scope))
+            // 只和更具体作用域里已保留的记忆比较，同一作用域内的多条命中互不去重
+            val moreSpecific = kept.filter { it.scope != scope }
+            for (hit in pool) {
+                if (moreSpecific.any { isDuplicateContent(it.record.content, hit.record.content) }) {
+                    droppedDuplicate++
+                    continue
+                }
+                kept += hit
+            }
+        }
+        val finalHits = kept
+            .sortedWith(
+                compareByDescending<ScopedMemoryHit> { MemoryTierPolicy.priority(it.scope) }
+                    .thenByDescending { it.finalScore }
+                    .thenByDescending { it.record.vectorScore },
+            )
+            .take(limit)
+
+        val hitSummary = if (finalHits.isEmpty()) {
+            "无"
+        } else {
+            finalHits.joinToString("；") { hit ->
+                val score = String.format(Locale.US, "%.3f", hit.finalScore)
+                val keywords = hit.matchedKeywords.joinToString(",")
+                "${hit.scope.label}#${hit.record.id}=$score" + if (keywords.isEmpty()) "" else "($keywords)"
+            }
+        }
+        val quotaSummary = MemoryTierPolicy.SCOPE_ORDER.joinToString("、") { scope ->
+            "${scope.label} ${scopePools.getValue(scope).size.coerceAtMost(MemoryTierPolicy.quota(scope))}/${MemoryTierPolicy.quota(scope)}"
+        }
+        val trace = "检索留痕：命中 $hitSummary；配额 $quotaSummary；丢弃 低分$droppedLow/标识未命中$droppedAnchor/" +
+            "跨级重复$droppedDuplicate/越界$droppedScope"
+        return MemoryRetrieval(finalHits, trace)
+    }
+
+    private fun scoreHit(
+        query: String,
+        record: MemoryRecord,
+        nowMillis: Long,
+        temporal: Boolean,
+    ): MemoryRankedHit {
+        val vector = record.vectorScore.coerceIn(0.0, 1.0)
+        val lexical = lexicalScore(query, record.content)
+        val anchor = anchorScore(query, record.content)
+        val recency = recencyFactor(record.createdAtMillis, nowMillis, temporal)
+        val importanceBoost = 0.95 + 0.1 * record.importance.coerceIn(0.0, 1.0)
+        val reinforcement = 1.0 + min(0.05, ln(1.0 + max(0, record.accessCount).toDouble()) * 0.01)
+        val fused = (vector * 0.60 + lexical * 0.22 + anchor * 0.18) * recency * importanceBoost * reinforcement
+        return MemoryRankedHit(
+            record = record,
+            finalScore = fused.coerceAtMost(1.5),
+            lexicalScore = lexical,
+            anchorScore = anchor,
+            recencyFactor = recency,
+        )
+    }
+
+    /** 跨作用域是否重复：内容指纹相同或文本向量高度相近 */
+    fun isDuplicateContent(a: String, b: String): Boolean {
+        val left = normalizeContent(a)
+        val right = normalizeContent(b)
+        if (left.isEmpty() || right.isEmpty()) return false
+        if (contentHash(left) == contentHash(right)) return true
+        val va = MemoryVector.embed(left)
+        val vb = MemoryVector.embed(right)
+        var dot = 0.0
+        for (i in va.indices) dot += va[i].toDouble() * vb[i]
+        return dot >= MemoryTierPolicy.CROSS_SCOPE_DUPLICATE_SIMILARITY
     }
 }

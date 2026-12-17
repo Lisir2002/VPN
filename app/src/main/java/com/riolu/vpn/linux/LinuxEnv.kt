@@ -15,6 +15,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -185,6 +186,39 @@ class LinuxEnv(private val context: Context) {
         }
     }
 
+    /** 读取 rootfs 里某个日志或配置文件的尾部，用于安装失败时补充可观测信息 */
+    private fun rootfsTail(relativePath: String, maxLines: Int = 40, maxChars: Int = 1000): String {
+        val file = File(store.rootfsDir, relativePath.removePrefix("/"))
+        if (!file.isFile) return ""
+        return runCatching {
+            file.readLines().takeLast(maxLines).joinToString("\n").trim().takeLast(maxChars)
+        }.getOrDefault("")
+    }
+
+    /** 把安装失败的退出码、输出、apk.log 尾部与当时软件源拼成非空诊断信息 */
+    private fun packageFailureDetail(result: RunResult): String {
+        val outputTail = result.output.trim().takeLast(800)
+        val logTail = rootfsTail("var/lib/riolu/apk.log", maxLines = 40, maxChars = 1000)
+        val repos = rootfsTail("etc/apk/repositories", maxLines = 6, maxChars = 400).replace("\n", " ")
+        return buildString {
+            append("安装 PostgreSQL 组件失败（退出码 ").append(result.exitCode)
+            if (result.exitCode < 0) append("，执行超时被终止")
+            append("）")
+            if (outputTail.isNotEmpty()) {
+                append("：").append(outputTail)
+            } else if (logTail.isNotEmpty()) {
+                append("：").append(logTail)
+            }
+            if (outputTail.isNotEmpty() && logTail.isNotEmpty()) {
+                val tailKey = logTail.takeLast(120)
+                if (tailKey.isNotBlank() && !outputTail.contains(tailKey)) {
+                    append("；apk.log 尾部：").append(logTail.takeLast(500))
+                }
+            }
+            if (repos.isNotEmpty()) append("；软件源：").append(repos)
+        }.take(1400)
+    }
+
     /**
      * 确保容器里带有 PostgreSQL 与 pgvector 并完成建库。
      *
@@ -214,9 +248,32 @@ class LinuxEnv(private val context: Context) {
                     )
                 }
                 if (packages.exitCode != 0) {
-                    provisionError = "安装 PostgreSQL 组件失败：" + packages.output.trim().take(600)
-                    RioluLogger.w("LinuxEnv", "PostgreSQL 组件安装失败：${packages.output.take(800)}")
-                    return@withLock false
+                    RioluLogger.w("LinuxEnv", packageFailureDetail(packages))
+                    val repositories = rootfsTail("etc/apk/repositories", maxLines = 6, maxChars = 300)
+                    var finalResult = packages
+                    if (repositories.isNotEmpty() && !repositories.contains(ContainerProvision.OFFICIAL_REPOS)) {
+                        RioluLogger.w("LinuxEnv", "镜像安装失败，切换 Alpine 官方源后重试一次")
+                        runCatching {
+                            runInternal(ContainerProvision.officialRepositoriesScript(), 30_000L, fakeRoot = true)
+                        }
+                        val retry = apkMutex.withLock {
+                            runInternal(
+                                command = ContainerProvision.packageScript(context.applicationInfo.uid),
+                                timeoutMs = 300_000L,
+                                fakeRoot = true,
+                            )
+                        }
+                        if (retry.exitCode == 0) {
+                            finalResult = retry
+                        } else {
+                            RioluLogger.w("LinuxEnv", "官方源重试仍失败：" + packageFailureDetail(retry))
+                            finalResult = retry
+                        }
+                    }
+                    if (finalResult.exitCode != 0) {
+                        provisionError = packageFailureDetail(finalResult)
+                        return@withLock false
+                    }
                 }
             }
             val database = runInternal(
@@ -227,8 +284,17 @@ class LinuxEnv(private val context: Context) {
             if (database.exitCode != 0 ||
                 ContainerProvision.markerSchema(store.rootfsDir) != ContainerProvision.SCHEMA_VERSION
             ) {
-                provisionError = "初始化 PostgreSQL 记忆库失败：" + database.output.trim().take(600)
-                RioluLogger.w("LinuxEnv", "PostgreSQL 记忆库初始化失败：${database.output.take(800)}")
+                val outputTail = database.output.trim().takeLast(800)
+                val initdbTail = rootfsTail("var/lib/riolu/initdb.log", maxLines = 30, maxChars = 600)
+                val postgresTail = rootfsTail("var/lib/riolu/postgres.log", maxLines = 20, maxChars = 400)
+                val detail = buildString {
+                    append("初始化 PostgreSQL 记忆库失败（退出码 ").append(database.exitCode).append("）")
+                    if (outputTail.isNotEmpty()) append("：").append(outputTail)
+                    else if (initdbTail.isNotEmpty()) append("：").append(initdbTail)
+                    if (postgresTail.isNotEmpty()) append("；postgres.log 尾部：").append(postgresTail.takeLast(300))
+                }.take(1200)
+                provisionError = detail
+                RioluLogger.w("LinuxEnv", detail)
                 return@withLock false
             }
             provisionError = null
@@ -250,14 +316,18 @@ class LinuxEnv(private val context: Context) {
     suspend fun runUnprivileged(command: String, timeoutMs: Long): RunResult =
         runInternal(command, timeoutMs, fakeRoot = false)
 
+    /**
+     * 准备目录、写入 DNS 配置并通过 Binder 打开会话都会同步阻塞调用线程，
+     * 统一放到 IO 线程执行，调用方即使位于主线程也不会卡住界面。
+     */
     private suspend fun runInternal(
         command: String,
         timeoutMs: Long,
         fakeRoot: Boolean,
         onOutput: (suspend (String) -> Unit)? = null,
-    ): RunResult {
+    ): RunResult = withContext(Dispatchers.IO) {
         if (!store.isInstalled()) {
-            return RunResult("本地 Linux 环境还没装好，请先在「我的 → Linux 环境」里下载安装。", 127)
+            return@withContext RunResult("本地 Linux 环境还没装好，请先在「我的 → Linux 环境」里下载安装。", 127)
         }
         val workspaceId = currentWorkspaceId()
         store.prepareDirs()
@@ -271,8 +341,8 @@ class LinuxEnv(private val context: Context) {
             allowLocalFallback = false,
             fakeRoot = fakeRoot,
             workspaceId = workspaceId,
-        ) ?: return RunResult("隔离进程当前不可用，命令未执行（不会退回应用主进程运行）。", 126)
-        return try {
+        ) ?: return@withContext RunResult("隔离进程当前不可用，命令未执行（不会退回应用主进程运行）。", 126)
+        try {
             coroutineScope {
                 val collector = onOutput?.let { callback ->
                     launch(Dispatchers.IO) {
@@ -324,13 +394,13 @@ class LinuxEnv(private val context: Context) {
      *
      * 与普通命令一样不允许退回宿主进程；会话由调用方负责关闭。
      */
-    suspend fun openCommand(command: String, capture: Boolean = false): LinuxSession? {
-        if (!store.isInstalled()) return null
+    suspend fun openCommand(command: String, capture: Boolean = false): LinuxSession? = withContext(Dispatchers.IO) {
+        if (!store.isInstalled()) return@withContext null
         val workspaceId = currentWorkspaceId()
         store.prepareDirs()
         store.prepareWorkspaceDirs(workspaceId)
         prepareContainerDns()
-        return open(
+        open(
             argv = listOf("/bin/sh", "-lc", command),
             cols = 120,
             rows = 40,
@@ -342,17 +412,18 @@ class LinuxEnv(private val context: Context) {
     }
 
     /** 开一个交互会话，供终端页使用；隔离不可用时允许退回宿主进程并标明降级 */
-    suspend fun openInteractive(cols: Int, rows: Int, workspaceId: String = activeWorkspaceId): LinuxSession? {
-        if (!store.isInstalled()) return null
-        store.prepareDirs()
-        store.prepareWorkspaceDirs(workspaceId)
-        prepareContainerDns()
-        // 打开终端时顺便在后台完成记忆库预置
-        scope.launch { runCatching { ensureProvisioned() } }
-        return open(listOf("/bin/sh", "-l"), cols, rows, capture = false, allowLocalFallback = true, workspaceId = workspaceId)
-    }
+    suspend fun openInteractive(cols: Int, rows: Int, workspaceId: String = activeWorkspaceId): LinuxSession? =
+        withContext(Dispatchers.IO) {
+            if (!store.isInstalled()) return@withContext null
+            store.prepareDirs()
+            store.prepareWorkspaceDirs(workspaceId)
+            prepareContainerDns()
+            // 打开终端时顺便在后台完成记忆库预置
+            scope.launch { runCatching { ensureProvisioned() } }
+            open(listOf("/bin/sh", "-l"), cols, rows, capture = false, allowLocalFallback = true, workspaceId = workspaceId)
+        }
 
-    /** 开一个会话执行命令 */
+    /** 开一个会话执行命令；Binder 调用与目录准备放到 IO 线程，避免阻塞调用方 */
     private suspend fun open(
         argv: List<String>,
         cols: Int,
@@ -361,7 +432,7 @@ class LinuxEnv(private val context: Context) {
         allowLocalFallback: Boolean,
         fakeRoot: Boolean = true,
         workspaceId: String? = null,
-    ): LinuxSession? {
+    ): LinuxSession? = withContext(Dispatchers.IO) {
         val resolvedWorkspaceId = workspaceId ?: currentWorkspaceId()
         // 宿主进程的工作目录先切到可写目录，guest 里的工作目录由 proot 的 -w 决定
         val workDir = store.workspaceRoot(resolvedWorkspaceId)
@@ -385,7 +456,7 @@ class LinuxEnv(private val context: Context) {
             if (allowed) {
                 val (prootArgv, env) = host.buildCommand(argv, bindProc = true, fakeRoot = fakeRoot, workspaceId = resolvedWorkspaceId)
                 val remote = client.open(prootArgv, env, hostCwd, cols, rows, capture)
-                if (remote != null) return remote
+                if (remote != null) return@withContext remote
                 RioluLogger.w("LinuxEnv", "隔离服务未能打开会话，继续尝试可用模式")
             } else {
                 RioluLogger.w(
@@ -398,12 +469,12 @@ class LinuxEnv(private val context: Context) {
         } else {
             RioluLogger.w("LinuxEnv", "隔离服务未连接")
         }
-        if (!allowLocalFallback) return null
+        if (!allowLocalFallback) return@withContext null
         // 终端页等用户主动操作的会话才允许降级；宿主进程里只绑 /dev，不暴露宿主 /proc
         val id = "local-" + System.currentTimeMillis()
         val session = LinuxSession(id, local, LinuxSession.MODE_LOCAL, capture)
         val opened = local.open(id, argv, hostCwd, cols, rows, resolvedWorkspaceId) { event -> session.deliver(event) }
-        return if (opened) session else null
+        if (opened) session else null
     }
 
     /** 关闭隔离服务 */
