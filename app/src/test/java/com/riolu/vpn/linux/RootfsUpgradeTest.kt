@@ -182,6 +182,8 @@ class RootfsUpgradeTest {
         assertTrue(script.contains("-c dynamic_shared_memory_type=mmap"))
         assertTrue(script.contains("shared_memory_type = mmap"))
         assertTrue(script.contains("dynamic_shared_memory_type = mmap"))
+        assertTrue(script.contains("postgres.real"))
+        assertTrue(script.contains("-c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap \"\$@\""))
     }
 
     @Test
