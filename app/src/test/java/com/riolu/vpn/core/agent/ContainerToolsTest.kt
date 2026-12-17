@@ -112,6 +112,8 @@ class ContainerToolsTest {
             override suspend fun checkpointTool(action: String, id: String, note: String) = ToolOutcome("")
             override suspend fun todoTool(action: String, items: List<TodoItem>, explanation: String) = ToolOutcome("")
             override suspend fun workspaceTool(action: String, id: String, query: String, limit: Int) = ToolOutcome("")
+            override suspend fun scratchTool(action: String, memory: ScratchMemory) = ToolOutcome("")
+            override suspend fun extractDataTool(path: String, action: String, key: String, script: String, offset: Int, limit: Int) = ToolOutcome("")
             override suspend fun diffFile(path: String, other: String, checkpoint: String, context: Int, offset: Int, maxLines: Int) = ToolOutcome("")
         }
         val tools = AgentTools.registry(host).associateBy { it.spec.name }
@@ -129,6 +131,12 @@ class ContainerToolsTest {
         listOf("search_files", "find_files", "stat_path").forEach { name ->
             assertFalse("$name 不应需要审批", tools[name]!!.requiresApproval(JSONObject()))
         }
+        val extractData = tools["extract_data"]!!
+        val extractProps = extractData.spec.parameters.getJSONObject("properties")
+        listOf("action", "path", "key", "script", "offset", "limit").forEach { key ->
+            assertTrue("extract_data 缺少参数 $key", extractProps.has(key))
+        }
+        assertFalse("extract_data 只读不应需要审批", extractData.requiresApproval(JSONObject("{\"action\":\"summary\",\"path\":\"a.json\"}")))
         val readProps = tools["read_file"]!!.spec.parameters.getJSONObject("properties")
         assertTrue(readProps.has("offset"))
         assertTrue(readProps.has("limit"))
@@ -187,6 +195,14 @@ class ContainerToolsTest {
             assertTrue("todo 缺少参数 $key", todoProps.has(key))
         }
         assertFalse("todo 不应需要审批", todo.requiresApproval(JSONObject("{\"action\":\"write\"}")))
+        val scratch = tools["scratch"]!!
+        val scratchProps = scratch.spec.parameters.getJSONObject("properties")
+        listOf("action", "goal", "status", "notes", "facts", "next", "artifacts").forEach { key ->
+            assertTrue("scratch 缺少参数 $key", scratchProps.has(key))
+        }
+        assertFalse("scratch status 不应需要审批", scratch.requiresApproval(JSONObject("{\"action\":\"status\"}")))
+        assertFalse("scratch write_memory 不应需要审批", scratch.requiresApproval(JSONObject("{\"action\":\"write_memory\"}")))
+        assertTrue("scratch clear 需要审批", scratch.requiresApproval(JSONObject("{\"action\":\"clear\"}")))
         val workspace = tools["workspace"]!!
         val workspaceProps = workspace.spec.parameters.getJSONObject("properties")
         listOf("action", "id", "query", "limit").forEach { key ->

@@ -31,6 +31,69 @@ object WebSearchOptimizer {
         return "bing"
     }
 
+    /**
+     * 把模型或用户输入整理成适合 GitHub 仓库搜索的关键词。
+     *
+     * 去掉 site: 限定、GitHub 字样、口语化的「找/搜一下」开头和结尾的「开源项目/仓库」，
+     * 保留真正的技术关键词；整理后为空时返回空串，由调用方提示补充关键词。
+     */
+    fun buildGithubQuery(raw: String): String {
+        var text = raw.replace(Regex("(?i)\\bsite:\\S+"), " ")
+            .replace(Regex("(?i)\\bgithub(?:\\.com)?(?:\\s*(?:上|的))?"), " ")
+            .replace(Regex("开源的?"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        text = text.replace(
+            Regex("^(?:请|帮我|麻烦)?\\s*(?:找一下|找找|找|搜索一下|搜索|搜一下|搜|查找|查一下|查|推荐|看看)(?:一些|几个|关于)?\\s*"),
+            "",
+        )
+        text = text.replace(
+            Regex("\\s*(?:相关|的)?\\s*(?:开源)?\\s*(?:项目|仓库|repo|repository)\\s*$", RegexOption.IGNORE_CASE),
+            "",
+        )
+        text = text.trim().trim('"', '\'', '“', '”', '，', ',', '。', '；', ';')
+        return text.replace(Regex("\\s+"), " ").trim()
+    }
+
+    /**
+     * 生成 GitHub 仓库搜索 q 参数。
+     *
+     * 默认把匹配范围放宽到名称、描述和 README，避免中文需求词只出现在 README 时返回空列表；
+     * 查询里已经包含 in: 限定时不重复追加。
+     */
+    fun buildGithubSearchQuery(raw: String): String {
+        val base = buildGithubQuery(raw)
+        if (base.isEmpty()) return ""
+        val hasIn = Regex("(?i)(^|\\s)in:(name|description|readme|topics)(\\s|$)").containsMatchIn(base)
+        return if (hasIn) base else "$base in:name,description,readme"
+    }
+
+    /**
+     * 生成抖音移动端搜索页地址。
+     *
+     * 移动端搜索页只有在带上 SEO 入口标记和视口尺寸时才直接返回带结果的 SSR 页面，
+     * 否则只会返回一段靠脚本刷新尺寸的过渡页；reloadNavStart 用当前时间避免命中旧缓存。
+     */
+    fun buildDouyinMobileSearchUrl(
+        raw: String,
+        now: Long = System.currentTimeMillis(),
+        width: Int = 412,
+        height: Int = 915,
+    ): String {
+        val query = raw.replace(Regex("\\s+"), " ").trim()
+        val params = listOf(
+            "keyword" to query,
+            "in_tfs" to "SEO",
+            "innerWidth" to width.toString(),
+            "innerHeight" to height.toString(),
+            "reloadNavStart" to now.toString(),
+            "is_no_width_reload" to "1",
+        )
+        return "https://so.douyin.com/s?" + params.joinToString("&") { (key, value) ->
+            java.net.URLEncoder.encode(key, "UTF-8") + "=" + java.net.URLEncoder.encode(value, "UTF-8")
+        }
+    }
+
     /** 校验并去掉 site 参数里的协议、路径与空白 */
     fun normalizeSite(raw: String): String? {
         val value = raw.trim().lowercase(Locale.ROOT)

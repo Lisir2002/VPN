@@ -57,6 +57,9 @@ import com.riolu.vpn.core.model.ChatOpKind
 import com.riolu.vpn.core.model.ChatOpState
 import com.riolu.vpn.core.model.ChatReplyKind
 import com.riolu.vpn.core.model.ChatThinking
+import com.riolu.vpn.core.agent.TodoList
+import com.riolu.vpn.core.agent.TodoResolver
+import com.riolu.vpn.core.agent.TodoState
 import com.riolu.vpn.ui.components.RioluButton
 import com.riolu.vpn.ui.components.RioluButtonStyle
 import com.riolu.vpn.ui.components.cardFill
@@ -64,6 +67,7 @@ import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluType
 import com.riolu.vpn.ui.theme.dangerColor
+import com.riolu.vpn.ui.theme.progressColor
 import com.riolu.vpn.ui.theme.successColor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -660,6 +664,10 @@ private fun OpRow(
     onOpenOp: (ChatOp) -> Unit,
 ) {
     val t = LocalTokens.current
+    val todoState = remember(item.name, item.state, item.args, item.output) {
+        if (item.name == TodoResolver.TODO_TOOL_NAME) TodoResolver.stateForOp(item) else null
+    }
+    val todoProgress = remember(todoState) { todoState?.let { TodoList.progress(it.items) } }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -688,7 +696,7 @@ private fun OpRow(
             )
             Spacer(modifier = Modifier.width(4.dp))
             Text(
-                text = item.name,
+                text = if (todoState != null) "任务清单" else item.name,
                 style = RioluType.captionLarge,
                 color = t.textPrimary,
                 maxLines = 1,
@@ -709,14 +717,23 @@ private fun OpRow(
                 }
             } else when (item.state) {
                 ChatOpState.Done -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    val todoSettled = todoProgress == null || todoProgress.allDone || todoProgress.allCancelled
                     Icon(
-                        imageVector = RioluIcons.check,
+                        imageVector = if (todoProgress != null && !todoSettled) RioluIcons.layers else RioluIcons.check,
                         contentDescription = null,
-                        tint = t.successColor,
+                        tint = if (todoProgress == null || todoProgress.allDone) t.successColor else t.textSecondary,
                         modifier = Modifier.size(12.dp),
                     )
                     Spacer(modifier = Modifier.width(3.dp))
-                    Text(text = "已完成", style = RioluType.caption, color = t.successColor)
+                    Text(
+                        text = if (todoProgress != null) {
+                            todoProgress.completed.toString() + "/" + todoProgress.total
+                        } else {
+                            "已完成"
+                        },
+                        style = RioluType.caption,
+                        color = if (todoProgress == null || todoProgress.allDone) t.successColor else t.textSecondary,
+                    )
                 }
 
                 ChatOpState.Running, ChatOpState.Generating -> Row(
@@ -754,14 +771,27 @@ private fun OpRow(
                 modifier = Modifier.size(14.dp),
             )
         }
-        if (item.detail.isNotBlank()) {
+        val detailText = if (todoState != null) todoInlineSummary(todoState) else item.detail
+        if (detailText.isNotBlank()) {
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = item.detail,
+                text = detailText,
                 style = RioluType.caption,
                 color = t.textSecondary,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (todoState != null && todoProgress != null && todoState.items.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            LinearProgressIndicator(
+                progress = { todoProgress.fraction },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = if (todoProgress.allDone) t.successColor else t.progressColor,
+                trackColor = t.divider,
             )
         }
         val percent = item.progressPercent
@@ -1005,6 +1035,9 @@ internal fun opGeneratingLabel(op: ChatOp): String = when (op.name) {
     "read_file" -> "准备读取"
     "shell" -> "正在生成命令"
     "apk_tool" -> "准备安装"
+    "todo" -> "正在生成任务清单"
+    "scratch" -> "正在生成临时目录操作"
+    "extract_data" -> "正在准备数据提取"
     else -> "正在生成参数"
 }
 
@@ -1016,7 +1049,24 @@ internal fun opRunningLabel(op: ChatOp): String = when (op.name) {
     "shell" -> "正在执行"
     "list_tools" -> "正在读取工具列表"
     "apk_tool" -> "正在安装"
+    "todo" -> "正在更新任务清单"
+    "scratch" -> "正在处理临时目录"
+    "extract_data" -> "正在提取数据"
     else -> "执行中"
+}
+
+/** 操作行里的 todo 摘要：完成比例 + 当前正在做的事 */
+private fun todoInlineSummary(state: TodoState): String {
+    if (state.items.isEmpty()) return "任务清单已清空"
+    val progress = TodoList.progress(state.items)
+    val active = state.items.firstOrNull { it.status == "in_progress" }
+    val headline = when {
+        active != null -> "正在做：" + active.content
+        progress.allDone -> "全部完成"
+        progress.allCancelled -> "任务已全部取消"
+        else -> "等待开始"
+    }
+    return progress.completed.toString() + "/" + progress.total + " · " + headline
 }
 
 /** 操作行右侧的状态文案，有下载百分比时带上进度 */

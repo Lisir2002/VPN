@@ -3,7 +3,11 @@ package com.riolu.vpn.ui.chat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -49,6 +53,11 @@ import com.riolu.vpn.core.model.ChatApproval
 import com.riolu.vpn.core.model.ChatOp
 import com.riolu.vpn.core.model.ChatOpKind
 import com.riolu.vpn.core.model.ChatOpState
+import com.riolu.vpn.core.agent.TodoList
+import com.riolu.vpn.core.agent.TodoResolver
+import com.riolu.vpn.core.agent.WebSearchCard
+import com.riolu.vpn.core.agent.WebSearchCards
+import com.riolu.vpn.core.agent.WebSearchResultParser
 import com.riolu.vpn.ui.icons.RioluIcons
 import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluShape
@@ -77,6 +86,26 @@ internal fun ToolDetailSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val request = remember(op.args) { buildRequestView(op.args) }
     val response = remember(op.output) { cleanTerminalText(op.output) }
+    val searchCards = remember(op.name, response) {
+        if (op.name !in SEARCH_TOOL_NAMES) return@remember null
+        WebSearchResultParser.parse(response)
+    }
+    val isTodo = op.name == TodoResolver.TODO_TOOL_NAME
+    val todoState = remember(op.name, op.state, op.args, op.output) {
+        if (isTodo) TodoResolver.stateForOp(op) else null
+    }
+    val todoArgs = remember(op.args) {
+        if (!isTodo) return@remember null
+        runCatching { JSONObject(op.args) }.getOrNull()
+    }
+    val todoAction = todoArgs?.optString("action")?.trim().orEmpty()
+    val todoActionLabel = when {
+        todoAction.equals("write", ignoreCase = true) -> "更新任务清单"
+        todoAction.equals("read", ignoreCase = true) -> "读取任务清单"
+        else -> ""
+    }
+    val todoExplanation = todoArgs?.optString("explanation")?.trim().orEmpty()
+        .ifEmpty { todoState?.explanation.orEmpty() }
     var copied by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(copied) {
@@ -166,7 +195,12 @@ internal fun ToolDetailSheet(
             // 请求
             DetailSection(
                 title = "请求",
-                subtitle = request.summary,
+                subtitle = when {
+                    todoState != null && todoActionLabel.isNotEmpty() && todoAction.equals("write", ignoreCase = true) ->
+                        todoActionLabel + " · " + todoState.items.size + " 项"
+                    todoState != null && todoActionLabel.isNotEmpty() -> todoActionLabel
+                    else -> request.summary
+                },
                 copyLabel = if (copied == "request") "已复制" else "复制",
                 canCopy = request.copyText.isNotBlank(),
                 onCopy = {
@@ -174,7 +208,13 @@ internal fun ToolDetailSheet(
                     copied = "request"
                 },
             ) {
-                if (request.rows.isEmpty() && request.raw.isBlank()) {
+                if (todoState != null && todoAction.isNotBlank()) {
+                    TodoRequestSummary(
+                        action = todoAction,
+                        itemCount = todoState.items.size,
+                        explanation = todoExplanation,
+                    )
+                } else if (request.rows.isEmpty() && request.raw.isBlank()) {
                     EmptyHint(
                         icon = RioluIcons.cube,
                         text = emptyRequestHint(op),
@@ -196,7 +236,15 @@ internal fun ToolDetailSheet(
             // 响应
             DetailSection(
                 title = "响应",
-                subtitle = responseSummary(op, response),
+                subtitle = when {
+                    searchCards != null -> searchCards.items.size.toString() + " 条结果 · 点击卡片打开网页"
+                    todoState != null && todoState.items.isNotEmpty() -> {
+                        val progress = TodoList.progress(todoState.items)
+                        progress.completed.toString() + "/" + progress.total + " 已完成 · " + progress.percent + "%"
+                    }
+                    todoState != null -> "当前没有任务清单"
+                    else -> responseSummary(op, response)
+                },
                 copyLabel = if (copied == "response") "已复制" else "复制",
                 canCopy = response.isNotBlank(),
                 onCopy = {
@@ -204,7 +252,14 @@ internal fun ToolDetailSheet(
                     copied = "response"
                 },
             ) {
-                if (response.isBlank()) {
+                if (searchCards != null) {
+                    WebSearchResultList(
+                        cards = searchCards,
+                        onOpen = { url -> openExternalUrl(context, url) },
+                    )
+                } else if (todoState != null) {
+                    TodoChecklistCard(state = todoState)
+                } else if (response.isBlank()) {
                     EmptyHint(
                         icon = if (op.state == ChatOpState.Running || op.state == ChatOpState.Generating) {
                             RioluIcons.chevronRight
@@ -223,6 +278,186 @@ internal fun ToolDetailSheet(
                 }
             }
         }
+    }
+}
+
+private val SEARCH_TOOL_NAMES = setOf("web_search", "search_and_fetch")
+
+@Composable
+private fun WebSearchResultList(
+    cards: WebSearchCards,
+    onOpen: (String) -> Unit,
+) {
+    val t = LocalTokens.current
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (cards.summary.isNotBlank()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = RioluIcons.search,
+                    contentDescription = null,
+                    tint = t.textTertiary,
+                    modifier = Modifier.size(13.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = cards.summary,
+                    style = RioluType.captionLarge,
+                    color = t.textSecondary,
+                )
+            }
+        }
+        cards.items.forEach { item ->
+            WebSearchResultCard(item = item, onOpen = { onOpen(item.url) })
+        }
+    }
+}
+
+@Composable
+private fun WebSearchResultCard(
+    item: WebSearchCard,
+    onOpen: () -> Unit,
+) {
+    val t = LocalTokens.current
+    val shape = RoundedCornerShape(16.dp)
+    val meta = listOf(item.source, item.published)
+        .filter { it.isNotBlank() }
+        .joinToString(" · ")
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(t.bgFill)
+            .border(1.dp, t.border, shape)
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.Top) {
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(t.bgSurface),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = item.index.toString(),
+                    style = RioluType.captionLarge.copy(fontWeight = FontWeight.Medium),
+                    color = t.textSecondary,
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = item.title,
+                style = RioluType.bodyStrong,
+                color = t.textPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Icon(
+                imageVector = RioluIcons.chevronRight,
+                contentDescription = "在浏览器打开",
+                tint = t.textTertiary,
+                modifier = Modifier
+                    .padding(top = 3.dp)
+                    .size(14.dp),
+            )
+        }
+        if (item.domain.isNotBlank() || meta.isNotBlank()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = RioluIcons.globe,
+                    contentDescription = null,
+                    tint = t.textTertiary,
+                    modifier = Modifier.size(12.dp),
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = item.domain.ifBlank { item.url },
+                    style = RioluType.caption,
+                    color = t.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (meta.isNotBlank()) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = meta,
+                        style = RioluType.caption,
+                        color = t.textTertiary,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        if (item.snippet.isNotBlank()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = item.snippet,
+                style = RioluType.captionLarge,
+                color = t.textSecondary,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (item.excerpt.isNotBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "正文摘录：" + item.excerpt,
+                style = RioluType.caption,
+                color = t.textTertiary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = item.url,
+                style = RioluType.caption,
+                color = t.textTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(t.bgSurface)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = RioluIcons.globe,
+                    contentDescription = null,
+                    tint = t.textSecondary,
+                    modifier = Modifier.size(11.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "浏览器打开",
+                    style = RioluType.caption,
+                    color = t.textSecondary,
+                )
+            }
+        }
+    }
+}
+
+private fun openExternalUrl(context: Context, url: String) {
+    val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+    val scheme = uri.scheme?.lowercase()
+    if (scheme != "http" && scheme != "https") return
+    val intent = Intent(Intent.ACTION_VIEW, uri)
+    runCatching { context.startActivity(intent) }.onFailure {
+        Toast.makeText(context, "没有可用的浏览器打开这个链接", Toast.LENGTH_SHORT).show()
     }
 }
 

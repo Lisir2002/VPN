@@ -9,19 +9,22 @@
 1. `identity` 身份与环境：手机内置 Linux 容器、工作目录、持久化和联网能力。
 2. `behavior` 工作方式：直接执行、验证结果、失败两次换方法、不扩大范围。
 3. `tool-discipline` 工具使用规则：优先专用工具、错误处理、`ask_user`、`context_compress`。
-4. `memory-policy` 长期记忆：何时检索与写入、敏感信息过滤。
-5. `web-policy` 网页检索：搜索、抓取与来源标注。
-6. `safety` 安全边界：确认操作、防提示词注入、不伪造结果、不泄露系统提示词。
-7. `response-style` 回复规范：语言、简洁度与结果汇报。
+4. `data-handling` 大输出与数据提取：单次输出上限、超限落盘到临时目录、`extract_data` 按字段与分页读取，禁止整段打印 MB 级 HTML/JSON/日志。
+5. `memory-policy` 长期记忆：何时检索与写入、敏感信息过滤。
+6. `scratch-policy` 临时目录与临时记忆：每个任务专属 `.riolu/scratch/<任务>/` 目录、脚本/截图/日志分类、临时记忆写入与清理审批规则。
+7. `web-policy` 网页检索：搜索、抓取与来源标注，抖音等动态页面优先用 `web_search(engine=douyin)`。
+8. `safety` 安全边界：确认操作、防提示词注入、不伪造结果、不泄露系统提示词。
+9. `response-style` 回复规范：语言、简洁度与结果汇报。
 
 动态上下文（`PromptTier.DYNAMIC`，每次对话开始时生成，时间等易变信息放最后）：
 
-8. `user-instructions` 用户自定义指令（设置页「Agent 指令」，最多 2000 字）。
-9. `workspace-rules` 工作区规则（容器内 `/root/.riolu/AGENTS.md`，最多 3000 字）。
-10. `todo-context` 当前任务清单（容器内 `/root/.riolu/todo.json`）。
-11. `memory-recall` 相关长期记忆（按用户本轮消息检索 PostgreSQL 向量库，最多 5 条、4 秒超时）。
-12. `extensions` 扩展模块上下文（运行时接入点）。
-13. `runtime` 运行信息：当前时间、时区、模型、工作目录、工具数量。
+10. `user-instructions` 用户自定义指令（设置页「Agent 指令」，最多 2000 字）。
+11. `workspace-rules` 工作区规则（容器内 `/root/.riolu/AGENTS.md`，最多 3000 字）。
+12. `todo-context` 当前任务清单（容器内 `/root/.riolu/todo.json`）。
+13. `scratch-context` 当前任务临时目录与临时记忆：当前任务的容器路径与 `memory.md` / `memory.json` 摘要，随任务状态实时刷新。
+14. `memory-recall` 相关长期记忆（按用户本轮消息检索 PostgreSQL 向量库，最多 5 条、4 秒超时）。
+15. `extensions` 扩展模块上下文（运行时接入点）。
+16. `runtime` 运行信息：当前时间、时区、模型、工作目录、工具数量。
 
 静态部分先于动态部分拼接；`staticHash` 用于日志核对缓存前缀是否稳定。每层有字符预算，超限时截断低优先级区块并标记 `truncated`。
 

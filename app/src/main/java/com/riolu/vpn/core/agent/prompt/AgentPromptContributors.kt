@@ -17,13 +17,16 @@ object AgentPromptContributors {
         IdentityContributor,
         BehaviorContributor,
         ToolDisciplineContributor,
+        DataHandlingPolicyContributor,
         MemoryPolicyContributor,
+        ScratchPolicyContributor,
         WebPolicyContributor,
         SafetyContributor,
         ResponseStyleContributor,
         UserInstructionsContributor,
         WorkspaceRulesContributor,
         TodoContextContributor,
+        ScratchContextContributor,
         MemoryRecallContributor,
         ExtensionBlocksContributor,
         RuntimeContributor,
@@ -99,6 +102,27 @@ private object ToolDisciplineContributor : PromptContributor {
     }
 }
 
+private object DataHandlingPolicyContributor : PromptContributor {
+    override val id = "data-handling"
+    override val title = "大输出与数据提取"
+    override val tier = PromptTier.STATIC
+    override val priority = 35
+
+    override fun contribute(context: AgentPromptContext): String? {
+        if (context.toolNames.isEmpty()) return null
+        return buildString {
+            append("处理大文件、大网页或内嵌 JSON/HTML 时控制输出体积：\n")
+            append("- shell 单次只返回约 8000 字符，超出会明确提示截断；不要把几 MB 的 HTML、JSON、日志或脚本直接 cat/print 到终端。\n")
+            append("- 下载网页或保存大结果时先重定向到文件（例如 curl -o .riolu/scratch/<任务>/logs/page.html ...）；")
+            if (context.hasTool("scratch")) append("路径可用 scratch(action=status) 查看，")
+            append("再用 extract_data 提取字段或 read_file 分页读取，不要整段输出。\n")
+            append("- JSON 或 HTML 内嵌数据（如 RENDER_DATA、__INIT_PROPS__、__NEXT_DATA__）优先用 extract_data：先用 action=summary 看结构，再用 html_get/json_get 配合 key、offset、limit 只取需要的少量字段。\n")
+            append("- 普通网页正文优先用 web_fetch；抖音等动态页面优先用 web_search(engine=douyin)。")
+            append("- 结果出现「输出已截断」时，不要重复执行同一条命令；改成写入文件、缩小范围、提取字段或分页读取后再继续。")
+        }
+    }
+}
+
 private object MemoryPolicyContributor : PromptContributor {
     override val id = "memory-policy"
     override val title = "长期记忆"
@@ -110,6 +134,48 @@ private object MemoryPolicyContributor : PromptContributor {
         return "需要回忆用户偏好、历史项目或以前结论时，先用 memory 或 workspace 检索，不要凭空猜测。\n" +
             "- 用户明确要求记住，或出现稳定的偏好、重要事实、决定和可复用结论时，用 memory 保存为一句完整短句；相似内容会自动合并。\n" +
             "- 不保存密码、验证码、API Key、令牌、证件号、私钥等敏感信息；不要把临时闲聊、模型猜测或网页原文直接写入记忆。"
+    }
+}
+
+private object ScratchPolicyContributor : PromptContributor {
+    override val id = "scratch-policy"
+    override val title = "临时目录与临时记忆"
+    override val tier = PromptTier.STATIC
+    override val priority = 45
+
+    override fun contribute(context: AgentPromptContext): String? {
+        if (!context.hasTool("scratch")) return null
+        return "每个任务有独立的临时目录（位置见动态上下文），用于隔离测试脚本、临时截图、临时日志和临时记忆。\n" +
+            "- 测试脚本放 scripts/，临时截图放 screenshots/，临时日志放 logs/；不要写进项目根目录，也不要直接丢到 /tmp。\n" +
+            "- 多步骤、测试验证、关键决定或上下文压缩前后，用 scratch(action=write_memory) 更新临时记忆：记录目标、已验证结论、下一步和产物。\n" +
+            "- 临时记忆只保留当前任务的过程状态，不写入长期记忆；禁止保存密码、API Key、令牌、Cookie 等敏感信息。\n" +
+            "- 继续中断的任务、上下文被压缩或新一轮对话时，先用 scratch(action=status) 或读取当前临时目录的 memory.md / memory.json 恢复进度。\n" +
+            "- 任务结束后用 scratch(action=clear) 清理临时脚本和临时截图（会请求用户审批）；清理前把需要交付的图片或文件复制到工作区正式位置。\n" +
+            "- 不要用 shell 执行 rm -rf 删除临时目录，清理只通过 scratch(action=clear)。"
+    }
+}
+
+private object ScratchContextContributor : PromptContributor {
+    override val id = "scratch-context"
+    override val title = "当前任务临时目录"
+    override val tier = PromptTier.DYNAMIC
+    override val priority = 125
+    override val maxChars = 1600
+
+    override fun contribute(context: AgentPromptContext): String? {
+        if (!context.hasTool("scratch")) return null
+        val path = context.scratchPath.trim()
+        if (path.isEmpty()) return null
+        val summary = context.scratchMemory.trim()
+        return buildString {
+            append("临时目录：").append(path).append("\n")
+            append("子目录：scripts/（测试脚本）、screenshots/（临时截图）、logs/（临时日志）\n")
+            if (summary.isEmpty()) {
+                append("临时记忆：尚未记录；多步骤任务可用 scratch(action=write_memory) 记录目标与下一步。")
+            } else {
+                append("临时记忆摘要（memory.md / memory.json）：\n").append(summary)
+            }
+        }
     }
 }
 

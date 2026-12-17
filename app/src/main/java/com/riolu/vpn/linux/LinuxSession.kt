@@ -120,8 +120,8 @@ class LinuxSession internal constructor(
         if (code == null) {
             transport.close(id)
         }
-        val text = synchronized(collected) { collected.toString() }
-        return RunResult(text, code ?: -1)
+        val (text, cut) = synchronized(collected) { collected.toString() to truncated }
+        return RunResult(text, code ?: -1, cut)
     }
 
     companion object {
