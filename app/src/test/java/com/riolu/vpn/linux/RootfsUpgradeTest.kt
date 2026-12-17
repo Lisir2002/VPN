@@ -184,6 +184,29 @@ class RootfsUpgradeTest {
         assertTrue(script.contains("dynamic_shared_memory_type = mmap"))
         assertTrue(script.contains("postgres.real"))
         assertTrue(script.contains("exec /usr/libexec/postgresql/postgres.real \"\$FIRST\" -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap \"\$@\""))
+        assertTrue(script.contains("LD_PRELOAD=\"/usr/lib/libriolu_shm.so"))
+        assertTrue(ContainerProvision.queryScript("SELECT 1").contains("LD_PRELOAD=\"/usr/lib/libriolu_shm.so"))
+    }
+
+    @Test
+    fun 共享内存兼容库复制到容器库目录() {
+        val base = tempDir("shim")
+        try {
+            val rootfs = File(base, "rootfs")
+            val source = File(base, "libriolu_shm.so")
+            source.writeBytes(byteArrayOf(0x7f, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+
+            assertTrue(ContainerProvision.installShim(rootfs, source))
+            val target = File(rootfs, "usr/lib/libriolu_shm.so")
+            assertTrue(target.isFile)
+            assertEquals(source.readBytes().toList(), target.readBytes().toList())
+            assertTrue(target.canRead())
+            assertTrue(target.canExecute())
+
+            assertFalse(ContainerProvision.installShim(rootfs, File(base, "missing.so")))
+        } finally {
+            base.deleteRecursively()
+        }
     }
 
     @Test

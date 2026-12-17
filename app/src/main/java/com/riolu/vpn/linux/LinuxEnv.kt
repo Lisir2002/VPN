@@ -244,6 +244,13 @@ class LinuxEnv(private val context: Context) {
             provisionError = "环境清单缺少 rootfs 版本号，无法校验记忆库状态"
             return false
         }
+        store.prepareDirs()
+        val shimSource = File(context.applicationInfo.nativeLibraryDir, "libriolu_shm.so")
+        if (ContainerProvision.installShim(store.rootfsDir, shimSource)) {
+            RioluLogger.i("LinuxEnv", "已安装容器共享内存兼容库")
+        } else {
+            RioluLogger.w("LinuxEnv", "共享内存兼容库安装失败：${shimSource.absolutePath}")
+        }
         if (isProvisioned()) {
             store.commitUpgrade()
             return true
