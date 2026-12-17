@@ -233,6 +233,23 @@ internal object ContainerProvision {
         set -e
         PGDATA="$PGDATA"
         mkdir -p /var/lib/riolu "$PGDATA"
+        PG_BIN=/usr/libexec/postgresql
+        if [ -f "${'$'}PG_BIN/postgres" ] && [ ! -f "${'$'}PG_BIN/postgres.real" ]; then
+          mv "${'$'}PG_BIN/postgres" "${'$'}PG_BIN/postgres.real"
+        fi
+        if [ -f "${'$'}PG_BIN/postgres.real" ]; then
+          cat > "${'$'}PG_BIN/postgres.wrap" <<'WRAP'
+#!/bin/sh
+for arg in "$@"; do
+  case "${'$'}arg" in
+    -V|--version) exec /usr/libexec/postgresql/postgres.real "${'$'}@" ;;
+  esac
+done
+exec /usr/libexec/postgresql/postgres.real -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap "${'$'}@"
+WRAP
+          chmod 755 "${'$'}PG_BIN/postgres.wrap"
+          mv "${'$'}PG_BIN/postgres.wrap" "${'$'}PG_BIN/postgres"
+        fi
         if [ ! -f "$PGDATA/PG_VERSION" ]; then
           /usr/bin/initdb -D "$PGDATA" -U postgres --auth=trust --encoding=UTF8 --locale=C -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap >/var/lib/riolu/initdb.log 2>&1 || {
             tail -n 30 /var/lib/riolu/initdb.log
