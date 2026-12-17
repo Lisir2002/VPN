@@ -66,6 +66,7 @@ keyPassword=...
 | `fonts/` | 字体资源包与清单 `fonts.json` |
 | `scripts/fonts-manifest.py` | 按 `fonts/` 内容重算清单 |
 | `scripts/rootfs/` | Linux 环境 rootfs 的固定包清单、Dockerfile 与构建打包脚本 |
+| `docs/terminal.md` | 终端页多标签、常驻快捷键栏与输入条设计说明 |
 | `kernel.json` | 内核版本清单 |
 | `.github/workflows/release.yml` | 打 tag 自动构建并发布 |
 | `.github/workflows/rootfs.yml` | 云端构建 arm64 rootfs 并发布 `rootfs-v*` Release |
