@@ -1240,7 +1240,7 @@ class AgentToolHost(
         }
         if (!linux.ensureProvisioned()) {
             return ToolOutcome(
-                "容器记忆库还没准备好：" + (linux.provisionError() ?: "PostgreSQL 初始化未完成，请检查网络后重试。"),
+                "内置记忆库还没准备好：" + (linux.provisionError() ?: "请到「我的 → Linux 环境」查看状态并重试。"),
                 true,
             )
         }
@@ -1481,7 +1481,7 @@ class AgentToolHost(
         }
         if (!linux.ensureProvisioned()) {
             return ToolOutcome(
-                "容器记忆库还没准备好：" + (linux.provisionError() ?: "PostgreSQL 初始化未完成。"),
+                "内置记忆库还没准备好：" + (linux.provisionError() ?: "请到「我的 → Linux 环境」查看状态并重试。"),
                 true,
             )
         }

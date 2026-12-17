@@ -5,8 +5,9 @@ import java.io.File
 /**
  * 容器初始化时预置 PostgreSQL 向量数据库所需的脚本。
  *
- * 第一次初始化会安装 postgresql19 与 postgresql-pgvector，并在 rootfs 的
- * /var/lib/riolu/pgdata 创建数据目录与记忆表；终端、工具和记忆功能共用同一个容器。
+ * rootfs 已内置 postgresql19 与 postgresql-pgvector，首次初始化只在本机创建
+ * /var/lib/riolu/pgdata、启动数据库并建库建表；旧 rootfs 缺少组件时才走 apk
+ * 兜底安装。终端、工具和记忆功能共用同一个容器。
  */
 internal object ContainerProvision {
 
@@ -14,8 +15,12 @@ internal object ContainerProvision {
     const val PGPORT = "54329"
     const val DATABASE = "riolu_memory"
     const val MARKER = "/var/lib/riolu/.provisioned"
+    const val RUNTIME_MARKER = "/var/lib/riolu/.runtime"
     const val MIRROR_MARKER = "/var/lib/riolu/.apk-mirror"
     const val SCHEMA_VERSION = 4
+    const val BUNDLED_PG_MAJOR = 19
+    const val BUNDLED_POSTGRES = "19.0-r1"
+    const val BUNDLED_PGVECTOR = "0.8.7-r0"
     /** 官方软件源，镜像安装失败时兜底重试 */
     const val OFFICIAL_REPOS = "https://dl-cdn.alpinelinux.org/alpine"
 
@@ -26,6 +31,55 @@ internal object ContainerProvision {
         val file = markerFile(rootfsDir)
         if (!file.isFile) return 0
         return runCatching { file.readText().trim().toIntOrNull() ?: 0 }.getOrDefault(0)
+    }
+
+    fun runtimeMarkerFile(rootfsDir: File): File = File(rootfsDir, RUNTIME_MARKER.removePrefix("/"))
+
+    /** 记录完成预置时的 rootfs 版本；升级 rootfs 后版本变化会触发重新迁移检查 */
+    fun runtimeMarker(rootfsDir: File): String {
+        val file = runtimeMarkerFile(rootfsDir)
+        if (!file.isFile) return ""
+        return runCatching { file.readText().trim() }.getOrDefault("")
+    }
+
+    /** 表结构已是当前版本，且预置记录对应当前 rootfs 版本 */
+    fun isProvisioned(rootfsDir: File, runtimeVersion: String): Boolean =
+        markerSchema(rootfsDir) == SCHEMA_VERSION &&
+            runtimeVersion.isNotBlank() &&
+            runtimeMarker(rootfsDir) == runtimeVersion
+
+    /**
+     * 检查 rootfs 里是否已经带有 PostgreSQL 与 pgvector 运行文件。
+     *
+     * 新环境包在构建时内置好组件，这里只查文件是否存在；旧环境包没有内置时会
+     * 返回缺失列表，由调用方决定走兼容安装还是给出明确诊断。
+     */
+    fun missingBundledComponents(rootfsDir: File): List<String> = buildList {
+        val required = listOf(
+            "usr/libexec/postgresql/postgres",
+            "usr/libexec/postgresql/initdb",
+            "usr/libexec/postgresql/pg_ctl",
+            "usr/libexec/postgresql/psql",
+            "usr/lib/postgresql19/vector.so",
+            "usr/share/postgresql19/extension/vector.control",
+        )
+        required.forEach { path ->
+            if (!existsInRootfs(rootfsDir, path)) add("/$path")
+        }
+    }
+
+    fun hasPostgresRuntime(rootfsDir: File): Boolean = missingBundledComponents(rootfsDir).isEmpty()
+
+    private fun existsInRootfs(rootfsDir: File, relativePath: String): Boolean {
+        val file = File(rootfsDir, relativePath)
+        if (file.exists()) return true
+        val path = file.toPath()
+        if (!java.nio.file.Files.isSymbolicLink(path)) return false
+        val target = runCatching { java.nio.file.Files.readSymbolicLink(path).toString() }.getOrNull() ?: return false
+        if (target.startsWith("/")) {
+            return File(rootfsDir, target.removePrefix("/")).exists()
+        }
+        return file.parentFile?.let { File(it, target).exists() } ?: false
     }
 
     /**
@@ -106,7 +160,7 @@ internal object ContainerProvision {
     """.trimIndent()
 
     /** 数据库初始化与结构迁移脚本：以普通容器用户运行，重复执行不会丢数据 */
-    fun databaseInitScript(): String = """
+    fun databaseInitScript(runtimeVersion: String): String = """
         set -e
         PGDATA="$PGDATA"
         mkdir -p /var/lib/riolu "$PGDATA"
@@ -119,7 +173,12 @@ internal object ContainerProvision {
         if ! grep -q "riolu-memory" "$PGDATA/postgresql.conf"; then
           printf '\n# riolu-memory\nlisten_addresses = %s\nport = $PGPORT\nunix_socket_directories = %s\nshared_buffers = 16MB\nmax_connections = 20\n' "''" "'/tmp'" >> "$PGDATA/postgresql.conf"
         fi
-        /usr/bin/pg_ctl -D "$PGDATA" -l /var/lib/riolu/postgres.log -w start >/dev/null
+        if ! /usr/bin/pg_ctl -D "$PGDATA" status >/dev/null 2>&1; then
+          /usr/bin/pg_ctl -D "$PGDATA" -l /var/lib/riolu/postgres.log -w start >/dev/null || {
+            tail -n 30 /var/lib/riolu/postgres.log 2>/dev/null || true
+            exit 1
+          }
+        fi
         cleanup() {
           /usr/bin/pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
         }
@@ -177,6 +236,7 @@ CREATE INDEX IF NOT EXISTS riolu_memory_promotions_status_idx ON riolu_memory_pr
 SQL
         mkdir -p /var/lib/riolu
         echo "$SCHEMA_VERSION" > "$MARKER"
+        printf '%s\n' ${shellQuote(runtimeVersion)} > $RUNTIME_MARKER
     """.trimIndent()
 
     /** 执行一次记忆库 SQL：启动数据库、跑查询或写入、关闭数据库 */

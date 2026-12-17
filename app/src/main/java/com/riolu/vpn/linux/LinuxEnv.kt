@@ -74,6 +74,12 @@ class LinuxEnv(private val context: Context) {
     /** rootfs 压缩包的大小，展示用 */
     fun rootfsSizeBytes(): Long = store.rootfsSizeBytes()
 
+    /** 当前内置环境清单，界面展示系统版本与内置数据库版本 */
+    fun manifest(): LinuxEnvManifest? = store.manifest()
+
+    /** 磁盘上有旧环境包，但还没升级到当前清单，界面提示为可升级 */
+    fun upgradePending(): Boolean = store.upgradePending()
+
     /** 环境是否已经可用 */
     fun isReady(): Boolean = store.isInstalled()
 
@@ -93,7 +99,7 @@ class LinuxEnv(private val context: Context) {
             if (provisioned) {
                 store.markReady()
             } else {
-                store.markProvisionFailed(provisionError ?: "容器记忆库预置失败，请检查网络后重试")
+                store.markProvisionFailed(provisionError ?: "内置记忆库初始化失败，请重试或查看运行日志")
             }
         }
     }
@@ -130,9 +136,11 @@ class LinuxEnv(private val context: Context) {
         }
     }
 
-    /** 容器内是否已经预置 PostgreSQL 记忆库，且表结构已升级到当前版本 */
-    fun isProvisioned(): Boolean =
-        store.isInstalled() && ContainerProvision.markerSchema(store.rootfsDir) == ContainerProvision.SCHEMA_VERSION
+    /** 容器内是否已经预置 PostgreSQL 记忆库，且表结构与环境版本都已同步 */
+    fun isProvisioned(): Boolean {
+        val version = store.manifest()?.rootfsVersion ?: return false
+        return store.isInstalled() && ContainerProvision.isProvisioned(store.rootfsDir, version)
+    }
 
     /** 上一次预置失败的原因，成功后清空 */
     fun provisionError(): String? = provisionError
@@ -160,7 +168,7 @@ class LinuxEnv(private val context: Context) {
         if (provisioned) {
             store.markReady()
         } else {
-            store.markProvisionFailed(provisionError ?: "容器记忆库预置失败，请检查网络后重试")
+            store.markProvisionFailed(provisionError ?: "内置记忆库初始化失败，请重试或查看运行日志")
         }
         return provisioned
     }
@@ -222,85 +230,148 @@ class LinuxEnv(private val context: Context) {
     /**
      * 确保容器里带有 PostgreSQL 与 pgvector 并完成建库。
      *
-     * 软件包安装需要 root 角色写入 rootfs；数据库初始化与后续查询以普通用户运行，
-     * 数据目录在 rootfs 的 /var/lib/riolu/pgdata，随容器持久保留。
+     * 新环境包已经内置数据库组件，直接在本机初始化或迁移；旧环境包缺少组件时
+     * 保留 apk 兼容安装路径。升级环境包后如果建库或迁移失败，会回滚到升级前
+     * 的环境目录，原 PGDATA 与记忆数据保持不变。
      */
     suspend fun ensureProvisioned(): Boolean {
         if (!store.isInstalled()) {
             provisionError = "本地 Linux 环境还没装好"
             return false
         }
-        if (isProvisioned()) return true
+        val runtimeVersion = store.manifest()?.rootfsVersion.orEmpty()
+        if (runtimeVersion.isBlank()) {
+            provisionError = "环境清单缺少 rootfs 版本号，无法校验记忆库状态"
+            return false
+        }
+        if (isProvisioned()) {
+            store.commitUpgrade()
+            return true
+        }
         return provisionMutex.withLock {
-            if (isProvisioned()) return@withLock true
+            if (isProvisioned()) {
+                store.commitUpgrade()
+                return@withLock true
+            }
             store.prepareDirs()
             val previousSchema = ContainerProvision.markerSchema(store.rootfsDir)
+            val previousRuntime = ContainerProvision.runtimeMarker(store.rootfsDir)
             if (previousSchema > 0) {
-                RioluLogger.i("LinuxEnv", "升级容器 PostgreSQL 记忆库表结构：$previousSchema → ${ContainerProvision.SCHEMA_VERSION}")
+                RioluLogger.i(
+                    "LinuxEnv",
+                    "检查容器 PostgreSQL 记忆库迁移：schema $previousSchema → ${ContainerProvision.SCHEMA_VERSION}，环境 ${previousRuntime.ifBlank { "旧版" }} → $runtimeVersion",
+                )
             } else {
-                RioluLogger.i("LinuxEnv", "开始预置容器 PostgreSQL 记忆库")
-                val packages = apkMutex.withLock {
-                    prepareApkMirrorLocked()
-                    runInternal(
-                        command = ContainerProvision.packageScript(context.applicationInfo.uid),
-                        timeoutMs = 300_000L,
-                        fakeRoot = true,
-                    )
-                }
-                if (packages.exitCode != 0) {
-                    RioluLogger.w("LinuxEnv", packageFailureDetail(packages))
-                    val repositories = rootfsTail("etc/apk/repositories", maxLines = 6, maxChars = 300)
-                    var finalResult = packages
-                    if (repositories.isNotEmpty() && !repositories.contains(ContainerProvision.OFFICIAL_REPOS)) {
-                        RioluLogger.w("LinuxEnv", "镜像安装失败，切换 Alpine 官方源后重试一次")
-                        runCatching {
-                            runInternal(ContainerProvision.officialRepositoriesScript(), 30_000L, fakeRoot = true)
-                        }
-                        val retry = apkMutex.withLock {
-                            runInternal(
-                                command = ContainerProvision.packageScript(context.applicationInfo.uid),
-                                timeoutMs = 300_000L,
-                                fakeRoot = true,
-                            )
-                        }
-                        if (retry.exitCode == 0) {
-                            finalResult = retry
-                        } else {
-                            RioluLogger.w("LinuxEnv", "官方源重试仍失败：" + packageFailureDetail(retry))
-                            finalResult = retry
-                        }
-                    }
-                    if (finalResult.exitCode != 0) {
-                        provisionError = packageFailureDetail(finalResult)
-                        return@withLock false
-                    }
+                RioluLogger.i("LinuxEnv", "开始初始化容器 PostgreSQL 记忆库，环境 $runtimeVersion")
+            }
+            RootfsUpgrade.pgVersionError(store.rootfsDir, ContainerProvision.BUNDLED_PG_MAJOR)?.let { message ->
+                provisionError = message
+                RioluLogger.w("LinuxEnv", message)
+                return@withLock false
+            }
+            val missing = ContainerProvision.missingBundledComponents(store.rootfsDir)
+            if (missing.isEmpty()) {
+                RioluLogger.i(
+                    "LinuxEnv",
+                    "使用环境包内置 PostgreSQL ${ContainerProvision.BUNDLED_POSTGRES} 与 pgvector ${ContainerProvision.BUNDLED_PGVECTOR}",
+                )
+            } else {
+                RioluLogger.w("LinuxEnv", "当前环境包缺少内置组件：" + missing.joinToString("、") + "，尝试 apk 兼容安装")
+                val installed = installFallbackPackages()
+                if (!installed) {
+                    return@withLock false
                 }
             }
             val database = runInternal(
-                command = ContainerProvision.databaseInitScript(),
+                command = ContainerProvision.databaseInitScript(runtimeVersion),
                 timeoutMs = 150_000L,
                 fakeRoot = false,
             )
             if (database.exitCode != 0 ||
-                ContainerProvision.markerSchema(store.rootfsDir) != ContainerProvision.SCHEMA_VERSION
+                !ContainerProvision.isProvisioned(store.rootfsDir, runtimeVersion)
             ) {
-                val outputTail = database.output.trim().takeLast(800)
-                val initdbTail = rootfsTail("var/lib/riolu/initdb.log", maxLines = 30, maxChars = 600)
-                val postgresTail = rootfsTail("var/lib/riolu/postgres.log", maxLines = 20, maxChars = 400)
-                val detail = buildString {
-                    append("初始化 PostgreSQL 记忆库失败（退出码 ").append(database.exitCode).append("）")
-                    if (outputTail.isNotEmpty()) append("：").append(outputTail)
-                    else if (initdbTail.isNotEmpty()) append("：").append(initdbTail)
-                    if (postgresTail.isNotEmpty()) append("；postgres.log 尾部：").append(postgresTail.takeLast(300))
-                }.take(1200)
-                provisionError = detail
-                RioluLogger.w("LinuxEnv", detail)
-                return@withLock false
+                val detail = databaseFailureDetail(database, runtimeVersion, missing.isEmpty())
+                return@withLock failProvisioning(detail)
             }
             provisionError = null
-            RioluLogger.i("LinuxEnv", "容器 PostgreSQL 记忆库预置完成")
+            store.commitUpgrade()
+            RioluLogger.i("LinuxEnv", "容器 PostgreSQL 记忆库已就绪（环境 $runtimeVersion）")
             true
         }
+    }
+
+    /** 旧环境包缺少数据库组件时的兼容安装，保留镜像切换与官方源兜底 */
+    private suspend fun installFallbackPackages(): Boolean {
+        val packages = apkMutex.withLock {
+            prepareApkMirrorLocked()
+            runInternal(
+                command = ContainerProvision.packageScript(context.applicationInfo.uid),
+                timeoutMs = 300_000L,
+                fakeRoot = true,
+            )
+        }
+        if (packages.exitCode == 0 && ContainerProvision.hasPostgresRuntime(store.rootfsDir)) return true
+        RioluLogger.w("LinuxEnv", packageFailureDetail(packages))
+        val repositories = rootfsTail("etc/apk/repositories", maxLines = 6, maxChars = 300)
+        var finalResult = packages
+        if (repositories.isNotEmpty() && !repositories.contains(ContainerProvision.OFFICIAL_REPOS)) {
+            RioluLogger.w("LinuxEnv", "镜像安装失败，切换 Alpine 官方源后重试一次")
+            runCatching {
+                runInternal(ContainerProvision.officialRepositoriesScript(), 30_000L, fakeRoot = true)
+            }
+            val retry = apkMutex.withLock {
+                runInternal(
+                    command = ContainerProvision.packageScript(context.applicationInfo.uid),
+                    timeoutMs = 300_000L,
+                    fakeRoot = true,
+                )
+            }
+            if (retry.exitCode == 0 && ContainerProvision.hasPostgresRuntime(store.rootfsDir)) return true
+            RioluLogger.w("LinuxEnv", "官方源重试仍失败：" + packageFailureDetail(retry))
+            finalResult = retry
+        }
+        val detail = packageFailureDetail(finalResult) + "；缺失组件：" +
+            ContainerProvision.missingBundledComponents(store.rootfsDir).joinToString("、")
+        failProvisioning(detail)
+        return false
+    }
+
+    /** 组装数据库初始化失败信息，保证任何失败都有退出码与日志依据 */
+    private fun databaseFailureDetail(result: RunResult, runtimeVersion: String, bundled: Boolean): String {
+        val outputTail = result.output.trim().takeLast(800)
+        val initdbTail = rootfsTail("var/lib/riolu/initdb.log", maxLines = 30, maxChars = 600)
+        val postgresTail = rootfsTail("var/lib/riolu/postgres.log", maxLines = 20, maxChars = 400)
+        val schema = ContainerProvision.markerSchema(store.rootfsDir)
+        val runtime = ContainerProvision.runtimeMarker(store.rootfsDir).ifBlank { "无" }
+        return buildString {
+            append(if (bundled) "初始化内置 PostgreSQL 记忆库失败" else "初始化 PostgreSQL 记忆库失败")
+            append("（退出码 ").append(result.exitCode)
+            if (result.exitCode < 0) append("，执行超时被终止")
+            append("；schema=").append(schema).append("，环境记录=").append(runtime)
+            append("，目标环境=").append(runtimeVersion).append("）")
+            when {
+                outputTail.isNotEmpty() -> append("：").append(outputTail)
+                initdbTail.isNotEmpty() -> append("：").append(initdbTail)
+                postgresTail.isNotEmpty() -> append("：").append(postgresTail)
+                else -> append("：未捕获到输出，请查看运行日志")
+            }
+            if (postgresTail.isNotEmpty() && !outputTail.contains(postgresTail.takeLast(120))) {
+                append("；postgres.log 尾部：").append(postgresTail.takeLast(400))
+            }
+        }.take(1500)
+    }
+
+    /** 预置失败时保留诊断信息，并尝试回滚升级前的环境与数据 */
+    private fun failProvisioning(message: String): Boolean {
+        val base = message.ifBlank { "内置记忆库初始化失败，请重试或查看运行日志" }
+        val rolledBack = runCatching { store.rollbackUpgrade() }.getOrDefault(false)
+        provisionError = if (rolledBack) {
+            base + "；已回滚到升级前的环境与记忆数据，原数据未受影响"
+        } else {
+            base
+        }
+        RioluLogger.w("LinuxEnv", provisionError ?: base)
+        return false
     }
 
     /**

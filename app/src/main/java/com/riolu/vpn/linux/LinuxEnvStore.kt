@@ -41,7 +41,7 @@ enum class LinuxEnvPhase(val label: String) {
     Downloading("正在下载"),
     Verifying("正在校验"),
     Extracting("正在解包"),
-    Provisioning("正在预置记忆库"),
+    Provisioning("正在初始化记忆库"),
 }
 
 /** 本地 Linux 环境的状态 */
@@ -92,6 +92,9 @@ data class LinuxEnvManifest(
     val rootfsSize: Long,
     val sources: List<LinuxEnvSource>,
     val runtime: Map<String, LinuxEnvAsset>,
+    val alpineVersion: String = "",
+    val postgresVersion: String = "",
+    val pgvectorVersion: String = "",
 )
 
 /**
@@ -160,6 +163,7 @@ class LinuxEnvStore(private val context: Context) {
     private val legacyArchive: File = File(envDir, "rootfs.tar.gz")
     private val stagingDir: File = File(envDir, "rootfs.staging")
     private val backupDir: File = File(envDir, "rootfs.old")
+    private val upgradeMarkerFile: File = File(envDir, "rootfs.marker.old")
 
     private val _state = MutableStateFlow<LinuxEnvState>(LinuxEnvState.Absent)
     val state: StateFlow<LinuxEnvState> = _state.asStateFlow()
@@ -168,6 +172,7 @@ class LinuxEnvStore(private val context: Context) {
 
     init {
         migrateLegacyArchive()
+        recoverInterruptedUpgrade()
         _state.value = initialState()
     }
 
@@ -197,7 +202,7 @@ class LinuxEnvStore(private val context: Context) {
         }
         val primaryUrl = rootfs.getString("url")
         if (sources.none { it.url == primaryUrl }) {
-            sources.add(LinuxEnvSource("官方源", primaryUrl))
+            sources.add(LinuxEnvSource("GitHub 直连", primaryUrl))
         }
         LinuxEnvManifest(
             rootfsVersion = rootfs.optString("version"),
@@ -206,6 +211,9 @@ class LinuxEnvStore(private val context: Context) {
             rootfsSize = rootfs.optLong("size", 0L),
             sources = sources,
             runtime = files,
+            alpineVersion = rootfs.optString("alpine", "3.25.1"),
+            postgresVersion = rootfs.optString("postgres", "19.0"),
+            pgvectorVersion = rootfs.optString("pgvector", "0.8.7"),
         )
     }.getOrNull()
 
@@ -217,6 +225,14 @@ class LinuxEnvStore(private val context: Context) {
 
     /** rootfs 压缩包大小，展示用 */
     fun rootfsSizeBytes(): Long = manifest()?.rootfsSize ?: 0L
+
+    /** 磁盘上存在旧环境包，但还没升级到当前清单 */
+    fun upgradePending(): Boolean {
+        val manifest = manifest() ?: return false
+        if (!File(rootfsDir, "bin/busybox").exists()) return false
+        val marker = runCatching { JSONObject(markerFile.readText()) }.getOrNull() ?: return true
+        return marker.optString("sha256") != manifest.rootfsSha256
+    }
 
     /** 环境目录：隔离进程与应用进程不是同一个 uid，目录要能被它穿过去 */
     fun prepareDirs(): Boolean = runCatching {
@@ -333,9 +349,14 @@ class LinuxEnvStore(private val context: Context) {
         true
     }.getOrDefault(false)
 
-    /** 根据磁盘上的现状算状态：已装好 / 有未下完的部分 / 什么都没有 */
+    /** 根据磁盘上的现状算状态：已装好 / 待初始化记忆库 / 有未下完的部分 / 什么都没有 */
     private fun initialState(): LinuxEnvState {
-        if (isInstalled()) return LinuxEnvState.Ready
+        if (isInstalled()) {
+            val manifest = manifest()
+            val provisioned = manifest != null &&
+                ContainerProvision.isProvisioned(rootfsDir, manifest.rootfsVersion)
+            return if (provisioned) LinuxEnvState.Ready else LinuxEnvState.Failed("记忆库尚未初始化完成，点击重试")
+        }
         return pausedState()
     }
 
@@ -352,9 +373,10 @@ class LinuxEnvStore(private val context: Context) {
         return LinuxEnvState.Paused(percent, partial, if (total > 0L) total else partial)
     }
 
-    /** 重新读一遍磁盘状态，安装进行中不动状态 */
+    /** 重新读一遍磁盘状态，安装中或已有失败诊断时保持原样 */
     fun refreshState() {
-        if (_state.value is LinuxEnvState.Installing) return
+        val current = _state.value
+        if (current is LinuxEnvState.Installing || current is LinuxEnvState.Failed) return
         _state.value = initialState()
     }
 
@@ -383,9 +405,9 @@ class LinuxEnvStore(private val context: Context) {
         backupDir.deleteRecursively()
         val manifestTotal = manifest.rootfsSize
         val sources = if (DownloadMirrors.enabled) {
-            manifest.sources.ifEmpty { listOf(LinuxEnvSource("官方源", manifest.rootfsUrl)) }
+            manifest.sources.ifEmpty { listOf(LinuxEnvSource("GitHub 直连", manifest.rootfsUrl)) }
         } else {
-            listOf(LinuxEnvSource("官方源", manifest.rootfsUrl))
+            listOf(LinuxEnvSource("GitHub 直连", manifest.rootfsUrl))
         }
         val maxAttempts = sources.size.coerceAtLeast(1)
         var lastError = "下载失败，请检查网络后重试"
@@ -698,27 +720,58 @@ class LinuxEnvStore(private val context: Context) {
             throw ExtractionError(error.message ?: "压缩包无法解开", error)
         }
 
+        // 升级前先校验 PGDATA 主版本，并把 /var/lib/riolu 完整复制到新目录逐文件校验。
+        val hadOld = rootfsDir.exists()
+        if (hadOld) {
+            RootfsUpgrade.pgVersionError(rootfsDir, ContainerProvision.BUNDLED_PG_MAJOR)?.let { message ->
+                stagingDir.deleteRecursively()
+                throw ExtractionError(message)
+            }
+            try {
+                val stats = RootfsUpgrade.preserveData(rootfsDir, stagingDir)
+                if (stats.files > 0) {
+                    RioluLogger.i(TAG, "已备份并校验记忆数据：${stats.files} 个文件，${stats.bytes} 字节")
+                }
+            } catch (error: Throwable) {
+                stagingDir.deleteRecursively()
+                throw ExtractionError(error.message ?: "备份记忆数据失败", error)
+            }
+        }
+
         // 顶层目录也要允许隔离进程穿过
         stagingDir.setReadable(true, false)
         stagingDir.setExecutable(true, false)
         backupDir.deleteRecursively()
-        val hadOld = rootfsDir.exists()
-        if (hadOld && !rootfsDir.renameTo(backupDir)) {
-            stagingDir.deleteRecursively()
-            throw ExtractionError("无法替换旧的环境目录")
+        val oldMarker = if (markerFile.isFile) runCatching { markerFile.readText() }.getOrNull() else null
+        if (hadOld) {
+            if (!rootfsDir.renameTo(backupDir)) {
+                stagingDir.deleteRecursively()
+                throw ExtractionError("无法替换旧的环境目录")
+            }
+            runCatching {
+                if (oldMarker != null) upgradeMarkerFile.writeText(oldMarker) else upgradeMarkerFile.delete()
+            }.getOrElse {
+                backupDir.renameTo(rootfsDir)
+                stagingDir.deleteRecursively()
+                throw ExtractionError("无法保存升级前的环境标记")
+            }
         }
         if (!stagingDir.renameTo(rootfsDir)) {
             if (hadOld) {
                 backupDir.renameTo(rootfsDir)
+                restoreOldMarkerQuietly()
             }
             stagingDir.deleteRecursively()
             throw ExtractionError("无法启用解包目录")
         }
-        RioluLogger.i(TAG, "环境目录已替换：${rootfsDir.absolutePath}")
-        backupDir.deleteRecursively()
+        RioluLogger.i(
+            TAG,
+            if (hadOld) "环境目录已替换，旧环境暂存用于回滚：${rootfsDir.absolutePath}"
+            else "环境目录已启用：${rootfsDir.absolutePath}",
+        )
         rootfsDir.setReadable(true, false)
         rootfsDir.setExecutable(true, false)
-        runCatching {
+        val markerWritten = runCatching {
             markerFile.writeText(
                 JSONObject().apply {
                     put("version", manifest.rootfsVersion)
@@ -726,10 +779,18 @@ class LinuxEnvStore(private val context: Context) {
                     put("layout", ROOTFS_LAYOUT)
                 }.toString(),
             )
-        }.getOrElse {
+        }.isSuccess
+        if (!markerWritten) {
+            runCatching { rootfsDir.deleteRecursively() }
+            if (hadOld) {
+                backupDir.renameTo(rootfsDir)
+                restoreOldMarkerQuietly()
+            } else {
+                runCatching { markerFile.delete() }
+            }
+            stagingDir.deleteRecursively()
             throw ExtractionError("无法写入环境标记")
         }
-        partFile.delete()
         _state.value = LinuxEnvState.Ready
         true
     }
@@ -739,7 +800,7 @@ class LinuxEnvStore(private val context: Context) {
         _state.value = LinuxEnvState.Installing(
             phase = LinuxEnvPhase.Provisioning,
             progress = 99,
-            message = "正在容器内预置 PostgreSQL 记忆库…",
+            message = "正在容器内初始化内置记忆库…",
         )
     }
 
@@ -750,7 +811,62 @@ class LinuxEnvStore(private val context: Context) {
 
     /** 记忆库预置失败时让安装页显示失败原因和重试入口 */
     fun markProvisionFailed(message: String) {
-        _state.value = LinuxEnvState.Failed(message)
+        val detail = message.ifBlank { "内置记忆库初始化失败，请重试或查看运行日志" }
+        _state.value = LinuxEnvState.Failed(detail)
+    }
+
+    /** 环境升级与记忆库迁移都成功后，清理旧环境备份与下载缓存 */
+    fun commitUpgrade() {
+        runCatching { backupDir.deleteRecursively() }
+        runCatching { stagingDir.deleteRecursively() }
+        runCatching { upgradeMarkerFile.delete() }
+        runCatching { partFile.delete() }
+    }
+
+    /**
+     * 环境升级或记忆库迁移失败时回滚到旧环境目录。
+     * 旧目录保留着升级前完整的 /var/lib/riolu，回滚不会丢 PGDATA 与记忆数据。
+     */
+    fun rollbackUpgrade(): Boolean {
+        if (!backupDir.isDirectory) return false
+        if (rootfsDir.exists() && !rootfsDir.deleteRecursively()) return false
+        if (!backupDir.renameTo(rootfsDir)) return false
+        restoreOldMarkerQuietly()
+        runCatching { stagingDir.deleteRecursively() }
+        return true
+    }
+
+    private fun restoreOldMarkerQuietly() {
+        runCatching {
+            if (upgradeMarkerFile.exists()) {
+                markerFile.writeText(upgradeMarkerFile.readText())
+            } else {
+                markerFile.delete()
+            }
+        }
+        runCatching { upgradeMarkerFile.delete() }
+    }
+
+    /** 处理升级过程中被中断留下的目录：新环境没写完就恢复旧环境，写完则等待继续迁移 */
+    private fun recoverInterruptedUpgrade() {
+        if (!backupDir.isDirectory) {
+            if (!rootfsDir.exists()) stagingDir.deleteRecursively()
+            return
+        }
+        val targetSha = manifest()?.rootfsSha256
+        val markerSha = runCatching { JSONObject(markerFile.readText()).optString("sha256") }.getOrNull()
+        val newActive = rootfsDir.isDirectory && targetSha != null && markerSha == targetSha
+        if (newActive) {
+            stagingDir.deleteRecursively()
+            RioluLogger.w(TAG, "发现尚未完成提交的环境升级，保留旧环境用于回滚")
+            return
+        }
+        if (rootfsDir.exists()) runCatching { rootfsDir.deleteRecursively() }
+        if (backupDir.renameTo(rootfsDir)) {
+            restoreOldMarkerQuietly()
+            RioluLogger.w(TAG, "已恢复中断升级前的环境目录")
+        }
+        stagingDir.deleteRecursively()
     }
 
     /** 把网络异常翻成用户能看懂的原因 */
