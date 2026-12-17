@@ -116,8 +116,10 @@ private object CodeModePolicyContributor : PromptContributor {
             append("- 流程：先用 code_search 用简短关键词找工具，再用 code_describe 查看参数 schema，最后把步骤写成一段同步 JavaScript 交给 code_execute。\n")
             append("- 脚本内用 tools.<工具名>({参数对象}) 调用（或 tools.call(\"名称\", {...})），同步返回工具输出字符串；工具失败会抛出 JS Error，可用 try/catch 捕获后调整参数或继续。\n")
             append("- 沙箱是同步 JavaScript，不支持 async/await、Promise、import/require、fetch/XMLHttpRequest，也不能直接访问文件系统或网络；循环、条件、JSON.parse/stringify、数组筛选汇总尽量放进同一脚本，只 console.log 或 return 需要的摘要，不要把大段原始数据带回上下文。\n")
-            append("- 脚本里的每次工具调用都会回到宿主执行，沿用路径校验、结果裁剪与循环保护；写入、执行、删除、安装、回滚等高风险工具仍会逐次弹出用户审批，包在脚本里不能绕过；用户拒绝后不要换方式重复请求。\n")
-            append("- 单次脚本限制：约 12000 字符代码、24 次工具调用、30 秒超时、约 200 万步指令、约 12000 字符输出；超限会报错，请精简脚本或拆成多次 code_execute。\n")
+            append("- 脚本内的每次工具调用都会回到宿主执行，沿用路径校验、结果裁剪与循环保护；写入、执行、删除、安装、回滚等高风险工具仍会逐次弹出用户审批，包在脚本里不能绕过；用户拒绝后不要换方式重复请求。\n")
+            append("- 不设日常步数、调用次数或时长配额；脚本长时间无有效进展、纯本地计算过久会被挂起并附证据，可选择继续、中止或交模型改写；挂起 3 分钟未操作会自动交回模型决策。\n")
+            append("- 多步骤脚本可用 stage 标识分阶段落账：续跑时跳过已完成的工具调用，避免重复写入或重复副作用；脚本应按小步骤编排，循环要写清退出条件，只 console.log 或 return 需要的摘要。\n")
+            append("- 仅内存即将崩溃或递归爆栈时触发紧急中止；纯本地计算只按时长判断，不按 CPU 占用或步数扣卡死。\n")
             append("- 不确定有哪些工具时可用 code_search 留空 query 按分组列出；不要臆造工具名或参数。")
         }
     }

@@ -13,6 +13,7 @@ import org.mozilla.javascript.ScriptableObject
 import org.mozilla.javascript.Undefined
 import org.mozilla.javascript.WrapFactory
 import org.mozilla.javascript.Wrapper
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** 一次 Code Mode 脚本执行的结果 */
 data class CodeExecutionResult(
@@ -20,6 +21,9 @@ data class CodeExecutionResult(
     val isError: Boolean = false,
     val toolCalls: Int = 0,
     val elapsedMs: Long = 0L,
+    val state: CodeExecutionState = CodeExecutionState.COMPLETED,
+    val evidence: CodeEvidencePack? = null,
+    val warnings: List<String> = emptyList(),
 )
 
 /**
@@ -29,42 +33,48 @@ data class CodeExecutionResult(
  * 或 `tools.call(名称, 参数对象)` 回到宿主调用注册表里的工具：
  * - 不暴露任何 Java 类与宿主对象，删除了 Packages / java / importPackage 等全局入口；
  * - 没有 require / import / fetch / XMLHttpRequest / 文件系统 API，网络只能走宿主工具；
- * - 禁用增强 Java 访问与对象包装，工具调用失败以 JS Error 抛回脚本，可用 try/catch；
- * - 用解释模式配合指令观察器限制步数、超时、调用次数、代码长度、栈深与输出长度。
+ * - 工具调用失败以 JS Error 抛回脚本，可用 try/catch；
+ * - 看门狗只做停滞与长计算采样，不设日常步数、调用次数或时长配额；
+ *   仅内存即将崩溃、递归爆栈或外部取消时才紧急中止。
  *
- * 沙箱只负责语言层面的隔离与资源限制，工具审批与路径校验仍由宿主 Broker 在每次调用时执行。
+ * 沙箱只负责语言层面的隔离与进展采样，工具审批与路径校验仍由宿主 Broker 在每次调用时执行。
  */
 class CodeModeSandbox(
-    private val maxCodeChars: Int = 12_000,
-    private val maxInstructions: Int = 2_000_000,
-    private val maxToolCalls: Int = 24,
-    private val maxOutputChars: Int = 12_000,
-    private val timeoutMs: Long = 30_000L,
+    private val stallMs: Long = 18_000L,
+    private val longComputeMs: Long = 60_000L,
+    private val graceMs: Long = 5_000L,
+    private val outputCap: Int = 12_000,
+    private val maxStackDepth: Int = 128,
 ) {
 
     fun execute(
         code: String,
         registry: CodeModeRegistry,
+        tracker: CodeProgressTracker = CodeProgressTracker(stallMs, longComputeMs, graceMs),
+        ledger: CodeStageLedger? = null,
         invoke: (String, JSONObject) -> ToolOutcome,
     ): CodeExecutionResult {
         val started = System.currentTimeMillis()
-        fun fail(message: String, calls: Int = 0) = CodeExecutionResult(
-            output = message,
-            isError = true,
-            toolCalls = calls,
-            elapsedMs = System.currentTimeMillis() - started,
-        )
+        val warnings = CodeModePolicy.staticHints(code)
+
+        fun fail(message: String, calls: Int = 0, state: CodeExecutionState = CodeExecutionState.FAILED) =
+            CodeExecutionResult(
+                output = message,
+                isError = true,
+                toolCalls = calls,
+                elapsedMs = System.currentTimeMillis() - started,
+                state = state,
+                warnings = warnings,
+            )
 
         val normalized = normalizeCodeModeScript(code)
         if (normalized.isBlank()) {
             return fail("脚本为空：请在 code 参数里提供要执行的同步 JavaScript 代码。")
         }
-        if (normalized.length > maxCodeChars) {
-            return fail("脚本过长（" + normalized.length + " 字符，上限 " + maxCodeChars + " 字符）：请精简逻辑或拆成多次 code_execute。")
-        }
 
-        val guard = SandboxGuard(started + timeoutMs, maxInstructions, timeoutMs)
+        val guard = SandboxGuard(tracker)
         SandboxContextFactory.setGuard(guard)
+        val watchdog = startWatchdog(guard, tracker)
         val cx = SandboxContextFactory.enterContext()
         var toolCalls = 0
         try {
@@ -102,6 +112,19 @@ class CodeModeSandbox(
                 throw JavaScriptException(err, "codemode.js", 0)
             }
 
+            fun runTool(name: String, rawArgs: JSONObject): ToolOutcome {
+                val replay = ledger?.replay(name, rawArgs)
+                if (replay != null) return replay
+                val outcome = try {
+                    invoke(name, rawArgs)
+                } catch (error: Throwable) {
+                    ToolOutcome("工具 " + name + " 调用异常：" + (error.message ?: "未知原因"), true)
+                }
+                ledger?.recordEntry(name, rawArgs, outcome, CodeModePolicy.isStateChange(name))
+                tracker.recordCall(name, rawArgs, outcome, CodeModePolicy.isStateChange(name))
+                return outcome
+            }
+
             val nativeInvoke = object : BaseFunction() {
                 override fun call(
                     cx: Context,
@@ -115,14 +138,6 @@ class CodeModeSandbox(
                         throwScriptError(cx, scope, "没有名为 " + name + " 的工具；请先在宿主侧用 code_search 查找，并用 code_describe 查看参数。")
                     }
                     toolCalls++
-                    if (toolCalls > maxToolCalls) {
-                        throwScriptError(
-                            cx,
-                            scope,
-                            "本次脚本最多允许调用 " + maxToolCalls + " 次工具，已停止；请把批量任务拆成多次 code_execute，每次只做一小部分。",
-                        )
-                    }
-                    guard.touch()
                     val rawArgs = Context.toString(args?.getOrNull(1)).ifBlank { "{}" }
                     val parsed = try {
                         JSONObject(rawArgs)
@@ -133,11 +148,7 @@ class CodeModeSandbox(
                         scope,
                         "工具 " + name + " 的参数必须是一个对象，例如 tools." + name + "({...})。",
                     )
-                    val outcome = try {
-                        invoke(name, parsed)
-                    } catch (error: Throwable) {
-                        ToolOutcome("工具 " + name + " 调用异常：" + (error.message ?: "未知原因"), true)
-                    }
+                    val outcome = runTool(name, parsed)
                     if (outcome.isError) {
                         throwScriptError(cx, scope, outcome.output.ifBlank { "工具 " + name + " 执行失败" })
                     }
@@ -179,8 +190,9 @@ class CodeModeSandbox(
             val consoleBuilder = StringBuilder()
             var consoleTruncated = false
             fun appendConsole(text: String) {
+                tracker.recordOutput(text)
                 if (consoleTruncated) return
-                val cap = maxOutputChars * 2
+                val cap = outputCap * 2
                 if (consoleBuilder.length + text.length > cap) {
                     val room = (cap - consoleBuilder.length).coerceAtLeast(0)
                     if (room > 0) consoleBuilder.append(text.take(room))
@@ -235,26 +247,76 @@ class CodeModeSandbox(
                     false,
                     toolCalls,
                     elapsed,
+                    warnings = warnings,
                 )
             }
-            val limited = if (combined.length > maxOutputChars) {
-                combined.take(maxOutputChars) +
-                    "\n…（脚本输出已截断，原长 " + combined.length + " 字符，仅显示前 " + maxOutputChars +
+            val limited = if (combined.length > outputCap) {
+                combined.take(outputCap) +
+                    "\n…（脚本输出已截断展示，原长 " + combined.length + " 字符，仅显示前 " + outputCap +
                     " 字符；请在脚本里只打印或返回需要的摘要）"
             } else {
                 combined
             }
-            return CodeExecutionResult(limited, false, toolCalls, elapsed)
+            return CodeExecutionResult(limited, false, toolCalls, elapsed, warnings = warnings)
+        } catch (suspended: CodeSuspended) {
+            val reason = suspended.reason
+            val message = when (reason) {
+                CodeProgressReason.STALL -> "脚本长时间没有有效进展，已挂起等待决策。"
+                CodeProgressReason.LONG_COMPUTE -> "脚本在做长时间本地计算，已挂起等待决策。"
+                CodeProgressReason.ABORTED -> "脚本执行已取消。"
+                CodeProgressReason.RESOURCE_CRASH -> "内存或栈空间不足，已紧急中止。"
+            }
+            val evidence = tracker.evidence(reason, code, message)
+            val state = when (reason) {
+                CodeProgressReason.ABORTED -> CodeExecutionState.ABORTED
+                CodeProgressReason.RESOURCE_CRASH -> CodeExecutionState.RESOURCE_CRASH
+                else -> CodeExecutionState.SUSPENDED
+            }
+            return CodeExecutionResult(
+                output = message,
+                isError = state != CodeExecutionState.SUSPENDED,
+                toolCalls = toolCalls,
+                elapsedMs = System.currentTimeMillis() - started,
+                state = state,
+                evidence = evidence,
+                warnings = warnings,
+            )
+        } catch (error: StackOverflowError) {
+            tracker.recordCall("__emergency_stack__", JSONObject(), ToolOutcome("递归爆栈", true), false)
+            val evidence = tracker.evidence(CodeProgressReason.RESOURCE_CRASH, code, "递归栈深度超限，已紧急中止。")
+            return fail("递归栈深度超限，已紧急中止；请缩小递归规模或改为迭代。", toolCalls, CodeExecutionState.RESOURCE_CRASH)
+                .copy(evidence = evidence)
+        } catch (error: OutOfMemoryError) {
+            val evidence = tracker.evidence(CodeProgressReason.RESOURCE_CRASH, code, "内存不足，已紧急中止。")
+            return fail("内存不足，已紧急中止；请缩小处理范围或拆分脚本。", toolCalls, CodeExecutionState.RESOURCE_CRASH)
+                .copy(evidence = evidence)
         } catch (error: Throwable) {
             return fail(formatFailure(error), toolCalls)
         } finally {
+            watchdog.stop()
             SandboxContextFactory.setGuard(null)
             Context.exit()
         }
     }
 
+    private fun startWatchdog(guard: SandboxGuard, tracker: CodeProgressTracker): Watchdog {
+        val stopped = AtomicBoolean(false)
+        val thread = Thread {
+            while (!stopped.get()) {
+                runCatching {
+                    tracker.reasonAt()?.let { guard.suspendedReason = it }
+                }
+                Thread.sleep(WATCHDOG_INTERVAL_MS)
+            }
+        }.apply {
+            isDaemon = true
+            name = "code-mode-watchdog"
+        }
+        thread.start()
+        return Watchdog(stopped, thread)
+    }
+
     private fun formatFailure(error: Throwable): String {
-        if (error is SandboxAbort) return error.message ?: "脚本执行被中止"
         if (error is JavaScriptException) {
             val message = runCatching { Context.toString(error.value) }.getOrNull().orEmpty()
                 .ifBlank { error.message.orEmpty() }
@@ -277,20 +339,19 @@ class CodeModeSandbox(
         ).forEach { name -> ScriptableObject.deleteProperty(scope, name) }
     }
 
-    private class SandboxGuard(
-        val deadlineMs: Long,
-        val maxInstructions: Int,
-        val timeoutMs: Long,
-    ) {
-        var instructions: Int = 0
-        fun touch() {
-            if (System.currentTimeMillis() > deadlineMs) {
-                throw SandboxAbort("脚本执行超时（超过 " + (timeoutMs / 1000).coerceAtLeast(1) + " 秒），请缩小处理范围或拆分脚本。")
-            }
-        }
+    private class SandboxGuard(val tracker: CodeProgressTracker) {
+        @Volatile var suspendedReason: CodeProgressReason? = null
     }
 
-    private class SandboxAbort(message: String) : RuntimeException(message)
+    private class Watchdog(
+        private val stopped: AtomicBoolean,
+        private val thread: Thread,
+    ) {
+        fun stop() {
+            stopped.set(true)
+            runCatching { thread.join(500) }
+        }
+    }
 
     private object SandboxContextFactory : ContextFactory() {
         private val guards = ThreadLocal<SandboxGuard?>()
@@ -312,22 +373,15 @@ class CodeModeSandbox(
 
         override fun observeInstructionCount(cx: Context, instructionCount: Int) {
             val guard = guards.get() ?: return
-            guard.instructions += instructionCount
-            if (guard.instructions > guard.maxInstructions) {
-                throw SandboxAbort(
-                    "脚本执行指令数超过上限（" + guard.maxInstructions + " 步），可能存在死循环；请简化脚本或拆分执行。",
-                )
-            }
-            if (System.currentTimeMillis() > guard.deadlineMs) {
-                throw SandboxAbort(
-                    "脚本执行超时（超过 " + (guard.timeoutMs / 1000).coerceAtLeast(1) + " 秒），请缩小处理范围或拆分脚本。",
-                )
-            }
             if (Thread.currentThread().isInterrupted) {
-                throw SandboxAbort("脚本执行已取消。")
+                throw CodeSuspended(CodeProgressReason.ABORTED)
             }
+            val reason = guard.suspendedReason ?: guard.tracker.reasonAt() ?: return
+            throw CodeSuspended(reason)
         }
     }
+
+    private class CodeSuspended(val reason: CodeProgressReason) : RuntimeException(reason.label)
 
     /** 不允许脚本拿到任何 Java 对象引用；基本类型与 JS 原生对象保持原样 */
     private object SafeWrapFactory : WrapFactory() {
@@ -340,6 +394,10 @@ class CodeModeSandbox(
                 else -> null
             }
         }
+    }
+
+    private companion object {
+        const val WATCHDOG_INTERVAL_MS = 200L
     }
 }
 

@@ -137,11 +137,11 @@ object CodeModeTools {
                 "所有具体工具都不再直接暴露：先 code_search 找到工具、code_describe 看参数，再在脚本里用 tools.<工具名>({参数对象}) 调用。" +
                 "规则：\n" +
                 "1. tools.<工具名>({...}) 同步返回工具的输出字符串；工具失败会抛出 JS Error（错误文本就是原因），可用 try/catch 捕获后继续或改变参数。" +
-                "2. 也可以用 tools.call(\"工具名\", {...})；用 console.log/info/warn/error 打印，或用 return 返回结果，两者都会回传给模型（合计约 12000 字符）。" +
+                "2. 也可以用 tools.call(\"工具名\", {...})；用 console.log/info/warn/error 打印，或用 return 返回结果，展示时输出过长会截断，但不会因为输出截断中止执行。" +
                 "3. 沙箱是同步 JavaScript（ES5/ES6 子集），不支持 async/await、Promise、import/require、fetch、XMLHttpRequest、Node API，也不能直接访问文件系统或网络；文件与网络操作只能通过 tools.* 调宿主工具。" +
                 "4. 适合把多步操作写进一个脚本：循环、条件、JSON.parse/stringify、数组筛选与汇总；只打印或返回关键字段，不要把大段原始数据带回来。" +
                 "5. 每次工具调用都回到宿主执行，原有的路径限制、结果裁剪和循环保护照常生效；高风险工具每次调用都会逐次弹出用户审批，包在脚本里也不能绕过；用户拒绝时该调用抛错。" +
-                "6. 限制：脚本最长 12000 字符，单次最多 24 次工具调用，执行超时约 30 秒，约 200 万步指令，输出最长约 12000 字符；超限会报错，请精简或拆分脚本。\n" +
+                "6. 不设日常步数、调用次数或时长配额；长时间无进展或纯本地计算过久会挂起并附证据，可继续、中止或交模型改写；挂起 3 分钟未操作自动交回模型。多步骤脚本可传 stage 标识做阶段续跑，已完成调用不会重复执行。\n" +
                 "示例：\n" +
                 "var out = tools.read_file({path: \"README.md\", offset: 1, limit: 40});\n" +
                 "var lines = out.split(\"\\n\").filter(function (line) { return line.trim().length > 0; });\n" +
@@ -161,6 +161,11 @@ object CodeModeTools {
                             "label",
                             JSONObject().put("type", "string")
                                 .put("description", "可选，一句话说明这段脚本要做什么，用于操作卡片展示"),
+                        )
+                        .put(
+                            "stage",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，阶段标识；同一阶段续跑时跳过已落账的工具调用"),
                         ),
                 )
                 .put("required", JSONArray().put("code")),
