@@ -367,15 +367,18 @@ class PortalClient(
      * 门户线路域名白名单内的地址，其余一律按失败返回，防止被篡改的
      * 页面把客户端引去任意站点。
      */
-    suspend fun subscriptionYaml(url: String): String? = withContext(Dispatchers.IO) {
+    suspend fun subscriptionYaml(url: String): SubscriptionOutcome = withContext(Dispatchers.IO) {
         val parsed = url.toHttpUrlOrNull()
         if (parsed == null || !isAllowedSubscriptionUrl(url)) {
             // 订阅地址带凭据参数，只记 scheme/host，不落完整 URL
-            RioluLogger.w(
-                "Portal",
-                "订阅地址校验未通过，已拒绝：scheme=${parsed?.scheme ?: "?"} host=${parsed?.host ?: "?"}",
+            val failure = SubscriptionFailure(
+                SubscriptionIssue.HostBlocked,
+                "订阅域名未在放行范围内",
+                scheme = parsed?.scheme,
+                host = parsed?.host,
             )
-            return@withContext null
+            RioluLogger.w("Portal", "订阅地址校验未通过，已拒绝：${failure.diagnosticSummary()}")
+            return@withContext SubscriptionOutcome.Failed(failure)
         }
         val request = Request.Builder()
             .url(parsed)
@@ -385,18 +388,54 @@ class PortalClient(
         try {
             val result = execute(request)
             if (result.code != 200) {
-                RioluLogger.w("Portal", "拉取订阅失败：HTTP ${result.code}")
-                return@withContext null
+                val failure = SubscriptionFailure(
+                    SubscriptionIssue.HttpError,
+                    "订阅接口返回 HTTP ${result.code}",
+                    httpCode = result.code,
+                    scheme = parsed.scheme,
+                    host = parsed.host,
+                )
+                RioluLogger.w("Portal", "拉取订阅失败：${failure.diagnosticSummary()}")
+                return@withContext SubscriptionOutcome.Failed(failure)
             }
             if (result.body.isBlank()) {
-                RioluLogger.w("Portal", "拉取订阅失败：返回内容为空")
-                return@withContext null
+                val failure = SubscriptionFailure(
+                    SubscriptionIssue.EmptyBody,
+                    "订阅内容为空",
+                    scheme = parsed.scheme,
+                    host = parsed.host,
+                )
+                RioluLogger.w("Portal", "拉取订阅失败：${failure.diagnosticSummary()}")
+                return@withContext SubscriptionOutcome.Failed(failure)
             }
-            result.body
+            if (isSubscriptionChallengePage(result.body)) {
+                val failure = SubscriptionFailure(
+                    SubscriptionIssue.EmptyBody,
+                    "订阅内容为空或被挑战页拦截",
+                    scheme = parsed.scheme,
+                    host = parsed.host,
+                )
+                RioluLogger.w("Portal", "拉取订阅失败：${failure.diagnosticSummary()}")
+                return@withContext SubscriptionOutcome.Failed(failure)
+            }
+            SubscriptionOutcome.Success(result.body)
         } catch (error: IOException) {
-            RioluLogger.w("Portal", "拉取订阅失败：${error.message}")
-            null
+            val failure = SubscriptionFailure(
+                SubscriptionIssue.Network,
+                "网络异常，请检查网络后重试",
+                scheme = parsed.scheme,
+                host = parsed.host,
+            )
+            RioluLogger.w("Portal", "拉取订阅网络异常：${failure.diagnosticSummary()}")
+            SubscriptionOutcome.Failed(failure)
         }
+    }
+
+    private fun isSubscriptionChallengePage(body: String): Boolean {
+        val lower = body.trimStart().lowercase()
+        return lower.startsWith("<html") ||
+            lower.startsWith("<!doctype html") ||
+            lower.contains("please change client")
     }
 
     fun logout() {

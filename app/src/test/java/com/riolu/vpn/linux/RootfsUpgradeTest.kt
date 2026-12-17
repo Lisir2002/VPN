@@ -140,6 +140,42 @@ class RootfsUpgradeTest {
     }
 
     @Test
+    fun 宿主rootfs补齐运行时用户条目且幂等() {
+        val base = tempDir("user")
+        try {
+            val rootfs = File(base, "rootfs")
+            val uid = 10447
+            assertTrue(ContainerProvision.ensureContainerUser(rootfs, uid))
+            assertTrue(ContainerProvision.hasContainerUser(rootfs, uid))
+            val passwd = File(rootfs, "etc/passwd")
+            val group = File(rootfs, "etc/group")
+            assertEquals(1, passwd.readLines().count { it.startsWith("riolu:x:$uid:") })
+            assertEquals(1, group.readLines().count { it.startsWith("riolu:x:$uid:") })
+
+            assertTrue(ContainerProvision.ensureContainerUser(rootfs, uid))
+            assertEquals(1, passwd.readLines().count { it.startsWith("riolu:x:$uid:") })
+            assertEquals(1, group.readLines().count { it.startsWith("riolu:x:$uid:") })
+            assertTrue(File(rootfs, "var/lib/riolu/pgdata").isDirectory)
+        } finally {
+            base.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun 容器准备脚本补齐用户归属与目录权限() {
+        val uid = 10447
+        val setup = ContainerProvision.userSetupScript(uid)
+        assertTrue(setup.contains("grep -q \":x:$uid:\" /etc/passwd"))
+        assertTrue(setup.contains("grep -q \":x:$uid:\" /etc/group"))
+        assertTrue(setup.contains("chown -R $uid:$uid /var/lib/riolu"))
+        assertTrue(setup.contains("chmod 700 \"/var/lib/riolu/pgdata\""))
+
+        val packageScript = ContainerProvision.packageScript(uid)
+        assertTrue(packageScript.contains(setup))
+        assertTrue(packageScript.contains("postgresql19"))
+    }
+
+    @Test
     fun 内置组件缺失时给出具体文件() {
         val base = tempDir("components")
         try {

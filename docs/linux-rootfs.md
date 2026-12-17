@@ -53,7 +53,7 @@ bash scripts/rootfs/build-rootfs.sh --version 1.0.0 --arch x86_64 --from-dir /pa
 
 ## 预置、升级与数据保护
 
-- 首次安装：下载校验后解包到暂存目录，检查内置 PostgreSQL 与 pgvector 文件；组件齐全时只在本机执行 `initdb`、配置、启动、建库建表与 schema 迁移，不默认调用 `apk add`。
+- 首次安装：下载校验后解包到暂存目录，检查内置 PostgreSQL 与 pgvector 文件；预置前先在 rootfs 的 `passwd`/`group` 补齐运行 uid，准备 `/var/lib/riolu` 与 PGDATA 目录权限；组件齐全时只在本机执行 `initdb`、配置、启动、建库建表与 schema 迁移，不默认调用 `apk add`。
 - 旧环境包：缺少内置组件时保留镜像与官方源安装兜底；仍失败时把退出码、超时标记、缺失组件、软件源与 `apk.log` / `initdb.log` / `postgres.log` 尾部写入错误详情，不会出现空白报错。
 - 升级 rootfs：替换前校验旧 PGDATA 主版本，把 `/var/lib/riolu`（含 `pgdata` 与记忆数据）复制进新 rootfs 暂存目录并逐文件校验路径、类型、体积与 SHA-256；旧环境目录暂存用于回滚。
 - 幂等与回滚：初始化或迁移失败时删除新环境并恢复旧环境与旧预置标记；成功后才清理备份。数据库已运行时跳过启动，升级后 `.runtime` 与清单版本不一致会重新执行幂等迁移。
