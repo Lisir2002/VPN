@@ -1,6 +1,7 @@
 package com.riolu.vpn.linux
 
 import android.content.Context
+import com.riolu.vpn.core.model.WorkspaceDefaults
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.vpn.DownloadMirrors
 import kotlinx.coroutines.CancellationException
@@ -111,8 +112,45 @@ class LinuxEnvStore(private val context: Context) {
     val envDir: File = File(context.filesDir, "env")
     val rootfsDir: File = File(envDir, "rootfs")
     val workDir: File = File(envDir, "work")
+    val workspacesDir: File = File(envDir, "workspaces")
     val libDir: File = File(envDir, "lib")
     val tmpDir: File = File(envDir, "tmp")
+
+    /** 某个项目工作区在容器 /root 下挂载的宿主目录；默认工作区沿用旧的 work 目录 */
+    fun workspaceRoot(workspaceId: String): File =
+        if (workspaceId == WorkspaceDefaults.DEFAULT_ID) workDir
+        else File(File(workspacesDir, safeWorkspaceId(workspaceId)), "root")
+
+    /** 某个项目工作区的容器 /tmp 绑定目录，避免临时文件跨项目可见 */
+    fun workspaceTmp(workspaceId: String): File =
+        if (workspaceId == WorkspaceDefaults.DEFAULT_ID) tmpDir
+        else File(File(workspacesDir, safeWorkspaceId(workspaceId)), "tmp")
+
+    private fun safeWorkspaceId(id: String): String =
+        id.trim().takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,64}")) }
+            ?: id.trim().filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(64).ifEmpty { "workspace" }
+
+    /** 准备工作区目录与权限：新建的工作区首次执行命令或开终端前调用 */
+    fun prepareWorkspaceDirs(workspaceId: String): Boolean = runCatching {
+        if (workspaceId != WorkspaceDefaults.DEFAULT_ID) {
+            envDir.setExecutable(true, false)
+            workspacesDir.mkdirs()
+            workspacesDir.setReadable(true, false)
+            workspacesDir.setExecutable(true, false)
+            val root = workspaceRoot(workspaceId).apply { mkdirs() }
+            val tmp = workspaceTmp(workspaceId).apply { mkdirs() }
+            root.setReadable(true, false)
+            root.setWritable(true, false)
+            root.setExecutable(true, false)
+            tmp.setReadable(true, false)
+            tmp.setWritable(true, false)
+            tmp.setExecutable(true, false)
+        }
+        true
+    }.getOrElse {
+        RioluLogger.e(TAG, "工作区目录准备失败", it)
+        false
+    }
 
     /** 容器 /etc/resolv.conf 绑定的 DNS 配置，由 LinuxEnv 按当前网络生成 */
     val resolvConfFile: File = File(envDir, "resolv.conf")
@@ -185,10 +223,13 @@ class LinuxEnvStore(private val context: Context) {
         envDir.mkdirs()
         rootfsDir.mkdirs()
         workDir.mkdirs()
+        workspacesDir.mkdirs()
         libDir.mkdirs()
         tmpDir.mkdirs()
         envDir.setReadable(true, false)
         envDir.setExecutable(true, false)
+        workspacesDir.setReadable(true, false)
+        workspacesDir.setExecutable(true, false)
         rootfsDir.setReadable(true, false)
         rootfsDir.setExecutable(true, false)
         workDir.setReadable(true, false)

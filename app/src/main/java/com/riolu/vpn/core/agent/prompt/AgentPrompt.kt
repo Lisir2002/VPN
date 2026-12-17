@@ -47,6 +47,7 @@ data class AgentPromptContext(
     val timeZone: TimeZone = TimeZone.getDefault(),
     val model: String = "",
     val workspacePath: String = "/root",
+    val workspaceName: String = "",
     val toolNames: Set<String> = emptySet(),
     val userInstructions: String = "",
     val workspaceInstructions: String = "",

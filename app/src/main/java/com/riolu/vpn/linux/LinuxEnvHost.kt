@@ -1,6 +1,7 @@
 package com.riolu.vpn.linux
 
 import android.content.Context
+import com.riolu.vpn.core.model.WorkspaceDefaults
 import java.io.File
 
 /**
@@ -27,10 +28,11 @@ internal class LinuxEnvHost(private val context: Context, private val store: Lin
         command: List<String>,
         bindProc: Boolean = true,
         fakeRoot: Boolean = true,
+        workspaceId: String = WorkspaceDefaults.DEFAULT_ID,
     ): Pair<List<String>, Map<String, String>> {
         val proot = File(nativeDir, "libproot.so").absolutePath
-        val workDir = store.workDir.absolutePath
-        val tmpDir = store.tmpDir.absolutePath
+        val workDir = store.workspaceRoot(workspaceId).absolutePath
+        val tmpDir = store.workspaceTmp(workspaceId).absolutePath
         val argv = buildList {
             add(proot)
             add("--rootfs=" + store.rootfsDir.absolutePath)

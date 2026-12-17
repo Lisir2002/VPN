@@ -31,7 +31,10 @@ import com.riolu.vpn.core.agent.UrlGuard
 import com.riolu.vpn.core.agent.WebSearchHit
 import com.riolu.vpn.core.agent.WebSearchParser
 import com.riolu.vpn.linux.ContainerProvision
+import com.riolu.vpn.log.RioluLogger
+import com.riolu.vpn.core.model.WorkspaceDefaults
 import com.riolu.vpn.linux.LinuxEnv
+import com.riolu.vpn.linux.WorkspaceContext
 import com.riolu.vpn.linux.LinuxEvent
 import com.riolu.vpn.linux.LinuxSession
 import com.riolu.vpn.core.agent.WebPageExtractor
@@ -43,6 +46,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -1119,6 +1123,8 @@ class AgentToolHost(
             )
         }
         val count = limit.coerceIn(1, 20)
+        val workspaceId = currentWorkspaceId()
+        val wsLit = sqlLiteral(workspaceId)
         val sql: String
         var tupleOnly = true
         var storedKind = "fact"
@@ -1134,7 +1140,7 @@ class AgentToolHost(
                 val vec = MemoryVector.literal(text)
                 val hash = MemoryRanking.contentHash(text)
                 val imp = String.format(Locale.US, "%.3f", storedImportance)
-                sql = buildStoreSql(text, storedKind, storedImportance)
+                sql = buildStoreSql(text, storedKind, storedImportance, workspaceId)
             }
 
             "search" -> {
@@ -1143,7 +1149,8 @@ class AgentToolHost(
                 val kindFilter = MemoryRanking.normalizeKindFilter(kind)
                 val candidateLimit = (count * 6).coerceIn(20, 80)
                 val vec = MemoryVector.literal(text)
-                val where = if (kindFilter.isEmpty()) "active" else "active AND kind = '$kindFilter'"
+                val where = "active AND workspace_id = $wsLit" +
+                    if (kindFilter.isEmpty()) "" else " AND kind = '$kindFilter'"
                 sql = "SELECT id, round((1 - (embedding <=> '$vec'::vector))::numeric, 4), kind, " +
                     "round(importance::numeric, 2), round((extract(epoch from created_at) * 1000)::numeric)::bigint, " +
                     "access_count, replace(replace(replace(content, E'\\t', ' '), chr(10), ' '), chr(13), ' ') " +
@@ -1153,17 +1160,18 @@ class AgentToolHost(
             "recent" -> {
                 sql = "SELECT id, round(extract(epoch from created_at))::bigint, kind, round(importance::numeric, 2), " +
                     "replace(replace(replace(content, E'\\t', ' '), chr(10), ' '), chr(13), ' ') " +
-                    "FROM riolu_memories WHERE active ORDER BY id DESC LIMIT $count;"
+                    "FROM riolu_memories WHERE active AND workspace_id = $wsLit ORDER BY id DESC LIMIT $count;"
             }
 
             "delete" -> {
                 if (id <= 0L) return ToolOutcome("delete 需要提供有效的记忆编号 id", true)
-                sql = "DELETE FROM riolu_memories WHERE id = " + id + " RETURNING id;"
+                sql = "DELETE FROM riolu_memories WHERE id = " + id + " AND workspace_id = $wsLit RETURNING id;"
             }
 
             "status" -> {
                 sql = "SELECT count(*), count(*) FILTER (WHERE active), " +
-                    "COALESCE(to_char(max(updated_at), 'YYYY-MM-DD'), '-') FROM riolu_memories;"
+                    "COALESCE(to_char(max(updated_at), 'YYYY-MM-DD'), '-') FROM riolu_memories " +
+                    "WHERE workspace_id = $wsLit;"
                 tupleOnly = true
             }
 
@@ -1261,12 +1269,13 @@ class AgentToolHost(
                 true,
             )
         }
+        val workspaceId = currentWorkspaceId()
         val statements = drafts.take(20).mapNotNull { draft ->
             val text = MemoryRanking.normalizeContent(draft.content)
             if (text.isEmpty() || text.length > 4000) return@mapNotNull null
             val kind = MemoryRanking.normalizeKind(draft.kind, text)
             val importance = draft.importance.coerceIn(0.1, 1.0)
-            buildStoreSql(text, kind, importance)
+            buildStoreSql(text, kind, importance, workspaceId)
         }
         if (statements.isEmpty()) return ToolOutcome("没有需要写入的有效记忆。", true)
         val batchSql = statements.joinToString("\n")
@@ -1283,9 +1292,28 @@ class AgentToolHost(
         return ToolOutcome("自动记忆写入完成：新增 $inserted 条，合并强化 $merged 条。")
     }
 
+    /** 当前协程绑定的工作区；没有绑定时归入默认工作区 */
+    private suspend fun currentWorkspaceId(): String =
+        currentCoroutineContext()[WorkspaceContext]?.workspaceId?.takeIf { it.isNotBlank() }
+            ?: WorkspaceDefaults.DEFAULT_ID
+
+    /** 删除某个工作区在记忆库里的全部条目，工作区被删除时清理，不影响其他工作区 */
+    suspend fun purgeWorkspaceMemories(workspaceId: String) {
+        if (workspaceId.isBlank() || workspaceId == WorkspaceDefaults.DEFAULT_ID) return
+        if (!linux.isReady() || !linux.isProvisioned()) return
+        val sql = "DELETE FROM riolu_memories WHERE workspace_id = " + sqlLiteral(workspaceId) + ";"
+        val result = memoryDbMutex.withLock {
+            linux.runUnprivileged(ContainerProvision.queryScript(sql, true), 60_000L)
+        }
+        if (result.exitCode != 0) {
+            RioluLogger.w("AgentToolHost", "清理工作区记忆失败：${result.output.take(300)}")
+        }
+    }
+
     /** 单条记忆写入 SQL：同指纹或高相似度记忆合并强化，否则插入新记录 */
-    private fun buildStoreSql(text: String, kind: String, importance: Double): String {
+    private fun buildStoreSql(text: String, kind: String, importance: Double, workspaceId: String): String {
         val lit = sqlLiteral(text)
+        val wsLit = sqlLiteral(workspaceId)
         val vec = MemoryVector.literal(text)
         val hash = MemoryRanking.contentHash(text)
         val imp = String.format(Locale.US, "%.3f", importance.coerceIn(0.1, 1.0))
@@ -1293,11 +1321,11 @@ class AgentToolHost(
             WITH candidate AS (
               SELECT id, sim FROM (
                 (SELECT id, (1 - (embedding <=> '$vec'::vector))::float8 AS sim
-                   FROM riolu_memories WHERE active
+                   FROM riolu_memories WHERE active AND workspace_id = $wsLit
                   ORDER BY embedding <=> '$vec'::vector LIMIT 3)
                 UNION
                 (SELECT id, 1.0::float8 AS sim FROM riolu_memories
-                  WHERE active AND content_hash = '$hash' LIMIT 1)
+                  WHERE active AND workspace_id = $wsLit AND content_hash = '$hash' LIMIT 1)
               ) c LIMIT 4
             ),
             updated AS (
@@ -1315,8 +1343,8 @@ class AgentToolHost(
             RETURNING m.id
             ),
             inserted AS (
-              INSERT INTO riolu_memories(content, embedding, kind, importance, content_hash)
-              SELECT $lit, '$vec'::vector, '$kind', $imp, '$hash'
+              INSERT INTO riolu_memories(content, embedding, kind, importance, content_hash, workspace_id)
+              SELECT $lit, '$vec'::vector, '$kind', $imp, '$hash', $wsLit
                WHERE NOT EXISTS (SELECT 1 FROM updated)
             RETURNING id
             )

@@ -10,6 +10,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -58,6 +61,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.riolu.vpn.core.model.AgentConversation
+import com.riolu.vpn.core.model.ProjectWorkspace
+import com.riolu.vpn.core.model.WorkspaceDefaults
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.ui.components.HelpContent
 import com.riolu.vpn.ui.components.HelpSection
@@ -102,12 +107,18 @@ private const val FlingVelocity = 900f
 fun ConversationsScreen(repo: Repository) {
     val t = LocalTokens.current
     val conversations by repo.conversations.collectAsState()
+    val workspaces by repo.workspaces.collectAsState()
+    val activeWorkspaceId by repo.activeWorkspaceId.collectAsState()
     val search = rememberSearchState()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var creating by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<AgentConversation?>(null) }
     var deleting by remember { mutableStateOf<AgentConversation?>(null) }
+    var workspaceCreating by remember { mutableStateOf(false) }
+    var workspaceAction by remember { mutableStateOf<ProjectWorkspace?>(null) }
+    var workspaceRenaming by remember { mutableStateOf<ProjectWorkspace?>(null) }
+    var workspaceDeleting by remember { mutableStateOf<ProjectWorkspace?>(null) }
     var openId by rememberSaveable { mutableStateOf<String?>(null) }
     var chatId by rememberSaveable { mutableStateOf<String?>(null) }
     var dragList by remember { mutableStateOf<List<AgentConversation>?>(null) }
@@ -230,6 +241,56 @@ fun ConversationsScreen(repo: Repository) {
             ),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            item(key = "workspace_tabs") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        workspaces.forEach { ws ->
+                            val selected = ws.id == activeWorkspaceId
+                            Box(
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .widthIn(max = 180.dp)
+                                    .clip(RioluShape.pill)
+                                    .background(if (selected) t.textPrimary else t.bgFill)
+                                    .combinedClickable(
+                                        onClick = {
+                                            if (!selected) {
+                                                openId = null
+                                                dragList = null
+                                                repo.selectWorkspace(ws.id)
+                                            }
+                                        },
+                                        onLongClick = { workspaceAction = ws },
+                                    )
+                                    .padding(horizontal = 14.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = ws.name,
+                                    style = RioluType.captionLarge,
+                                    color = if (selected) t.bgBase else t.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    RioluIconButton(
+                        icon = RioluIcons.plus,
+                        contentDescription = "添加工作区",
+                        onClick = { workspaceCreating = true },
+                    )
+                }
+            }
             if (visible.isEmpty()) {
                 item(key = "empty") {
                     if (conversations.isEmpty()) {
@@ -302,6 +363,122 @@ fun ConversationsScreen(repo: Repository) {
                 val created = repo.createConversation(name)
                 creating = false
                 repo.postNotice("已新建「${created.title}」")
+            },
+        )
+    }
+
+    if (workspaceCreating) {
+        ConversationNameDialog(
+            title = "新建工作区",
+            confirmText = "创建",
+            initial = "",
+            placeholder = "工作区名称",
+            maxLength = WorkspaceDefaults.MAX_NAME_LENGTH,
+            onDismiss = { workspaceCreating = false },
+            onConfirm = { name ->
+                val created = repo.createWorkspace(name)
+                workspaceCreating = false
+                repo.postNotice("已新建工作区「${created.name}」")
+            },
+        )
+    }
+
+    workspaceRenaming?.let { target ->
+        ConversationNameDialog(
+            title = "重命名工作区",
+            confirmText = "保存",
+            initial = target.name,
+            placeholder = "工作区名称",
+            maxLength = WorkspaceDefaults.MAX_NAME_LENGTH,
+            onDismiss = { workspaceRenaming = null },
+            onConfirm = { name ->
+                repo.renameWorkspace(target.id, name)
+                workspaceRenaming = null
+            },
+        )
+    }
+
+    workspaceAction?.let { target ->
+        AlertDialog(
+            onDismissRequest = { workspaceAction = null },
+            containerColor = t.bgSurface,
+            titleContentColor = t.textPrimary,
+            textContentColor = t.textSecondary,
+            title = {
+                Text(text = target.name, style = RioluType.headline, color = t.textPrimary)
+            },
+            text = {
+                Text(
+                    text = "切换工作区标签后，文件、记忆、检查点和对话都只属于当前工作区。",
+                    style = RioluType.captionLarge,
+                    color = t.textSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !target.builtIn,
+                    onClick = {
+                        workspaceAction = null
+                        workspaceRenaming = target
+                    },
+                ) {
+                    Text(
+                        text = if (target.builtIn) "默认名称不可修改" else "重命名",
+                        color = if (target.builtIn) t.textDisabled else t.textPrimary,
+                    )
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (!target.builtIn) {
+                        TextButton(
+                            onClick = {
+                                workspaceAction = null
+                                workspaceDeleting = target
+                            },
+                        ) {
+                            Text(text = "删除", color = t.dangerColor)
+                        }
+                    }
+                    TextButton(onClick = { workspaceAction = null }) {
+                        Text(text = "取消", color = t.textSecondary)
+                    }
+                }
+            },
+        )
+    }
+
+    workspaceDeleting?.let { target ->
+        AlertDialog(
+            onDismissRequest = { workspaceDeleting = null },
+            containerColor = t.bgSurface,
+            titleContentColor = t.textPrimary,
+            textContentColor = t.textSecondary,
+            title = {
+                Text(text = "删除工作区", style = RioluType.headline, color = t.textPrimary)
+            },
+            text = {
+                Text(
+                    text = "「${target.name}」中的文件、记忆、检查点和对话都会删除，无法恢复。",
+                    style = RioluType.captionLarge,
+                    color = t.textSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        repo.deleteWorkspace(target.id)
+                        workspaceDeleting = null
+                        repo.postNotice("已删除工作区「${target.name}」")
+                    },
+                ) {
+                    Text(text = "删除", color = t.dangerColor)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { workspaceDeleting = null }) {
+                    Text(text = "取消", color = t.textSecondary)
+                }
             },
         )
     }
@@ -691,6 +868,8 @@ private fun ConversationNameDialog(
     title: String,
     confirmText: String,
     initial: String,
+    placeholder: String = "对话名称",
+    maxLength: Int = 40,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
@@ -707,8 +886,8 @@ private fun ConversationNameDialog(
         text = {
             RioluTextField(
                 value = value,
-                onValueChange = { if (it.length <= 40) value = it },
-                placeholder = "对话名称",
+                onValueChange = { if (it.length <= maxLength) value = it },
+                placeholder = placeholder,
             )
         },
         confirmButton = {

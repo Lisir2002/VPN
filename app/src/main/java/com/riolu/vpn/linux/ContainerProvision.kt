@@ -14,7 +14,7 @@ internal object ContainerProvision {
     const val PGPORT = "54329"
     const val DATABASE = "riolu_memory"
     const val MARKER = "/var/lib/riolu/.provisioned"
-    const val SCHEMA_VERSION = 2
+    const val SCHEMA_VERSION = 3
 
     fun markerFile(rootfsDir: File): File = File(rootfsDir, MARKER.removePrefix("/"))
 
@@ -73,6 +73,9 @@ ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS access_count INTEGER NOT NUL
 ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS last_accessed TIMESTAMPTZ NOT NULL DEFAULT now();
 ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE riolu_memories ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'default';
+CREATE INDEX IF NOT EXISTS riolu_memories_workspace_idx ON riolu_memories(workspace_id);
+UPDATE riolu_memories SET workspace_id = 'default' WHERE workspace_id IS NULL OR workspace_id = '';
 UPDATE riolu_memories SET content_hash = encode(sha256(convert_to(regexp_replace(lower(btrim(content, E' \t\r\n')), '\s+', ' ', 'g'), 'UTF8')), 'hex') WHERE content_hash = '';
 DROP INDEX IF EXISTS riolu_memories_embedding_idx;
 CREATE INDEX riolu_memories_embedding_idx

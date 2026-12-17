@@ -1,6 +1,7 @@
 package com.riolu.vpn.data
 
 import com.riolu.vpn.core.model.AgentConversation
+import com.riolu.vpn.core.model.WorkspaceDefaults
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -19,6 +20,7 @@ class ConversationCodecTest {
                 order = 3L,
             ),
             AgentConversation(id = "b", title = "订阅节点推荐", updatedAt = 1765700000000L, order = -2L),
+            AgentConversation(id = "c", title = "项目二", updatedAt = 1765600000000L, order = 1L, workspaceId = "ws-2"),
         )
         val encoded = ConversationCodec.encode(list)
         assertEquals(list, ConversationCodec.decode(encoded))
@@ -65,6 +67,7 @@ class ConversationCodecTest {
         assertEquals(false, list[0].pinned)
         // 没有 order 的老数据按更新时间倒序还原：order = -updatedAt
         assertEquals(-123L, list[0].order)
+        assertEquals(WorkspaceDefaults.DEFAULT_ID, list[0].workspaceId)
         assertEquals("第二条", list[1].title)
         assertEquals("内容", list[1].preview)
         assertTrue(list[1].pinned)

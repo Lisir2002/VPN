@@ -14,4 +14,5 @@ data class AgentConversation(
     val pinned: Boolean = false,
     val order: Long = 0L,
     val builtIn: Boolean = false,
+    val workspaceId: String = WorkspaceDefaults.DEFAULT_ID,
 )

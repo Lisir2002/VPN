@@ -34,6 +34,7 @@ import com.riolu.vpn.core.model.ConversationContextSummary
 import com.riolu.vpn.core.model.activeAiChat
 import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.data.Repository
+import com.riolu.vpn.linux.WorkspaceContext
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.AiChatEvent
 import kotlinx.coroutines.CancellationException
@@ -45,6 +46,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
@@ -64,6 +67,172 @@ private data class CallHistory(
     val failures: Int = 0,
 )
 
+/** 一次回答内的进度记录，用来识别更换路径或命令后仍然原地打转的调用 */
+internal class LoopState {
+    private val writtenPaths = mutableMapOf<String, String>()
+    private val writeSamples = mutableListOf<Pair<String, String>>()
+    private var probeCount = 0
+
+    fun check(call: AiToolCall, args: JSONObject): String? {
+        when (call.name) {
+            "write_file" -> {
+                if (args.optBoolean("append", false)) return null
+                val path = normalizePath(args.optString("path"))
+                val content = args.optString("content")
+                if (path.isEmpty() || content.isBlank()) return null
+                if (path in writtenPaths) {
+                    return "循环保护：文件 $path 已在本轮成功写入，不会重复覆盖。请直接进行下一步（启动服务、验证访问或回复用户）；" +
+                        "需要局部修改请用 edit_file，不要重新生成整份文件。"
+                }
+                if (content.length >= 150) {
+                    val current = bigrams(content)
+                    writeSamples.forEach { (prevPath, prevContent) ->
+                        val prev = bigrams(prevContent)
+                        if (prev.isNotEmpty() && current.isNotEmpty()) {
+                            val common = current.count { it in prev }
+                            val similarity = common.toDouble() / (current.size + prev.size - common).coerceAtLeast(1)
+                            if (similarity >= 0.45) {
+                                return "循环保护：本次写入内容与已写入的 $prevPath 高度相似（重复度约 " +
+                                    ((similarity * 100).toInt()) + "%），已保留原文件，不会重复生成。请基于已有文件继续下一步，" +
+                                    "例如启动服务并验证，不要再次写入相似页面。"
+                            }
+                        }
+                    }
+                }
+            }
+
+            "shell" -> {
+                val command = args.optString("command").trim()
+                if (isEnvironmentProbe(command)) {
+                    if (probeCount >= 2) {
+                        return "循环保护：环境探测命令已经执行过多次，结果不会变化。精简容器默认没有 python3、node、git、httpd；" +
+                            "缺少的命令直接用 apk_tool 安装，已安装的工具直接用 job 启动服务，不要继续探测。"
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    fun record(call: AiToolCall, args: JSONObject) {
+        when (call.name) {
+            "write_file" -> {
+                if (args.optBoolean("append", false)) return
+                val path = normalizePath(args.optString("path"))
+                val content = args.optString("content")
+                if (path.isEmpty() || content.isBlank()) return
+                writtenPaths[path] = content
+                if (content.length >= 150) {
+                    writeSamples += path to content
+                    if (writeSamples.size > 12) writeSamples.removeAt(0)
+                }
+            }
+
+            "shell" -> {
+                val command = args.optString("command").trim()
+                if (isEnvironmentProbe(command)) probeCount++
+            }
+        }
+    }
+
+    private fun normalizePath(raw: String): String {
+        var path = raw.trim().replace('\\', '/')
+        while (path.startsWith("./")) path = path.removePrefix("./")
+        if (path.startsWith("/root/")) path = path.removePrefix("/root/")
+        path = path.trimStart('/')
+        return path.replace(Regex("/+"), "/")
+    }
+
+    private fun isEnvironmentProbe(command: String): Boolean {
+        if (command.isEmpty()) return false
+        return Regex("^(which|type|command\\s+-v|ls\\s+/|find\\s+/)\\b").containsMatchIn(command) ||
+            command.contains(" 2>/dev/null; which ") ||
+            command.contains("; which ") ||
+            command.contains(" && which ")
+    }
+
+    private fun bigrams(text: String): Set<String> {
+        val clean = text.lowercase().replace(Regex("\\s+"), " ")
+        if (clean.length < 2) return emptySet()
+        val result = HashSet<String>(clean.length)
+        for (i in 0 until clean.length - 1) result += clean.substring(i, i + 2)
+        return result
+    }
+}
+
+/** 把本轮已完成的工具操作压成简短进度块，附在系统提示词末尾，防止模型重复已完成步骤 */
+internal fun buildProgressSummary(rounds: List<AiToolRound>): String {
+    if (rounds.isEmpty()) return ""
+    val lines = mutableListOf<String>()
+    rounds.takeLast(8).forEach { round ->
+        val results = round.results.associateBy { it.callId }
+        round.calls.forEach { call ->
+            val result = results[call.id]
+            val args = runCatching { JSONObject(call.arguments.ifBlank { "{}" }) }.getOrNull()
+            val detail = when (call.name) {
+                "write_file", "edit_file", "read_file" -> args?.optString("path").orEmpty()
+                "shell" -> args?.optString("command").orEmpty().replace(Regex("\\s+"), " ").take(80)
+                else -> args?.toString().orEmpty().take(60)
+            }
+            val status = when {
+                result == null -> "未返回"
+                result.isError -> "失败"
+                else -> "成功"
+            }
+            lines += "- " + call.name + "（" + status + "）" + if (detail.isNotBlank()) "：" + detail else ""
+        }
+    }
+    if (lines.isEmpty()) return ""
+    return "\n\n## 本轮执行进度（系统同步）\n" +
+        "以下操作已经执行过，不要再次调用相同工具重复这些步骤：\n" +
+        lines.joinToString("\n") + "\n" +
+        "请基于以上结果直接继续下一步；文件已经写好时请启动服务、验证结果或回复用户，不要重新创建相似文件。"
+}
+
+/** 把 JSON 对象字符串列表编码成 JSON 数组，保留对象结构而不是字符串数组 */
+internal fun encodeRawJsonArray(items: List<String>): String {
+    if (items.isEmpty()) return ""
+    return JSONArray().apply {
+        items.forEach { raw ->
+            runCatching { JSONObject(raw) }.getOrNull()?.let { put(it) }
+        }
+    }.toString()
+}
+
+/**
+ * 计算一轮自动压缩结果。
+ *
+ * 进行中的工具轮次保留为结构化 rounds，不折叠丢失 tool_calls、tool 结果与
+ * reasoning_content；只在超过阈值时把更早的轮次折入摘要，并始终保留最近两轮结构化往返。
+ */
+internal fun resolveContextCompression(
+    history: List<ChatMessage>,
+    rounds: List<AiToolRound>,
+    existing: ConversationContextSummary?,
+    onPlan: (ContextCompressionPlan) -> Unit = {},
+): Pair<List<ChatMessage>, List<AiToolRound>> {
+    if (rounds.isNotEmpty()) {
+        val olderRounds = rounds.dropLast(2)
+        if (olderRounds.isNotEmpty()) {
+            val olderHistory = history + ContextCompressionEngine.flattenToolRounds(olderRounds)
+            ContextCompressionEngine.plan(olderHistory, existing)?.let { plan ->
+                onPlan(plan)
+                return plan.history to rounds.takeLast(2)
+            }
+        }
+        ContextCompressionEngine.plan(history, existing)?.let { plan ->
+            onPlan(plan)
+            return plan.history to rounds.toList()
+        }
+        return ContextCompressionEngine.applySummary(history, existing) to rounds.toList()
+    }
+    ContextCompressionEngine.plan(history, existing)?.let { plan ->
+        onPlan(plan)
+        return plan.history to emptyList()
+    }
+    return ContextCompressionEngine.applySummary(history, existing) to emptyList()
+}
+
 /**
  * 聊天页 ViewModel。
  *
@@ -80,6 +249,9 @@ class ChatViewModel(
 ) : ViewModel() {
 
     private val builtIn: Boolean = repo.isBuiltInConversation(conversationId)
+
+    /** 当前对话所属项目工作区，生成与工具执行始终绑定它，不随界面切换标签而改变 */
+    private val workspaceId: String = repo.conversationWorkspaceId(conversationId)
 
     private val _uiState = MutableStateFlow(
         ChatUiState(messages = repo.conversationMessages(conversationId)),
@@ -193,7 +365,9 @@ class ChatViewModel(
             var stopped = false
             var failure: String? = null
             try {
-                runRounds(active.provider, active.model, history)
+                withContext(WorkspaceContext(workspaceId)) {
+                    runRounds(active.provider, active.model, history)
+                }
             } catch (error: CancellationException) {
                 stopped = true
             } catch (error: Throwable) {
@@ -253,9 +427,13 @@ class ChatViewModel(
         // 整个回答过程中已经发生的工具往返都要带给模型，不能只保留最后一轮
         val toolRounds = mutableListOf<AiToolRound>()
         val callHistory = mutableMapOf<String, CallHistory>()
+        val usedCallIds = mutableSetOf<String>()
+        val loopState = LoopState()
+        var listToolsExhausted = false
+        var consecutiveBlocked = 0
         val lastUserText = initialHistory.lastOrNull { it.role == ChatRole.User }?.text.orEmpty()
         val promptStarted = System.currentTimeMillis()
-        val agentPrompt = runCatching { repo.buildAgentPrompt(model, lastUserText) }.getOrElse { error ->
+        val agentPrompt = runCatching { repo.buildAgentPrompt(model, lastUserText, workspaceId) }.getOrElse { error ->
             RioluLogger.w(TOOL_LOG_TAG, "构建提示词失败，退回内置规则：" + (error.message ?: "未知原因"))
             AgentPromptBuilder().build(
                 AgentPromptContext(
@@ -283,8 +461,9 @@ class ChatViewModel(
                 // 多轮工具之后上下文可能变长，每轮开始前把工具往返也纳入自动压缩
                 val (nextHistory, remainingRounds) = autoCompressContext(history, toolRounds)
                 history = nextHistory
+                val keptRounds = remainingRounds.toList()
                 toolRounds.clear()
-                toolRounds.addAll(remainingRounds)
+                toolRounds.addAll(keptRounds)
             }
             currentSegmentId = UUID.randomUUID().toString()
             liveThinking = StringBuilder()
@@ -296,10 +475,16 @@ class ChatViewModel(
             dirty = true
 
             val calls = mutableListOf<AiToolCall>()
+            val thinkingBlocks = mutableListOf<String>()
+            val reasoningItems = LinkedHashMap<String, String>()
+            val availableSpecs = repo.agentTools.map { it.spec }.filterNot {
+                listToolsExhausted && it.name == "list_tools"
+            }
+            val progress = buildProgressSummary(toolRounds)
             val turn = AiTurn(
                 history = history,
-                tools = repo.agentTools.map { it.spec },
-                systemPrompt = agentPrompt.text,
+                tools = availableSpecs,
+                systemPrompt = if (progress.isEmpty()) agentPrompt.text else agentPrompt.text + progress,
                 rounds = toolRounds.toList(),
             )
             repo.streamAiChat(provider, model, turn).collect { event ->
@@ -320,12 +505,33 @@ class ChatViewModel(
 
                     is AiChatEvent.ToolCall -> calls += event.call
 
+                    is AiChatEvent.ReasoningItem -> {
+                        val id = runCatching { JSONObject(event.raw).optString("id") }.getOrDefault("")
+                        reasoningItems[id.ifBlank { event.raw }] = event.raw
+                    }
+
+                    is AiChatEvent.ThinkingBlock -> thinkingBlocks += event.raw
+
                     AiChatEvent.Done -> Unit
 
                     is AiChatEvent.Error -> throw IllegalStateException(event.message)
                 }
             }
 
+            if (calls.isNotEmpty()) {
+                // 保证每次工具调用 ID 在整轮回答里唯一，防止上游复用或缺失 ID 导致结果配对错乱
+                val normalized = calls.map { call ->
+                    val id = if (call.id.isBlank() || call.id in usedCallIds) {
+                        "call_" + UUID.randomUUID().toString().replace("-", "").take(16)
+                    } else {
+                        call.id
+                    }
+                    usedCallIds += id
+                    if (id == call.id) call else call.copy(id = id)
+                }
+                calls.clear()
+                calls.addAll(normalized)
+            }
             if (calls.isEmpty()) {
                 // 没有工具调用，这一轮就是最终答复
                 liveReplyKind = ChatReplyKind.Final
@@ -336,14 +542,36 @@ class ChatViewModel(
             val roundText = liveReply?.toString().orEmpty()
             val roundThinking = liveThinking?.toString().orEmpty()
             finalizeSegment()
-            val (results, nextHistory, foldedRounds) = runTools(calls, history, toolRounds, callHistory)
+            val (results, nextHistory, foldedRounds) = runTools(
+                calls, history, toolRounds, callHistory, loopState,
+            )
             history = nextHistory
             if (foldedRounds) toolRounds.clear()
+            val listToolsSucceeded = callHistory.any { (key, history) ->
+                key.startsWith("list_tools|") && history.successes > 0
+            }
+            if (listToolsSucceeded) listToolsExhausted = true
+            val allBlocked = results.isNotEmpty() && results.all { it.output.startsWith("循环保护：") }
+            consecutiveBlocked = if (allBlocked) consecutiveBlocked + 1 else 0
+            if (consecutiveBlocked >= 2) {
+                currentSegmentId = UUID.randomUUID().toString()
+                liveThinking = null
+                liveReply = StringBuilder(
+                    "模型连续两轮都在重复请求已经完成的写入或环境探测，已停止空转，避免继续消耗时间和额度。" +
+                        "前面的操作已经保留在当前工作区，请告诉我下一步要做什么，例如「继续启动服务」。",
+                )
+                liveReplyKind = ChatReplyKind.Final
+                finalizeSegment()
+                return
+            }
             toolRounds += AiToolRound(
                 text = roundText,
                 calls = calls,
                 results = results,
                 thinking = roundThinking,
+                reasoningItemJson = reasoningItems.values.lastOrNull().orEmpty(),
+                reasoningItemsJson = encodeRawJsonArray(reasoningItems.values.toList()),
+                thinkingBlocksJson = encodeRawJsonArray(thinkingBlocks),
             )
         }
     }
@@ -367,21 +595,13 @@ class ChatViewModel(
         rounds: List<AiToolRound>,
     ): Pair<List<ChatMessage>, List<AiToolRound>> {
         val existing = repo.conversationContextSummary(conversationId)
-        val combined = if (rounds.isEmpty()) {
-            history
-        } else {
-            history + ContextCompressionEngine.flattenToolRounds(rounds)
-        }
-        val plan = ContextCompressionEngine.plan(combined, existing)
-        if (plan != null) {
+        return resolveContextCompression(history, rounds, existing) { plan ->
             saveCompressionPlan(plan)
             RioluLogger.i(
                 TOOL_LOG_TAG,
                 "自动压缩上下文：${plan.compressedMessages} 条消息，估算 ${plan.beforeTokens}→${plan.afterTokens} token（${plan.triggerReason}）",
             )
-            return plan.history to emptyList()
         }
-        return ContextCompressionEngine.applySummary(history, existing) to rounds
     }
 
     private fun saveCompressionPlan(plan: ContextCompressionPlan): ConversationContextSummary {
@@ -457,6 +677,7 @@ class ChatViewModel(
         history: List<ChatMessage>,
         completedRounds: List<AiToolRound>,
         callHistory: MutableMap<String, CallHistory>,
+        loopState: LoopState,
     ): Triple<List<AiToolResult>, List<ChatMessage>, Boolean> {
         val opsId = UUID.randomUUID().toString()
         val items = calls.map { call ->
@@ -578,6 +799,17 @@ class ChatViewModel(
                 results += AiToolResult(call.id, call.name, message, false)
                 return@forEachIndexed
             }
+            val loopMessage = loopState.check(call, args)
+            if (loopMessage != null) {
+                items[index] = items[index].copy(
+                    state = ChatOpState.Done,
+                    output = loopMessage,
+                    durationMs = 0L,
+                )
+                publishOps(opsId, items)
+                results += AiToolResult(call.id, call.name, loopMessage, false)
+                return@forEachIndexed
+            }
 
             // 需要确认的工具先在时间线上挂起，等用户点头才动手
             if (tool.requiresApproval(args) && tool.spec.name !in trustedTools) {
@@ -623,6 +855,7 @@ class ChatViewModel(
             )
             publishOps(opsId, items)
             results += AiToolResult(call.id, call.name, outcome.output, outcome.isError)
+            if (!outcome.isError) loopState.record(call, args)
             val old = callHistory[signature] ?: CallHistory()
             callHistory[signature] = old.copy(
                 calls = old.calls + 1,
@@ -875,6 +1108,7 @@ class ChatViewModel(
                             userText = userText,
                             assistantText = assistantText,
                             recentContext = buildMemoryAuditContext(messages, userId),
+                            workspaceId = workspaceId,
                         )
                     }
                 }

@@ -1,6 +1,7 @@
 package com.riolu.vpn.data
 
 import com.riolu.vpn.core.model.AgentConversation
+import com.riolu.vpn.core.model.WorkspaceDefaults
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -25,6 +26,7 @@ internal object ConversationCodec {
                     put("updatedAt", item.updatedAt)
                     put("pinned", item.pinned)
                     put("order", item.order)
+                    put("workspaceId", item.workspaceId)
                 },
             )
         }
@@ -48,6 +50,7 @@ internal object ConversationCodec {
                     pinned = obj.optBoolean("pinned", false),
                     // 老版本没有 order 字段：按更新时间倒序还原成初始顺序
                     order = if (obj.has("order")) obj.optLong("order", 0L) else -updatedAt,
+                    workspaceId = obj.optString("workspaceId").trim().ifBlank { WorkspaceDefaults.DEFAULT_ID },
                 )
             }
         }.getOrDefault(emptyList())

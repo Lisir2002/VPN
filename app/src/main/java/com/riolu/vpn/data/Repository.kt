@@ -16,12 +16,14 @@ import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AuthState
 import com.riolu.vpn.core.model.FlowRecord
 import com.riolu.vpn.core.model.NodeInfo
+import com.riolu.vpn.core.model.ProjectWorkspace
 import com.riolu.vpn.core.model.Speed
 import com.riolu.vpn.core.model.TestProgress
 import com.riolu.vpn.core.model.UserSummary
 import com.riolu.vpn.core.model.VpnStatus
 import com.riolu.vpn.core.tunnel.TunnelStateHolder
 import com.riolu.vpn.linux.LinuxEnv
+import com.riolu.vpn.linux.WorkspaceContext
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.AiChatClient
 import com.riolu.vpn.net.AiChatEvent
@@ -71,6 +73,7 @@ class Repository(
     private val appUpdater: AppUpdateRepository,
     private val routing: RoutingRepository,
     private val conversation: ConversationRepository,
+    private val workspace: WorkspaceRepository,
     private val aiProvider: AiProviderRepository,
     private val coreApi: CoreApi,
 ) {
@@ -80,6 +83,45 @@ class Repository(
 
     /** 本地 Linux 环境：模型的命令在这里跑 */
     val linuxEnv: LinuxEnv = LinuxEnv(appContext)
+
+    init {
+        linuxEnv.setActiveWorkspace(workspace.activeWorkspaceId.value)
+    }
+
+    // —— 项目工作区域转发 ——
+    val workspaces = workspace.workspaces
+    val activeWorkspaceId = workspace.activeWorkspaceId
+
+    fun selectWorkspace(id: String): Boolean {
+        if (!workspace.select(id)) return false
+        linuxEnv.setActiveWorkspace(id)
+        conversation.onWorkspaceChanged()
+        return true
+    }
+
+    fun createWorkspace(name: String): ProjectWorkspace {
+        val created = workspace.create(name)
+        linuxEnv.setActiveWorkspace(created.id)
+        conversation.onWorkspaceChanged()
+        return created
+    }
+
+    fun renameWorkspace(id: String, name: String): Boolean = workspace.rename(id, name)
+
+    fun deleteWorkspace(id: String): Boolean {
+        if (!workspace.delete(id)) return false
+        conversation.deleteByWorkspace(id)
+        val active = workspace.activeWorkspaceId.value
+        linuxEnv.setActiveWorkspace(active)
+        conversation.onWorkspaceChanged()
+        val root = linuxEnv.workDir(id)
+        val projectDir = if (root.name == "root") root.parentFile else null
+        scope.launch(Dispatchers.IO) {
+            runCatching { projectDir?.deleteRecursively() }
+            runCatching { toolHost.purgeWorkspaceMemories(id) }
+        }
+        return true
+    }
 
     /** 可选搜索服务的本机配置，供搜索工具与设置页共用 */
     val searchProviders = SearchProviderStore(appContext)
@@ -252,6 +294,9 @@ class Repository(
     fun deleteConversation(id: String) = conversation.delete(id)
     fun reorderConversations(orderedIds: List<String>) = conversation.reorder(orderedIds)
     fun isBuiltInConversation(id: String): Boolean = conversation.isBuiltIn(id)
+    fun conversationWorkspaceId(id: String): String =
+        if (conversation.isBuiltIn(id)) com.riolu.vpn.core.model.WorkspaceDefaults.DEFAULT_ID
+        else conversation.workspaceIdOf(id)
 
     fun conversationMessages(id: String): List<ChatMessage> = conversation.messages(id)
     fun saveConversationMessages(id: String, messages: List<ChatMessage>) =
@@ -315,10 +360,14 @@ class Repository(
      * 并按用户本轮消息做一次有时限的长期记忆预检索；任何容器读取失败都静默跳过，
      * 不阻塞正常对话。
      */
-    suspend fun buildAgentPrompt(model: String, userText: String): AgentPrompt = withContext(Dispatchers.IO) {
+    suspend fun buildAgentPrompt(
+        model: String,
+        userText: String,
+        workspaceId: String = activeWorkspaceId.value,
+    ): AgentPrompt = withContext(Dispatchers.IO) {
         val toolNames = agentTools.map { it.spec.name }.toSet()
         val ready = linuxEnv.isReady()
-        val workDir = linuxEnv.workDir
+        val workDir = linuxEnv.workDir(workspaceId)
         // 工作区规则与任务清单直接读容器工作目录文件，不启动 proot，避免拖慢首包
         val workspaceRules = if (ready) {
             runCatching { AgentPromptFiles.readWorkspaceRules(workDir) }.getOrDefault("")
@@ -333,7 +382,9 @@ class Repository(
         val query = userText.trim()
         val memories = if (query.isNotEmpty() && toolNames.any { it == "memory" || it == "workspace" }) {
             withTimeoutOrNull(1200L) {
-                runCatching { recallMemoriesForPrompt(query) }.getOrDefault(emptyList())
+                withContext(WorkspaceContext(workspaceId)) {
+                    runCatching { recallMemoriesForPrompt(query) }.getOrDefault(emptyList())
+                }
             } ?: emptyList()
         } else {
             emptyList()
@@ -343,6 +394,7 @@ class Repository(
             timeZone = TimeZone.getDefault(),
             model = model,
             workspacePath = "/root",
+            workspaceName = workspace.nameOf(workspaceId),
             toolNames = toolNames,
             userInstructions = agentPromptStore.current(),
             workspaceInstructions = workspaceRules,
@@ -377,11 +429,14 @@ class Repository(
         userText: String,
         assistantText: String,
         recentContext: String = "",
+        workspaceId: String = activeWorkspaceId.value,
     ) {
         if (userText.isBlank() && assistantText.isBlank()) return
         scope.launch(Dispatchers.IO) {
-            memoryAuditMutex.withLock {
-                runMemoryAudit(provider, model, userText, assistantText, recentContext)
+            withContext(WorkspaceContext(workspaceId)) {
+                memoryAuditMutex.withLock {
+                    runMemoryAudit(provider, model, userText, assistantText, recentContext)
+                }
             }
         }
     }
