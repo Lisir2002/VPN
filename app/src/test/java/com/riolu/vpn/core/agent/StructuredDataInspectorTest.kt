@@ -110,10 +110,8 @@ class StructuredDataInspectorTest {
                 scratchPath = "/root/.riolu/scratch/task-1",
             ),
         )
-        assertTrue(prompt.sectionIds.contains("data-handling"))
-        assertTrue(prompt.text.contains("输出已截断"))
+        assertTrue(prompt.sectionIds.contains("context-memory"))
         assertTrue(prompt.text.contains("extract_data"))
-        assertTrue(prompt.text.contains("RENDER_DATA"))
-        assertTrue(prompt.text.contains("不要把几 MB"))
+        assertTrue(prompt.text.contains("少量内容"))
     }
 }

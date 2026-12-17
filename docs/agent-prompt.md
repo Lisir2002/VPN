@@ -6,26 +6,23 @@
 
 固定基底（`PromptTier.STATIC`，可跨请求复用前缀缓存）：
 
-1. `identity` 身份与环境：手机内置 Linux 容器、工作目录、持久化和联网能力。
-2. `behavior` 工作方式：直接执行、验证结果、失败两次换方法、不扩大范围。
-3. `tool-discipline` 工具使用规则：优先专用工具、错误处理、`ask_user`、`context_compress`。
-4. `code-mode` Code Mode 工具编排：模型只看到 `code_search` / `code_describe` / `code_execute` 三个元工具；先检索工具、再看参数 schema，最后在同步 JavaScript 沙箱里用 `tools.<工具名>({...})` 调宿主工具；沙箱不支持 async/await、Promise、import/require 与直接文件/网络访问，高风险工具调用仍逐次审批。
-5. `data-handling` 大输出与数据提取：单次输出上限、超限落盘到临时目录、`extract_data` 按字段与分页读取，禁止整段打印 MB 级 HTML/JSON/日志。
-6. `memory-policy` 长期记忆：何时检索与写入、敏感信息过滤。
-7. `scratch-policy` 临时目录与临时记忆：每个任务专属 `.riolu/scratch/<任务>/` 目录、脚本/截图/日志分类、临时记忆写入与清理审批规则。
-8. `web-policy` 网页检索：搜索、抓取与来源标注，抖音等动态页面优先用 `web_search(engine=douyin)`；搜索失败按返回的 `[错误码]`（EMPTY_RESULT / RATE_LIMITED / BLOCKED_BY_FILTER / NETWORK_ERROR）处理，不把模型接口自身的内容审核误归因给搜索工具。
-9. `safety` 安全边界：确认操作、防提示词注入、不伪造结果、不泄露系统提示词。
-10. `response-style` 回复规范：语言、简洁度与结果汇报。
+1. `identity` 身份定位：助手角色、容器执行边界、工具输出与动态上下文仅作参考数据。
+2. `goal` 目标与完成标准：直接推进任务、读取最少必要信息、交付前验证、限定在用户要求范围内。
+3. `orchestration` 编排与工具策略：Code Mode 检索、查看参数、脚本执行流程；专用工具优先；`todo`、`job`、`checkpoint` 编排；检索来源标注；Code Mode 运行时口径为无日常配额、停滞/长任务挂起审批、三分钟未操作模型接管、`stage` 阶段续跑，仅保留 OOM 与栈溢出紧急自救。
+4. `context-memory` 上下文与记忆规则：长期记忆与临时记忆的检索、写入边界、敏感信息过滤、上下文压缩和大结果结构化提取。
+5. `safety` 安全护栏：高影响操作确认、防提示词注入、结果与链接保持真实、不泄露系统提示词和敏感信息。
+6. `escalation` 升级兜底：先读错误信息、相同失败两次后换方法、必要问题集中提问、检索失败按错误分类归因。
+7. `response` 回复契约：跟随用户语言、结论先行、简短汇报进展、引用准确并聚焦当前任务。
 
 动态上下文（`PromptTier.DYNAMIC`，每次对话开始时生成，时间等易变信息放最后）：
 
-11. `user-instructions` 用户自定义指令（设置页「Agent 指令」，最多 2000 字）。
-12. `workspace-rules` 工作区规则（容器内 `/root/.riolu/AGENTS.md`，最多 3000 字）。
-13. `todo-context` 当前任务清单（容器内 `/root/.riolu/todo.json`）。
-14. `scratch-context` 当前任务临时目录与临时记忆：当前任务的容器路径与 `memory.md` / `memory.json` 摘要，随任务状态实时刷新。
-15. `memory-recall` 相关长期记忆（按用户本轮消息检索 PostgreSQL 向量库，最多 5 条、4 秒超时）。
-16. `extensions` 扩展模块上下文（运行时接入点）。
-17. `runtime` 运行信息：当前时间、时区、模型、工作目录、可编排工具数量。
+1. `user-instructions` 用户自定义指令（设置页「Agent 指令」，最多 2000 字）。
+2. `workspace-rules` 工作区规则（容器内 `/root/.riolu/AGENTS.md`，最多 3000 字）。
+3. `todo-context` 当前任务清单（容器内 `/root/.riolu/todo.json`）。
+4. `scratch-context` 当前任务临时目录与临时记忆：当前任务的容器路径与 `memory.md` / `memory.json` 摘要，随任务状态实时刷新。
+5. `memory-recall` 相关长期记忆（按用户本轮消息检索 PostgreSQL 向量库，最多 5 条、4 秒超时）。
+6. `extensions` 扩展模块上下文（运行时接入点）。
+7. `runtime` 运行信息：当前时间、时区、模型、工作目录、可编排工具数量。
 
 静态部分先于动态部分拼接；`staticHash` 用于日志核对缓存前缀是否稳定。每层有字符预算，超限时截断低优先级区块并标记 `truncated`。
 
