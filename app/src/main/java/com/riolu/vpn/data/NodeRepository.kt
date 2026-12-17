@@ -9,7 +9,12 @@ import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.PortalClient
 import com.riolu.vpn.net.PortalParser
 import com.riolu.vpn.net.SecretStore
+import com.riolu.vpn.net.SubscriptionFailure
+import com.riolu.vpn.net.SubscriptionIssue
+import com.riolu.vpn.net.SubscriptionOutcome
 import com.riolu.vpn.net.SubscriptionParser
+import com.riolu.vpn.net.dashboardSubscriptionFailure
+import com.riolu.vpn.net.diagnosticSummary
 import com.riolu.vpn.vpn.CoreApi
 import com.riolu.vpn.vpn.CoreManager
 import kotlinx.coroutines.CoroutineScope
@@ -147,56 +152,97 @@ class NodeRepository(
     }
 
     /**
-     * 从门户拉取订阅原文，最多重试一次；订阅地址解析与网络请求都收口在 data 层。
+     * 从门户拉取订阅原文；订阅地址解析、网络请求与本地配置写入都收口在 data 层。
      */
-    suspend fun fetchSubscriptionYaml(): String? = withContext(Dispatchers.IO) {
+    suspend fun fetchSubscriptionYaml(): SubscriptionOutcome = withContext(Dispatchers.IO) {
         repeat(2) {
             val dashboard = when (val r = portal.dashboardHtml()) {
                 is PortalResult.Ok -> r.value
-                else -> return@withContext null
+                is PortalResult.NetworkError, is PortalResult.Denied ->
+                    return@withContext checkNotNull(dashboardSubscriptionFailure(r))
             }
-            val url = PortalParser.subscriptionUrl(dashboard) ?: return@withContext null
-            portal.subscriptionYaml(url)?.let { yaml -> return@withContext yaml }
+            val url = PortalParser.subscriptionUrl(dashboard)
+                ?: return@withContext SubscriptionOutcome.Failed(
+                    SubscriptionIssue.ParseFailed,
+                    "订阅地址解析失败，门户页面可能已更新",
+                )
+            when (val subscription = portal.subscriptionYaml(url)) {
+                is SubscriptionOutcome.Success -> return@withContext subscription
+                is SubscriptionOutcome.Failed -> return@withContext subscription
+            }
         }
-        null
+        SubscriptionOutcome.Failed(SubscriptionIssue.Unknown, "订阅获取失败，请稍后重试")
     }
 
     /**
      * 连接前保证本地有可用订阅配置：已有配置直接复用，缺失时才拉取并交给内核侧写入。
      */
-    suspend fun ensureSubscriptionConfig(): Boolean {
-        if (CoreManager.ensureConfig(context)) return true
-        val yaml = fetchSubscriptionYaml() ?: return false
-        return CoreManager.installSubscription(context, yaml)
+    suspend fun ensureSubscriptionConfig(): SubscriptionOutcome {
+        if (CoreManager.ensureConfig(context)) return SubscriptionOutcome.Success("")
+        return when (val fetched = fetchSubscriptionYaml()) {
+            is SubscriptionOutcome.Success -> {
+                if (CoreManager.installSubscription(context, fetched.yaml)) {
+                    fetched
+                } else {
+                    val failure = SubscriptionFailure(
+                        SubscriptionIssue.LocalWriteFailed,
+                        "本地配置写入失败",
+                    )
+                    reportFailure(failure)
+                    SubscriptionOutcome.Failed(failure)
+                }
+            }
+            is SubscriptionOutcome.Failed -> {
+                reportFailure(fetched.failure)
+                fetched
+            }
+        }
     }
 
     /**
      * 重新拉取订阅并同步节点列表。
      *
      * 已建立的隧道不会被打断：新配置只对下一次连接生效，
-     * 正在用的时候更新订阅不应该让用户掉线。
+     * 正在用的时候更新订阅不应该让用户掉线；失败时保留旧节点与缓存。
      */
-    suspend fun updateSubscription(): Boolean {
-        if (busy.value) return false
+    suspend fun updateSubscription(): SubscriptionOutcome {
+        if (busy.value) {
+            return SubscriptionOutcome.Failed(
+                SubscriptionIssue.Unknown,
+                "正在同步订阅，请稍后重试",
+            )
+        }
         busy.value = true
-        return try {
-            val yaml = fetchSubscriptionYaml()
-            val pulled = yaml != null && CoreManager.installSubscription(context, yaml)
-            if (pulled) {
-                endpoints = emptyMap()
-                delays.value = emptyMap()
-                refreshSubscribedAt()
-                refreshNodes()
-                if (CoreManager.running()) {
-                    notice.value = "订阅已更新，重新连接后生效"
+        val result = try {
+            when (val fetched = fetchSubscriptionYaml()) {
+                is SubscriptionOutcome.Success -> {
+                    if (!CoreManager.installSubscription(context, fetched.yaml)) {
+                        val failure = SubscriptionFailure(
+                            SubscriptionIssue.LocalWriteFailed,
+                            "本地配置写入失败",
+                        )
+                        reportFailure(failure)
+                        SubscriptionOutcome.Failed(failure)
+                    } else {
+                        endpoints = emptyMap()
+                        delays.value = emptyMap()
+                        refreshSubscribedAt()
+                        refreshNodes()
+                        if (CoreManager.running()) {
+                            notice.value = "订阅已更新，重新连接后生效"
+                        }
+                        fetched
+                    }
                 }
-            } else {
-                report("订阅拉取失败")
+                is SubscriptionOutcome.Failed -> {
+                    reportFailure(fetched.failure)
+                    fetched
+                }
             }
-            pulled
         } finally {
             busy.value = false
         }
+        return result
     }
 
     /** 订阅文件写入时间，作为「上次更新」的显示依据 */
@@ -363,9 +409,12 @@ class NodeRepository(
     private suspend fun loadEndpoints(): Map<String, SubscriptionParser.Endpoint> {
         if (endpoints.isNotEmpty()) return endpoints
         val file = CoreManager.configFile(context)
-        if (!ensureSubscriptionConfig()) {
-            report("订阅拉取失败，无法测速")
-            return emptyMap()
+        when (val config = ensureSubscriptionConfig()) {
+            is SubscriptionOutcome.Failed -> {
+                reportFailure(config.failure)
+                return emptyMap()
+            }
+            is SubscriptionOutcome.Success -> Unit
         }
         val parsed = runCatching { SubscriptionParser.endpoints(file.readText()) }
             .onFailure { report("订阅解析失败：${it.message}") }
@@ -403,6 +452,11 @@ class NodeRepository(
     private fun report(message: String) {
         lastError.value = message
         Diagnostics.note("portal", message)
+    }
+
+    private fun reportFailure(failure: SubscriptionFailure) {
+        lastError.value = failure.message
+        Diagnostics.note("portal", "订阅失败：${failure.diagnosticSummary()}")
     }
 
     private fun loadFavorites(): Set<String> {

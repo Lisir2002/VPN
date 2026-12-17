@@ -376,13 +376,22 @@ class AccountRepository(
      */
     suspend fun syncAccountAndSubscription(): Boolean {
         if (busy.value || planRefreshing.value) return false
-        val userOk = refreshUser(quiet = true) == RefreshOutcome.Ok
-        val subOk = nodes.updateSubscription()
+        val userOutcome = refreshUser(quiet = true)
+        val userOk = userOutcome == RefreshOutcome.Ok
+        val subResult = nodes.updateSubscription()
+        val subOk = subResult is com.riolu.vpn.net.SubscriptionOutcome.Success
+        val subMessage = (subResult as? com.riolu.vpn.net.SubscriptionOutcome.Failed)
+            ?.failure
+            ?.message
         notice.value = when {
             userOk && subOk -> "套餐与订阅已同步"
             subOk -> "订阅已更新，账号信息稍后重试"
             userOk -> "套餐已刷新，订阅更新失败"
-            else -> "同步失败，请检查网络后重试"
+            else -> subMessage ?: when (userOutcome) {
+                RefreshOutcome.NetworkError -> "网络异常，请检查网络后重试"
+                RefreshOutcome.SessionExpired -> "登录态已过期，请重新登录"
+                RefreshOutcome.Ok -> "同步失败，请稍后重试"
+            }
         }
         return userOk || subOk
     }

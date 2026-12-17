@@ -4,6 +4,7 @@ import com.riolu.vpn.core.model.AuthState
 import com.riolu.vpn.core.model.formatBytes
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.log.RioluLogger
+import com.riolu.vpn.net.diagnosticSummary
 
 import android.content.Context
 import android.content.Intent
@@ -87,10 +88,13 @@ fun rememberVpnConnector(repo: Repository): (String?) -> Unit {
             }
             RioluLogger.i("VpnActions", "准备发起连接：${node ?: "自动选择"}")
             // 订阅拉取只能在 data 层发起：UI 先保证配置就位，再拉起不依赖 data 的隧道服务
-            if (!repo.ensureSubscriptionConfig()) {
-                RioluLogger.w("VpnActions", "连接前订阅配置不可用")
-                repo.postNotice("订阅获取失败，请检查网络")
-                return@launch
+            when (val subscription = repo.ensureSubscriptionConfig()) {
+                is com.riolu.vpn.net.SubscriptionOutcome.Failed -> {
+                    RioluLogger.w("VpnActions", "连接前订阅配置不可用：${subscription.failure.diagnosticSummary()}")
+                    repo.postNotice(subscription.failure.message)
+                    return@launch
+                }
+                is com.riolu.vpn.net.SubscriptionOutcome.Success -> Unit
             }
             pendingNode.value = node
             val authorization = VpnService.prepare(context)
