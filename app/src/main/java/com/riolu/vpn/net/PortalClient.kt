@@ -488,7 +488,7 @@ class PortalClient(
                     throw IOException("重定向次数过多")
                 }
                 val next = current.url.resolve(location) ?: throw IOException("重定向地址无效")
-                if (!next.isHttps || next.host !in ALLOWED_SUBSCRIPTION_HOSTS) {
+                if (!next.isHttps || !isAllowedSubscriptionHost(next.host)) {
                     throw IOException("重定向目标未通过校验：" + next.host)
                 }
                 val builder = current.newBuilder().url(next)
@@ -512,10 +512,22 @@ class PortalClient(
         val ALLOWED_SUBSCRIPTION_HOSTS: Set<String> =
             LINES.mapNotNull { it.base.toHttpUrlOrNull()?.host }.toSet()
 
+        /** 门户下发的订阅服务域名：与门户线路不同主机，允许其下任意子域 */
+        val ALLOWED_SUBSCRIPTION_SUFFIXES: Set<String> = setOf("0443.org.uk")
+
+        /** 订阅主机校验：精确匹配门户线路域名，或匹配受信任的订阅服务域名后缀 */
+        internal fun isAllowedSubscriptionHost(host: String): Boolean {
+            val normalized = host.lowercase()
+            if (normalized in ALLOWED_SUBSCRIPTION_HOSTS) return true
+            return ALLOWED_SUBSCRIPTION_SUFFIXES.any { suffix ->
+                normalized == suffix || normalized.endsWith(".$suffix")
+            }
+        }
+
         /** 订阅地址校验：必须 https 且 host 在门户线路域名白名单内 */
         internal fun isAllowedSubscriptionUrl(raw: String): Boolean {
             val parsed = raw.toHttpUrlOrNull() ?: return false
-            return parsed.isHttps && parsed.host in ALLOWED_SUBSCRIPTION_HOSTS
+            return parsed.isHttps && isAllowedSubscriptionHost(parsed.host)
         }
         /** 手动跟随重定向的状态码与次数上限 */
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)

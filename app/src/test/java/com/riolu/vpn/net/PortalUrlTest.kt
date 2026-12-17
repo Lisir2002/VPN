@@ -14,6 +14,20 @@ class PortalUrlTest {
     }
 
     @Test
+    fun 门户下发的订阅服务域名通过() {
+        assertTrue(PortalClient.isAllowedSubscriptionUrl("https://api1.0443.org.uk/sub?token=abc"))
+        assertTrue(PortalClient.isAllowedSubscriptionUrl("https://0443.org.uk/sub"))
+        assertTrue(PortalClient.isAllowedSubscriptionUrl("https://api2.0443.org.uk/sub"))
+    }
+
+    @Test
+    fun 仿冒订阅服务域名被拒绝() {
+        assertFalse(PortalClient.isAllowedSubscriptionUrl("https://evil-0443.org.uk/sub"))
+        assertFalse(PortalClient.isAllowedSubscriptionUrl("https://api1.0443.org.uk.evil.com/sub"))
+        assertFalse(PortalClient.isAllowedSubscriptionUrl("https://api1.0443.org.uk@evil.com/sub"))
+    }
+
+    @Test
     fun 明文http被拒绝() {
         assertFalse(PortalClient.isAllowedSubscriptionUrl("http://user.riolu-node.link/sub"))
     }
