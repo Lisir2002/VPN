@@ -234,13 +234,19 @@ internal object ContainerProvision {
         PGDATA="$PGDATA"
         mkdir -p /var/lib/riolu "$PGDATA"
         if [ ! -f "$PGDATA/PG_VERSION" ]; then
-          /usr/bin/initdb -D "$PGDATA" -U postgres --auth=trust --encoding=UTF8 --locale=C >/var/lib/riolu/initdb.log 2>&1 || {
+          /usr/bin/initdb -D "$PGDATA" -U postgres --auth=trust --encoding=UTF8 --locale=C -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap >/var/lib/riolu/initdb.log 2>&1 || {
             tail -n 30 /var/lib/riolu/initdb.log
             exit 1
           }
         fi
         if ! grep -q "riolu-memory" "$PGDATA/postgresql.conf"; then
           printf '\n# riolu-memory\nlisten_addresses = %s\nport = $PGPORT\nunix_socket_directories = %s\nshared_buffers = 16MB\nmax_connections = 20\n' "''" "'/tmp'" >> "$PGDATA/postgresql.conf"
+        fi
+        if ! grep -Eq "^[[:space:]]*shared_memory_type[[:space:]]*=" "$PGDATA/postgresql.conf"; then
+          printf '\n# riolu-shm\nshared_memory_type = mmap\n' >> "$PGDATA/postgresql.conf"
+        fi
+        if ! grep -Eq "^[[:space:]]*dynamic_shared_memory_type[[:space:]]*=" "$PGDATA/postgresql.conf"; then
+          printf 'dynamic_shared_memory_type = mmap\n' >> "$PGDATA/postgresql.conf"
         fi
         if ! /usr/bin/pg_ctl -D "$PGDATA" status >/dev/null 2>&1; then
           /usr/bin/pg_ctl -D "$PGDATA" -l /var/lib/riolu/postgres.log -w start >/dev/null || {

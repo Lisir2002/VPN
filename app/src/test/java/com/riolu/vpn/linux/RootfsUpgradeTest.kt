@@ -176,6 +176,15 @@ class RootfsUpgradeTest {
     }
 
     @Test
+    fun 数据库初始化使用不依赖系统共享内存的配置() {
+        val script = ContainerProvision.databaseInitScript("1.0.0")
+        assertTrue(script.contains("-c shared_memory_type=mmap"))
+        assertTrue(script.contains("-c dynamic_shared_memory_type=mmap"))
+        assertTrue(script.contains("shared_memory_type = mmap"))
+        assertTrue(script.contains("dynamic_shared_memory_type = mmap"))
+    }
+
+    @Test
     fun 内置组件缺失时给出具体文件() {
         val base = tempDir("components")
         try {
