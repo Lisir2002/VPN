@@ -23,6 +23,9 @@ import com.riolu.vpn.core.agent.ContainerHttpResponse
 import com.riolu.vpn.core.agent.ContainerPatch
 import com.riolu.vpn.core.agent.MemoryDraft
 import com.riolu.vpn.core.agent.MemoryRanking
+import com.riolu.vpn.core.agent.MemoryScope
+import com.riolu.vpn.core.agent.MemorySql
+import com.riolu.vpn.core.agent.MemoryTierPolicy
 import com.riolu.vpn.core.agent.SearchFailureClassifier
 import com.riolu.vpn.core.agent.SearchProviderConfig
 import com.riolu.vpn.core.agent.StructuredDataInspector
@@ -1229,6 +1232,7 @@ class AgentToolHost(
         limit: Int,
         kind: String,
         minScore: Double,
+        scope: String,
     ): ToolOutcome {
         val verb = action.trim().lowercase()
         if (!linux.isReady()) {
@@ -1242,138 +1246,232 @@ class AgentToolHost(
         }
         val count = limit.coerceIn(1, 20)
         val workspaceId = currentWorkspaceId()
-        val wsLit = sqlLiteral(workspaceId)
-        val sql: String
-        var tupleOnly = true
-        var storedKind = "fact"
-        var storedImportance = 0.5
-        when (verb) {
+        val taskId = currentTaskId()
+        val conversationId = if (taskId == "default") "" else taskId
+
+        suspend fun exec(sqlText: String, timeoutMs: Long = 60_000L): Pair<Int, List<String>> {
+            val result = memoryDbMutex.withLock {
+                linux.runUnprivileged(ContainerProvision.queryScript(sqlText, true), timeoutMs)
+            }
+            if (result.exitCode != 0) return result.exitCode to listOf(result.output.trim())
+            return 0 to result.output.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        }
+
+        suspend fun fail(prefix: String, code: Int, lines: List<String>): ToolOutcome {
+            val detail = lines.firstOrNull()?.takeIf { it.isNotBlank() } ?: "退出码 $code"
+            return ToolOutcome(prefix + detail.take(1200), true)
+        }
+
+        return when (verb) {
             "store" -> {
                 val text = MemoryRanking.normalizeContent(content)
                 if (text.isEmpty()) return ToolOutcome("store 需要提供 content（要记住的内容）", true)
                 if (text.length > 4000) return ToolOutcome("记忆内容过长（${text.length} 字），请压缩到 4000 字以内。", true)
-                storedKind = MemoryRanking.normalizeKind(kind, text)
-                storedImportance = MemoryRanking.inferImportance(text, storedKind)
-                val lit = sqlLiteral(text)
-                val vec = MemoryVector.literal(text)
-                val hash = MemoryRanking.contentHash(text)
-                val imp = String.format(Locale.US, "%.3f", storedImportance)
-                sql = buildStoreSql(text, storedKind, storedImportance, workspaceId)
+                val requested = MemoryScope.parseOrNull(scope) ?: MemoryScope.WORKSPACE
+                if (requested == MemoryScope.CONVERSATION && conversationId.isEmpty()) {
+                    return ToolOutcome("当前没有对话上下文，不能写入对话级记忆；请改用 workspace 或 global（全局需审批）。", true)
+                }
+                val storedKind = MemoryRanking.normalizeKind(kind, text)
+                val storedImportance = MemoryRanking.inferImportance(text, storedKind)
+                val scopeKey = MemoryTierPolicy.scopeKey(requested, workspaceId, conversationId)
+                val parent = MemoryTierPolicy.parentWorkspaceId(requested, workspaceId)
+                val storageWorkspace = MemoryTierPolicy.storageWorkspaceId(requested, workspaceId)
+                val sqlText = MemorySql.store(
+                    text = text,
+                    kind = storedKind,
+                    importance = storedImportance,
+                    workspaceId = storageWorkspace,
+                    scope = requested,
+                    scopeKey = scopeKey,
+                    parentWorkspaceId = parent,
+                )
+                val (code, rows) = exec(sqlText)
+                if (code != 0) return fail("记忆库操作失败：", code, rows)
+                val row = rows.lastOrNull() ?: return ToolOutcome("写入成功，但没有返回记忆编号", false)
+                val parts = row.split('\t', limit = 2)
+                val newId = parts[0]
+                val merged = parts.getOrNull(1) == "merged"
+                val actionText = if (merged) {
+                    "已与已有${requested.displayLabel}记忆 #$newId 合并强化"
+                } else {
+                    "已存入${requested.displayLabel}记忆 #$newId"
+                }
+                val hint = if (requested == MemoryScope.GLOBAL) "（已经用户批准）" else ""
+                ToolOutcome(
+                    "$actionText$hint（类型 $storedKind，重要度 ${String.format(Locale.US, "%.2f", storedImportance)}，PostgreSQL 向量库已保存）",
+                )
             }
 
             "search" -> {
                 val text = query.trim()
                 if (text.isEmpty()) return ToolOutcome("search 需要提供 query（要检索的问题或关键词）", true)
                 val kindFilter = MemoryRanking.normalizeKindFilter(kind)
-                val candidateLimit = (count * 6).coerceIn(20, 80)
                 val vec = MemoryVector.literal(text)
-                val where = "active AND workspace_id = $wsLit" +
-                    if (kindFilter.isEmpty()) "" else " AND kind = '$kindFilter'"
-                sql = "SELECT id, round((1 - (embedding <=> '$vec'::vector))::numeric, 4), kind, " +
-                    "round(importance::numeric, 2), round((extract(epoch from created_at) * 1000)::numeric)::bigint, " +
-                    "access_count, replace(replace(replace(content, E'\\t', ' '), chr(10), ' '), chr(13), ' ') " +
-                    "FROM riolu_memories WHERE $where ORDER BY embedding <=> '$vec'::vector LIMIT $candidateLimit;"
+                val sqlText = MemorySql.search(vec, kindFilter, workspaceId, conversationId)
+                val (code, rows) = exec(sqlText, 90_000L)
+                if (code != 0) return fail("记忆检索失败：", code, rows)
+                val records = rows.mapNotNull { line ->
+                    val parts = line.split('\t', limit = 9)
+                    if (parts.size < 9) return@mapNotNull null
+                    val recordId = parts[1].toLongOrNull() ?: return@mapNotNull null
+                    val scopeWire = MemoryScope.parseOrNull(parts[0]) ?: MemoryScope.WORKSPACE
+                    MemoryRecord(
+                        id = recordId,
+                        content = parts[8],
+                        vectorScore = parts[2].toDoubleOrNull() ?: 0.0,
+                        kind = parts[3].ifBlank { "fact" },
+                        importance = parts[4].toDoubleOrNull() ?: 0.5,
+                        createdAtMillis = parts[5].toLongOrNull() ?: 0L,
+                        accessCount = parts[7].toIntOrNull() ?: 0,
+                        lastAccessedMillis = parts[6].toLongOrNull() ?: 0L,
+                        scope = scopeWire.wire,
+                        scopeKey = when (scopeWire) {
+                            MemoryScope.GLOBAL -> MemoryScope.GLOBAL_KEY
+                            MemoryScope.WORKSPACE -> workspaceId
+                            MemoryScope.CONVERSATION -> conversationId
+                        },
+                        parentWorkspaceId = if (scopeWire == MemoryScope.CONVERSATION) workspaceId else "",
+                    )
+                }
+                val nowMillis = System.currentTimeMillis()
+                val floor = minScore.coerceIn(0.0, 1.0)
+                val retrieval = MemoryRanking.retrieve(
+                    query = text,
+                    candidates = records,
+                    workspaceId = workspaceId,
+                    conversationId = conversationId,
+                    limit = count,
+                    nowMillis = nowMillis,
+                    minScore = floor,
+                )
+                RioluLogger.i("MemorySearch", retrieval.trace)
+                if (retrieval.hits.isEmpty()) {
+                    return ToolOutcome(
+                        "没有找到相关记忆；可以降低 min_score 或换个关键词。\n" + retrieval.trace,
+                    )
+                }
+                val body = retrieval.hits.joinToString("\n") { hit ->
+                    val finalScore = String.format(Locale.US, "%.3f", hit.finalScore)
+                    val vectorScore = String.format(Locale.US, "%.3f", hit.record.vectorScore)
+                    "• [${hit.scope.displayLabel} · #${hit.record.id} · 综合 $finalScore · 向量 $vectorScore" +
+                        " · ${hit.record.kind}] ${hit.record.content}"
+                }
+                ToolOutcome(
+                    ("找到 ${retrieval.hits.size} 条相关记忆（按作用域配额与相关度排序）：\n" +
+                        body + "\n" + retrieval.trace).take(outputLimit),
+                )
             }
 
             "recent" -> {
-                sql = "SELECT id, round(extract(epoch from created_at))::bigint, kind, round(importance::numeric, 2), " +
-                    "replace(replace(replace(content, E'\\t', ' '), chr(10), ' '), chr(13), ' ') " +
-                    "FROM riolu_memories WHERE active AND workspace_id = $wsLit ORDER BY id DESC LIMIT $count;"
-            }
-
-            "delete" -> {
-                if (id <= 0L) return ToolOutcome("delete 需要提供有效的记忆编号 id", true)
-                sql = "DELETE FROM riolu_memories WHERE id = " + id + " AND workspace_id = $wsLit RETURNING id;"
-            }
-
-            "status" -> {
-                sql = "SELECT count(*), count(*) FILTER (WHERE active), " +
-                    "COALESCE(to_char(max(updated_at), 'YYYY-MM-DD'), '-') FROM riolu_memories " +
-                    "WHERE workspace_id = $wsLit;"
-                tupleOnly = true
-            }
-
-            else -> return ToolOutcome("不支持的 action：" + action + "，可用 store / search / recent / status / delete", true)
-        }
-        val result = memoryDbMutex.withLock {
-            linux.runUnprivileged(ContainerProvision.queryScript(sql, tupleOnly), 60_000L)
-        }
-        if (result.exitCode != 0) {
-            val detail = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
-            return ToolOutcome("记忆库操作失败：" + detail.take(1200), true)
-        }
-        val rows = result.output.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        return when (verb) {
-            "store" -> {
-                val row = rows.lastOrNull() ?: return ToolOutcome("写入成功，但没有返回记忆编号", false)
-                val parts = row.split('\t', limit = 2)
-                val newId = parts[0]
-                val merged = parts.getOrNull(1) == "merged"
-                val actionText = if (merged) "已与已有记忆 #$newId 合并强化" else "已存入记忆 #$newId"
-                ToolOutcome("$actionText（类型 $storedKind，重要度 ${String.format(Locale.US, "%.2f", storedImportance)}，PostgreSQL 向量库已保存）")
-            }
-
-            "delete" -> {
-                if (rows.isEmpty()) ToolOutcome("没有找到编号为 " + id + " 的记忆，可能已被删除。", true)
-                else ToolOutcome("已删除记忆 #" + id)
-            }
-
-            "status" -> {
-                val parts = rows.lastOrNull()?.split('\t') ?: emptyList()
-                val total = parts.getOrNull(0)?.toLongOrNull() ?: 0L
-                val active = parts.getOrNull(1)?.toLongOrNull() ?: total
-                val last = parts.getOrNull(2) ?: "-"
-                ToolOutcome("容器记忆库已连接：PostgreSQL + pgvector，有效记忆 $active 条（累计记录 $total 条，最近更新 $last）。")
-            }
-
-            "search" -> {
-                if (rows.isEmpty()) return ToolOutcome("记忆库里没有找到与「" + query.trim() + "」相关的记忆。")
-                val nowMillis = System.currentTimeMillis()
-                val records = rows.mapNotNull { line ->
-                    val parts = line.split('\t', limit = 7)
-                    if (parts.size < 7) return@mapNotNull null
-                    val recordId = parts[0].toLongOrNull() ?: return@mapNotNull null
-                    MemoryRecord(
-                        id = recordId,
-                        content = parts[6],
-                        vectorScore = parts[1].toDoubleOrNull() ?: 0.0,
-                        kind = parts[2].ifBlank { "fact" },
-                        importance = parts[3].toDoubleOrNull() ?: 0.5,
-                        createdAtMillis = parts[4].toLongOrNull() ?: 0L,
-                        accessCount = parts[5].toIntOrNull() ?: 0,
-                    )
-                }
-                val floor = minScore.coerceIn(0.0, 1.0)
-                val hits = MemoryRanking.rank(query.trim(), records, count, nowMillis, floor)
-                if (hits.isEmpty()) {
-                    return ToolOutcome(
-                        "没有找到综合得分不低于 " + String.format(Locale.US, "%.2f", floor) +
-                            " 的记忆；可以降低 min_score 或换个关键词。",
-                    )
-                }
-                val text = hits.joinToString("\n") { hit ->
-                    val finalScore = String.format(Locale.US, "%.3f", hit.finalScore)
-                    val vectorScore = String.format(Locale.US, "%.3f", hit.record.vectorScore)
-                    "• [#" + hit.record.id + " 综合 " + finalScore + " · 向量 " + vectorScore +
-                        " · " + hit.record.kind + "] " + hit.record.content
-                }
-                ToolOutcome("找到 ${hits.size} 条相关记忆（综合向量、关键词、关键标识与时间因素排序）：\n" + text.take(outputLimit))
-            }
-
-            else -> {
+                val sqlText = MemorySql.recent(workspaceId, conversationId, count)
+                val (code, rows) = exec(sqlText)
+                if (code != 0) return fail("记忆查询失败：", code, rows)
                 if (rows.isEmpty()) return ToolOutcome("记忆库还是空的，可以先调用 memory 的 store 保存内容。")
                 val nowSec = System.currentTimeMillis() / 1000L
                 val text = rows.map { line ->
-                    val parts = line.split('\t', limit = 5)
-                    if (parts.size >= 5) {
-                        val minutes = ((nowSec - (parts[1].toLongOrNull() ?: nowSec)).coerceAtLeast(0L)) / 60L
-                        "[#" + parts[0] + " · " + parts[2] + " · " + minutes + " 分钟前] " + parts[4]
+                    val parts = line.split('\t', limit = 6)
+                    if (parts.size >= 6) {
+                        val scopeLabel = MemoryScope.normalize(parts[0]).label
+                        val minutes = ((nowSec - (parts[2].toLongOrNull() ?: nowSec)).coerceAtLeast(0L)) / 60L
+                        "[$scopeLabel · #${parts[1]} · ${parts[3]} · ${minutes} 分钟前] ${parts[5]}"
                     } else {
                         line
                     }
                 }.joinToString("\n")
                 ToolOutcome("最近 ${rows.size} 条记忆：\n" + text.take(outputLimit))
             }
+
+            "delete" -> {
+                if (id <= 0L) return ToolOutcome("delete 需要提供有效的记忆编号 id", true)
+                val sqlText = MemorySql.delete(id, workspaceId, conversationId)
+                val (code, rows) = exec(sqlText)
+                if (code != 0) return fail("删除记忆失败：", code, rows)
+                if (rows.isEmpty()) ToolOutcome("没有找到编号为 $id 的记忆，或它不属于当前工作区。", true)
+                else ToolOutcome("已删除记忆 #$id")
+            }
+
+            "status" -> {
+                val sqlText = MemorySql.status(workspaceId, conversationId)
+                val (code, rows) = exec(sqlText)
+                if (code != 0) return fail("读取记忆状态失败：", code, rows)
+                val parts = rows.lastOrNull()?.split('\t') ?: emptyList()
+                val convCount = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+                val wsCount = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                val globalCount = parts.getOrNull(2)?.toLongOrNull() ?: 0L
+                val pendingCount = parts.getOrNull(3)?.toLongOrNull() ?: 0L
+                val visibleCount = parts.getOrNull(4)?.toLongOrNull() ?: (convCount + wsCount + globalCount)
+                ToolOutcome(
+                    "容器记忆库已连接：PostgreSQL + pgvector。对话级 $convCount 条，工作区级 $wsCount 条，" +
+                        "全局级 $globalCount 条；当前上下文可用 $visibleCount 条，待审批全局提升 $pendingCount 条。",
+                )
+            }
+
+            "pending" -> {
+                val (code, rows) = exec(MemorySql.pendingPromotions(count))
+                if (code != 0) return fail("读取待审批提升失败：", code, rows)
+                if (rows.isEmpty()) return ToolOutcome("没有待审批的全局记忆提升。")
+                val nowSec = System.currentTimeMillis() / 1000L
+                val lines = rows.map { line ->
+                    val parts = line.split('\t', limit = 5)
+                    if (parts.size >= 5) {
+                        val minutes = ((nowSec - (parts[3].toLongOrNull() ?: nowSec)).coerceAtLeast(0L)) / 60L
+                        "• [#${parts[0]} · ${parts[1]} · 重要度 ${parts[2]} · ${minutes} 分钟前] ${parts[4]}"
+                    } else {
+                        line
+                    }
+                }.joinToString("\n")
+                ToolOutcome(
+                    "待审批的全局记忆提升（请让用户选择：批准写入全局 / 留在工作区 / 丢弃）：\n" +
+                        lines + "\n处理时调用 memory 的 approve、keep_local 或 reject，并带上对应 id。",
+                )
+            }
+
+            "approve", "keep_local" -> {
+                if (id <= 0L) return ToolOutcome("$verb 需要提供待审批提升的编号 id", true)
+                val (readCode, readRows) = exec(MemorySql.promotionRow(id), 30_000L)
+                if (readCode != 0) return fail("读取待审批提升失败：", readCode, readRows)
+                val parts = readRows.lastOrNull()?.split('\t', limit = 6) ?: emptyList()
+                if (parts.size < 6) return ToolOutcome("没有找到编号为 $id 的待审批提升，可能已经处理。", true)
+                val promotedKind = parts[1].ifBlank { "fact" }
+                val promotedImportance = parts[2].toDoubleOrNull() ?: 0.5
+                val promotedFrom = parts[4]
+                val promotedContent = parts[5]
+                val targetScope = if (verb == "approve") MemoryScope.GLOBAL else MemoryScope.WORKSPACE
+                val scopeKey = if (targetScope == MemoryScope.GLOBAL) MemoryScope.GLOBAL_KEY else workspaceId
+                val storageWorkspace = MemoryTierPolicy.storageWorkspaceId(targetScope, workspaceId)
+                val storeText = MemorySql.store(
+                    text = promotedContent,
+                    kind = promotedKind,
+                    importance = promotedImportance,
+                    workspaceId = storageWorkspace,
+                    scope = targetScope,
+                    scopeKey = scopeKey,
+                    promotedFrom = promotedFrom,
+                )
+                val (writeCode, writeRows) = exec(storeText)
+                if (writeCode != 0) return fail("写入记忆失败：", writeCode, writeRows)
+                val status = if (verb == "approve") "approved" else "local"
+                val (updCode, updRows) = exec(MemorySql.updatePromotionStatus(id, status), 30_000L)
+                if (updCode != 0) return fail("更新待审批状态失败：", updCode, updRows)
+                val storedRow = writeRows.lastOrNull().orEmpty().split('\t', limit = 2)
+                val newId = storedRow.firstOrNull().orEmpty().ifBlank { "?" }
+                val merged = storedRow.getOrNull(1) == "merged"
+                val actionText = if (merged) "已合并到${targetScope.displayLabel}记忆 #$newId" else "已写入${targetScope.displayLabel}记忆 #$newId"
+                ToolOutcome("已处理待审批提升 #$id：$actionText。")
+            }
+
+            "reject" -> {
+                if (id <= 0L) return ToolOutcome("reject 需要提供待审批提升的编号 id", true)
+                val (code, rows) = exec(MemorySql.updatePromotionStatus(id, "rejected"), 30_000L)
+                if (code != 0) return fail("丢弃待审批提升失败：", code, rows)
+                if (rows.isEmpty()) ToolOutcome("没有找到编号为 $id 的待审批提升，可能已经处理。", true)
+                else ToolOutcome("已丢弃待审批提升 #$id。")
+            }
+
+            else -> ToolOutcome(
+                "不支持的 action：$action，可用 store / search / recent / status / pending / approve / keep_local / reject / delete",
+                true,
+            )
         }
     }
 
@@ -1388,12 +1486,30 @@ class AgentToolHost(
             )
         }
         val workspaceId = currentWorkspaceId()
+        val taskId = currentTaskId()
+        val conversationId = if (taskId == "default") "" else taskId
         val statements = drafts.take(20).mapNotNull { draft ->
             val text = MemoryRanking.normalizeContent(draft.content)
             if (text.isEmpty() || text.length > 4000) return@mapNotNull null
             val kind = MemoryRanking.normalizeKind(draft.kind, text)
             val importance = draft.importance.coerceIn(0.1, 1.0)
-            buildStoreSql(text, kind, importance, workspaceId)
+            var scope = MemoryScope.parseOrNull(draft.scope) ?: MemoryScope.WORKSPACE
+            if (scope == MemoryScope.CONVERSATION && conversationId.isEmpty()) scope = MemoryScope.WORKSPACE
+            if (scope == MemoryScope.GLOBAL) {
+                MemorySql.queuePromotion(text, kind, importance, conversationId, draft.promotedFrom)
+            } else {
+                val scopeKey = if (scope == MemoryScope.CONVERSATION) conversationId else workspaceId
+                MemorySql.store(
+                    text = text,
+                    kind = kind,
+                    importance = importance,
+                    workspaceId = workspaceId,
+                    scope = scope,
+                    scopeKey = scopeKey,
+                    parentWorkspaceId = MemoryTierPolicy.parentWorkspaceId(scope, workspaceId),
+                    promotedFrom = draft.promotedFrom,
+                )
+            }
         }
         if (statements.isEmpty()) return ToolOutcome("没有需要写入的有效记忆。", true)
         val batchSql = statements.joinToString("\n")
@@ -1407,7 +1523,12 @@ class AgentToolHost(
         val rows = result.output.lines().map { it.trim() }.filter { it.isNotEmpty() }
         val inserted = rows.count { it.substringAfterLast('\t') == "inserted" }
         val merged = rows.count { it.substringAfterLast('\t') == "merged" }
-        return ToolOutcome("自动记忆写入完成：新增 $inserted 条，合并强化 $merged 条。")
+        val queued = rows.count { it.substringAfterLast('\t') == "queued" }
+        val queuedDuplicates = rows.count { it.substringAfterLast('\t') == "pending_duplicate" }
+        return ToolOutcome(
+            "自动记忆写入完成：新增 $inserted 条，合并强化 $merged 条，提交全局待审批 $queued 条" +
+                if (queuedDuplicates > 0) "（跳过重复待审批 $queuedDuplicates 条）。" else "。",
+        )
     }
 
     /** 当前协程绑定的工作区；没有绑定时归入默认工作区 */
@@ -1419,61 +1540,62 @@ class AgentToolHost(
     private suspend fun currentTaskId(): String =
         currentCoroutineContext()[WorkspaceContext]?.taskId?.takeIf { it.isNotBlank() } ?: "default"
 
-    /** 删除某个工作区在记忆库里的全部条目，工作区被删除时清理，不影响其他工作区 */
+    /** 删除某个工作区在记忆库里的全部条目：工作区级 + 其下对话级，不影响全局与其他工作区 */
     suspend fun purgeWorkspaceMemories(workspaceId: String) {
         if (workspaceId.isBlank() || workspaceId == WorkspaceDefaults.DEFAULT_ID) return
         if (!linux.isReady() || !linux.isProvisioned()) return
-        val sql = "DELETE FROM riolu_memories WHERE workspace_id = " + sqlLiteral(workspaceId) + ";"
         val result = memoryDbMutex.withLock {
-            linux.runUnprivileged(ContainerProvision.queryScript(sql, true), 60_000L)
+            linux.runUnprivileged(ContainerProvision.queryScript(MemorySql.purgeWorkspace(workspaceId), true), 60_000L)
         }
         if (result.exitCode != 0) {
             RioluLogger.w("AgentToolHost", "清理工作区记忆失败：${result.output.take(300)}")
         }
     }
 
-    /** 单条记忆写入 SQL：同指纹或高相似度记忆合并强化，否则插入新记录 */
-    private fun buildStoreSql(text: String, kind: String, importance: Double, workspaceId: String): String {
-        val lit = sqlLiteral(text)
-        val wsLit = sqlLiteral(workspaceId)
-        val vec = MemoryVector.literal(text)
-        val hash = MemoryRanking.contentHash(text)
-        val imp = String.format(Locale.US, "%.3f", importance.coerceIn(0.1, 1.0))
-        return """
-            WITH candidate AS (
-              SELECT id, sim FROM (
-                (SELECT id, (1 - (embedding <=> '$vec'::vector))::float8 AS sim
-                   FROM riolu_memories WHERE active AND workspace_id = $wsLit
-                  ORDER BY embedding <=> '$vec'::vector LIMIT 3)
-                UNION
-                (SELECT id, 1.0::float8 AS sim FROM riolu_memories
-                  WHERE active AND workspace_id = $wsLit AND content_hash = '$hash' LIMIT 1)
-              ) c LIMIT 4
-            ),
-            updated AS (
-              UPDATE riolu_memories m
-                 SET content = CASE WHEN char_length($lit) > char_length(m.content) THEN $lit ELSE m.content END,
-                     embedding = CASE WHEN char_length($lit) > char_length(m.content) THEN '$vec'::vector ELSE m.embedding END,
-                     content_hash = CASE WHEN char_length($lit) > char_length(m.content) THEN '$hash' ELSE m.content_hash END,
-                     kind = CASE WHEN char_length($lit) > char_length(m.content) THEN '$kind' ELSE m.kind END,
-                     importance = LEAST(1.0, GREATEST(m.importance, $imp) + 0.05),
-                     access_count = m.access_count + 1,
-                     last_accessed = now(),
-                     updated_at = now()
-                FROM candidate c
-               WHERE m.id = c.id AND (m.content_hash = '$hash' OR c.sim >= 0.94)
-            RETURNING m.id
-            ),
-            inserted AS (
-              INSERT INTO riolu_memories(content, embedding, kind, importance, content_hash, workspace_id)
-              SELECT $lit, '$vec'::vector, '$kind', $imp, '$hash', $wsLit
-               WHERE NOT EXISTS (SELECT 1 FROM updated)
-            RETURNING id
+    /** 删除单个对话的对话级记忆，工作区级与全局级保持不变 */
+    suspend fun purgeConversationMemories(conversationId: String, workspaceId: String) {
+        if (conversationId.isBlank() || workspaceId.isBlank()) return
+        if (!linux.isReady() || !linux.isProvisioned()) return
+        val result = memoryDbMutex.withLock {
+            linux.runUnprivileged(
+                ContainerProvision.queryScript(MemorySql.purgeConversation(conversationId, workspaceId), true),
+                60_000L,
             )
-            SELECT id || E'\t' || 'merged' AS info FROM updated
-            UNION ALL
-            SELECT id || E'\t' || 'inserted' AS info FROM inserted;
-        """.trimIndent()
+        }
+        if (result.exitCode != 0) {
+            RioluLogger.w("AgentToolHost", "清理对话级记忆失败：${result.output.take(300)}")
+        }
+    }
+
+    /** 读取当前对话的对话级记忆，供对话结束/删除前提炼提升 */
+    suspend fun conversationMemoriesForRefinement(conversationId: String, workspaceId: String): List<MemoryRecord> {
+        if (conversationId.isBlank() || workspaceId.isBlank()) return emptyList()
+        if (!linux.isReady() || !linux.isProvisioned()) return emptyList()
+        val result = memoryDbMutex.withLock {
+            linux.runUnprivileged(
+                ContainerProvision.queryScript(MemorySql.conversationMemories(conversationId, workspaceId), true),
+                60_000L,
+            )
+        }
+        if (result.exitCode != 0) {
+            RioluLogger.w("AgentToolHost", "读取对话级记忆失败：${result.output.take(300)}")
+            return emptyList()
+        }
+        return result.output.lines().mapNotNull { line ->
+            val parts = line.trim().split('\t', limit = 4)
+            if (parts.size < 4) return@mapNotNull null
+            val recordId = parts[0].toLongOrNull() ?: return@mapNotNull null
+            MemoryRecord(
+                id = recordId,
+                content = parts[3],
+                vectorScore = 0.0,
+                kind = parts[1].ifBlank { "fact" },
+                importance = parts[2].toDoubleOrNull() ?: 0.5,
+                scope = MemoryScope.CONVERSATION.wire,
+                scopeKey = conversationId,
+                parentWorkspaceId = workspaceId,
+            )
+        }
     }
 
     override suspend fun webSearch(

@@ -296,6 +296,42 @@ class CodeModeTest {
         assertFalse(CodeModePolicy.needsApproval(registry.tool("workspace")!!, JSONObject().put("action", "memory"), emptySet()))
         assertTrue(CodeModePolicy.needsApproval(registry.tool("memory")!!, JSONObject().put("action", "delete"), emptySet()))
         assertFalse(CodeModePolicy.needsApproval(registry.tool("memory")!!, JSONObject().put("action", "search"), emptySet()))
+        // 工作区级与对话级写入免审批，全局写入与待审批提升处理必须审批
+        assertFalse(
+            CodeModePolicy.needsApproval(
+                registry.tool("memory")!!,
+                JSONObject().put("action", "store").put("scope", "workspace"),
+                emptySet(),
+            ),
+        )
+        assertFalse(
+            CodeModePolicy.needsApproval(
+                registry.tool("memory")!!,
+                JSONObject().put("action", "store").put("scope", "conversation"),
+                emptySet(),
+            ),
+        )
+        assertTrue(
+            CodeModePolicy.needsApproval(
+                registry.tool("memory")!!,
+                JSONObject().put("action", "store").put("scope", "global"),
+                emptySet(),
+            ),
+        )
+        assertTrue(
+            CodeModePolicy.needsApproval(
+                registry.tool("memory")!!,
+                JSONObject().put("action", "approve").put("id", 1),
+                emptySet(),
+            ),
+        )
+        assertFalse(
+            CodeModePolicy.needsApproval(
+                registry.tool("memory")!!,
+                JSONObject().put("action", "keep_local").put("id", 1),
+                emptySet(),
+            ),
+        )
 
         var approvals = 0
         val executed = mutableListOf<String>()

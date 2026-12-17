@@ -131,7 +131,7 @@ internal fun AgentPromptScreen(repo: Repository, onBack: () -> Unit) {
         SectionTitle(text = "内置提示词结构")
         Spacer(modifier = Modifier.height(RioluSpace.xs))
         Text(
-            text = "固定基底包含身份与环境、工作方式、工具使用规则、长期记忆、网页检索、安全边界和回复规范；动态上下文包含用户自定义指令、工作区规则、当前任务清单、相关长期记忆、扩展模块和运行信息。后续新增技能、子代理或外部工具时，会通过扩展区块或独立贡献者接入。",
+            text = "固定基底按身份定位、目标与完成标准、编排与工具策略、上下文与记忆规则、安全护栏、升级兜底、回复契约组织；动态上下文包含用户自定义指令、工作区规则、当前任务清单、相关长期记忆、扩展模块和运行信息。后续新增技能、子代理或外部工具时，会通过扩展区块或独立贡献者接入。",
             style = RioluType.footnote,
             color = t.textTertiary,
         )

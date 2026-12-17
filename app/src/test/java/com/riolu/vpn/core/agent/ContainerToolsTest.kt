@@ -103,7 +103,7 @@ class ContainerToolsTest {
             override suspend fun exportFile(path: String, name: String) = ToolOutcome("")
             override suspend fun httpRequest(url: String, method: String, body: String?, headers: Map<String, String>) = ToolOutcome("")
             override suspend fun apkTool(action: String, packages: String) = ToolOutcome("")
-            override suspend fun memoryTool(action: String, content: String, query: String, id: Long, limit: Int, kind: String, minScore: Double) = ToolOutcome("")
+            override suspend fun memoryTool(action: String, content: String, query: String, id: Long, limit: Int, kind: String, minScore: Double, scope: String) = ToolOutcome("")
             override suspend fun memoryStoreBatch(drafts: List<MemoryDraft>) = ToolOutcome("")
             override suspend fun webSearch(query: String, engine: String, limit: Int, site: String, fetchTop: Int) = ToolOutcome("")
             override suspend fun webFetch(url: String, query: String, offset: Int, maxChars: Int) = ToolOutcome("")

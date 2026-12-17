@@ -41,15 +41,19 @@ class AgentPromptBuilderTest {
         val staticText = prompt.staticText
         val dynamicText = prompt.dynamicText
 
-        listOf("身份与环境", "工作方式", "工具使用规则", "Code Mode 工具编排", "长期记忆", "网页检索", "安全边界", "回复规范")
+        listOf("身份定位", "目标与完成标准", "编排与工具策略", "上下文与记忆规则", "安全护栏", "升级兜底", "回复契约")
             .forEach { title -> assertTrue("缺少静态区块：$title", staticText.contains("## $title")) }
         listOf("用户自定义指令", "工作区规则", "当前任务清单", "相关长期记忆", "扩展模块上下文", "运行信息")
             .forEach { title -> assertTrue("缺少动态区块：$title", dynamicText.contains("### $title")) }
 
-        assertTrue(staticText.contains("/root"))
-        assertTrue(staticText.contains("连续 2 次"))
-        assertTrue(staticText.contains("context_compress"))
-        assertTrue(dynamicText.contains("回答尽量简洁"))
+        assertTrue(staticText.contains("code_search"))
+        assertTrue(staticText.contains("code_describe"))
+        assertTrue(staticText.contains("code_execute"))
+        assertTrue(staticText.contains("挂起"))
+        assertTrue(staticText.contains("三分钟"))
+        assertTrue(staticText.contains("stage"))
+        assertTrue(staticText.contains("敏感信息"))
+        assertFalse(staticText.contains("/root"))
         assertTrue(dynamicText.contains("回答尽量简洁"))
         assertTrue(dynamicText.contains("用户喜欢简洁的回答"))
         assertTrue(dynamicText.contains("2026-12-17 12:30 星期四"))
@@ -76,10 +80,10 @@ class AgentPromptBuilderTest {
             toolNames = emptySet(),
         )
         val prompt = AgentPromptBuilder().build(context)
-        assertTrue(prompt.staticText.contains("## 身份与环境"))
-        assertFalse(prompt.staticText.contains("## 工具使用规则"))
-        assertFalse(prompt.staticText.contains("## 长期记忆"))
-        assertFalse(prompt.staticText.contains("## 网页检索"))
+        assertTrue(prompt.staticText.contains("## 身份定位"))
+        assertFalse(prompt.staticText.contains("## 编排与工具策略"))
+        assertFalse(prompt.staticText.contains("## 上下文与记忆规则"))
+        assertFalse(prompt.staticText.contains("## 升级兜底"))
         assertFalse(prompt.staticText.contains("todo"))
         assertFalse(prompt.dynamicText.contains("### 当前任务清单"))
         assertTrue(prompt.dynamicText.contains("可编排工具：0 个"))
@@ -142,6 +146,24 @@ class AgentPromptBuilderTest {
     }
 
     @Test
+    fun 七段式静态区块顺序稳定且在预算内() {
+        val prompt = AgentPromptBuilder().build(fullContext())
+        val ids = prompt.sectionIds
+        val ordered = listOf("identity", "goal", "orchestration", "context-memory", "safety", "escalation", "response")
+        ordered.forEach { id -> assertTrue("缺少静态区块：$id", ids.contains(id)) }
+        for (i in 1 until ordered.size) {
+            assertTrue(ids.indexOf(ordered[i - 1]) < ids.indexOf(ordered[i]))
+        }
+        assertTrue(prompt.staticChars <= 6_000)
+        assertTrue(prompt.dynamicChars <= 5_000)
+        assertFalse(prompt.staticText.contains("mimo-v2.6-flash"))
+        assertFalse(prompt.staticText.contains("2026-12-17"))
+        assertTrue(prompt.staticText.contains("目标与完成标准"))
+        assertTrue(prompt.staticText.contains("安全护栏"))
+        assertTrue(prompt.staticText.contains("回复契约"))
+    }
+
+    @Test
     fun 自定义贡献者异常不会影响整体构建() {
         val broken = object : PromptContributor {
             override val id = "broken-module"
@@ -152,7 +174,7 @@ class AgentPromptBuilderTest {
         }
         val prompt = AgentPromptBuilder(AgentPromptContributors.defaults() + broken).build(fullContext())
         assertFalse(prompt.sectionIds.contains("broken-module"))
-        assertTrue(prompt.staticText.contains("## 身份与环境"))
+        assertTrue(prompt.staticText.contains("## 身份定位"))
         assertTrue(prompt.dynamicText.contains("### 运行信息"))
     }
 }

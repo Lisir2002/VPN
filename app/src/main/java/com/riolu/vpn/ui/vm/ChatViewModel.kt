@@ -86,6 +86,26 @@ private data class CallHistory(
     val failures: Int = 0,
 )
 
+/**
+ * 在 IO 线程等待用户对工具调用的确认。
+ *
+ * 用户在界面点确认时，CompletableDeferred.complete 会立刻恢复等待方；
+ * 若等待方仍在主线程上下文里，恢复后紧接着的界面刷新与工具准备都会直接占用主线程，
+ * 点击回调要等这些工作结束才返回，确认按钮就会出现明显延迟。把等待放到 IO 线程后，
+ * 点击回调只需把结果投递出去就能马上返回。
+ */
+internal suspend fun awaitApprovalOffMain(deferred: CompletableDeferred<Boolean>): Boolean =
+    withContext(Dispatchers.IO) { deferred.await() }
+
+/**
+ * 在 IO 线程执行工具本体。
+ *
+ * 容器会话的打开、Binder 调用、文件读写与软件包安装都是阻塞操作，
+ * 放在主线程执行会卡住界面；进度回调仍通过主线程刷新界面。
+ */
+internal suspend fun <T> runToolOffMain(block: suspend () -> T): T =
+    withContext(Dispatchers.IO) { block() }
+
 /** 一次回答内的进度记录，用来识别更换路径或命令后仍然原地打转的调用 */
 internal class LoopState {
     private val writtenPaths = mutableMapOf<String, String>()
@@ -915,6 +935,9 @@ class ChatViewModel(
                     if (blockedInner != null) return ToolOutcome(blockedInner, false)
                     val summary = opDetail(innerTool, pseudoCall)
                     if (CodeModePolicy.needsApproval(innerTool, innerArgs, trustedTools)) {
+                        val deferred = CompletableDeferred<Boolean>()
+                        pendingApproval = deferred
+                        pendingToolName = name
                         withContext(Dispatchers.Main.immediate) {
                             items[index] = items[index].copy(
                                 approval = ChatApproval.Pending,
@@ -922,15 +945,12 @@ class ChatViewModel(
                             )
                             publishOps(opsId, items)
                         }
-                        val deferred = CompletableDeferred<Boolean>()
-                        pendingApproval = deferred
-                        pendingToolName = name
-                        val allowed = deferred.await()
-                        if (pendingApproval === deferred) {
-                            pendingApproval = null
-                            pendingToolName = null
-                        }
+                        val allowed = awaitApprovalOffMain(deferred)
                         withContext(Dispatchers.Main.immediate) {
+                            if (pendingApproval === deferred) {
+                                pendingApproval = null
+                                pendingToolName = null
+                            }
                             items[index] = items[index].copy(
                                 approval = if (allowed) ChatApproval.Allowed else ChatApproval.Denied,
                                 progress = if (allowed) "已允许：$name · " + summary.take(80) else "已拒绝：$name · " + summary.take(80),
@@ -976,7 +996,9 @@ class ChatViewModel(
                                     }
                                 }
                             },
-                        ) { innerTool.run(innerArgs) }
+                        ) {
+                            runToolOffMain { innerTool.run(innerArgs) }
+                        }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Throwable) {
@@ -1111,12 +1133,12 @@ class ChatViewModel(
 
             // 需要确认的工具先在时间线上挂起，等用户点头才动手
             if (CodeModePolicy.needsApproval(tool, args, trustedTools)) {
-                items[index] = items[index].copy(approval = ChatApproval.Pending)
-                publishOps(opsId, items)
                 val deferred = CompletableDeferred<Boolean>()
                 pendingApproval = deferred
                 pendingToolName = tool.spec.name
-                val allowed = deferred.await()
+                items[index] = items[index].copy(approval = ChatApproval.Pending)
+                publishOps(opsId, items)
+                val allowed = awaitApprovalOffMain(deferred)
                 if (pendingApproval === deferred) {
                     pendingApproval = null
                     pendingToolName = null
@@ -1150,7 +1172,7 @@ class ChatViewModel(
                         }
                     },
                 ) {
-                    tool.run(args)
+                    runToolOffMain { tool.run(args) }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1597,6 +1619,7 @@ class ChatViewModel(
                             assistantText = assistantText,
                             recentContext = buildMemoryAuditContext(messages, userId),
                             workspaceId = workspaceId,
+                            conversationId = conversationId,
                         )
                     }
                 }
