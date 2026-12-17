@@ -18,6 +18,7 @@ internal object ContainerProvision {
     const val MARKER = "/var/lib/riolu/.provisioned"
     const val RUNTIME_MARKER = "/var/lib/riolu/.runtime"
     const val MIRROR_MARKER = "/var/lib/riolu/.apk-mirror"
+    const val SHM_LIB = "/usr/lib/libriolu_shm.so"
     const val SCHEMA_VERSION = 4
     const val BUNDLED_PG_MAJOR = 19
     const val BUNDLED_POSTGRES = "19.0-r1"
@@ -82,6 +83,30 @@ internal object ContainerProvision {
         }
         return file.parentFile?.let { File(it, target).exists() } ?: false
     }
+
+    /**
+     * 安装用户态 SysV 共享内存兼容库。
+     *
+     * Android/proot 可能直接拒绝 shmget，而 PostgreSQL 即使主共享内存使用 mmap，
+     * 仍需要一个很小的 SysV 段做进程发现，因此该库必须在 initdb 与 postgres 启动前就位。
+     */
+    fun installShim(rootfsDir: File, source: File): Boolean = runCatching {
+        if (!source.isFile || source.length() == 0L) return false
+        val target = File(rootfsDir, SHM_LIB.removePrefix("/"))
+        target.parentFile?.mkdirs()
+        source.inputStream().use { input ->
+            target.outputStream().use { output -> input.copyTo(output) }
+        }
+        target.setReadable(true, false)
+        target.setExecutable(true, false)
+        true
+    }.getOrDefault(false)
+
+    fun shmPreloadExport(): String = """
+        if [ -f "$SHM_LIB" ]; then
+          export LD_PRELOAD="$SHM_LIB${'$'}{LD_PRELOAD:+:${'$'}LD_PRELOAD}"
+        fi
+    """.trimIndent()
 
     /**
      * 把容器内的 apk 软件源切换成可用的国内镜像。
@@ -232,6 +257,7 @@ internal object ContainerProvision {
     fun databaseInitScript(runtimeVersion: String): String = """
         set -e
         PGDATA="$PGDATA"
+        ${shmPreloadExport()}
         mkdir -p /var/lib/riolu "$PGDATA"
         PG_BIN=/usr/libexec/postgresql
         if [ -f "${'$'}PG_BIN/postgres" ] && [ ! -f "${'$'}PG_BIN/postgres.real" ]; then
@@ -337,6 +363,7 @@ SQL
         return """
             set -e
             PGDATA="$PGDATA"
+            ${shmPreloadExport()}
             /usr/bin/pg_ctl -D "${'$'}PGDATA" status >/dev/null 2>&1 && /usr/bin/pg_ctl -D "${'$'}PGDATA" -m fast -w stop >/dev/null 2>&1 || true
             /usr/bin/pg_ctl -D "${'$'}PGDATA" -l /var/lib/riolu/postgres.log -w start >/dev/null
             cleanup() {
