@@ -75,4 +75,55 @@ class MarkdownParserTest {
         assertEquals(false, text.bold)
         assertTrue(text.text.contains("*"))
     }
+
+    @Test
+    fun 解析表格列对齐与转义竖线() {
+        val html = """
+            | 名称 | 数量 | 备注 |
+            |:---|---:|:---:|
+            | `a|b` | 12 | 第一行 \| 说明 |
+            | 只有一列 |
+        """.trimIndent()
+        val blocks = MarkdownParser.parse(html)
+        assertEquals(1, blocks.size)
+        val table = blocks[0] as MarkdownBlock.Table
+        assertEquals(listOf("名称", "数量", "备注"), table.headers)
+        assertEquals(
+            listOf(MarkdownAlign.Start, MarkdownAlign.End, MarkdownAlign.Center),
+            table.alignments,
+        )
+        assertEquals(2, table.rows.size)
+        assertEquals("`a|b`", table.rows[0][0])
+        assertEquals("12", table.rows[0][1])
+        assertEquals("第一行 \\| 说明", table.rows[0][2])
+        assertEquals(listOf("只有一列", "", ""), table.rows[1])
+    }
+
+    @Test
+    fun 解析高级公式定界符与粗斜体删除线和实体() {
+        val blocks = MarkdownParser.parse("\\[\\begin{aligned}a&=1\\\\b&=2\\end{aligned}\\]")
+        assertEquals(1, blocks.size)
+        val formula = blocks[0] as MarkdownBlock.Formula
+        assertTrue(formula.latex.contains("aligned"))
+        assertTrue(formula.latex.contains("b&=2"))
+
+        val tokens = MarkdownParser.parseInline(
+            "***重点*** 和 ~~旧~~ 以及 \\(x+y\\) 与 \$\$z^2\$\$ &amp; &lt;tag&gt;",
+        )
+        val highlighted = tokens.filterIsInstance<MarkdownInline.Text>().first { it.text == "重点" }
+        assertTrue(highlighted.bold && highlighted.italic)
+        val struck = tokens.filterIsInstance<MarkdownInline.Text>().first { it.text == "旧" }
+        assertTrue(struck.strike)
+        assertTrue(tokens.contains(MarkdownInline.Formula("x+y")))
+        assertTrue(tokens.contains(MarkdownInline.Formula("z^2", display = true)))
+        val plain = tokens.filterIsInstance<MarkdownInline.Text>().joinToString("") { it.text }
+        assertTrue(plain.contains("& <tag>"))
+    }
+
+    @Test
+    fun 货币符号不会被误当成公式() {
+        val tokens = MarkdownParser.parseInline("价格 $5 and $10")
+        assertEquals(1, tokens.size)
+        assertEquals("价格 $5 and $10", (tokens.single() as MarkdownInline.Text).text)
+    }
 }

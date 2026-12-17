@@ -23,6 +23,7 @@ import com.riolu.vpn.core.agent.ContainerHttpResponse
 import com.riolu.vpn.core.agent.ContainerPatch
 import com.riolu.vpn.core.agent.MemoryDraft
 import com.riolu.vpn.core.agent.MemoryRanking
+import com.riolu.vpn.core.agent.SearchFailureClassifier
 import com.riolu.vpn.core.agent.SearchProviderConfig
 import com.riolu.vpn.core.agent.StructuredDataInspector
 import com.riolu.vpn.core.agent.ScratchMemory
@@ -2252,7 +2253,11 @@ class AgentToolHost(
             } catch (error: Throwable) {
                 error.rethrowIfCancellation()
                 last = error
-                if (index < total - 1) delay(700L)
+                if (index < total - 1 && SearchFailureClassifier.isRetryable(error.message)) {
+                    delay(700L * (index + 1))
+                } else {
+                    throw error
+                }
             }
         }
         throw last ?: IllegalStateException("请求失败")
@@ -2288,11 +2293,33 @@ class AgentToolHost(
                 current = next
                 hops++
             } else if (response.status !in 200..299) {
-                throw IllegalStateException("HTTP " + response.status)
+                val detail = summarizeHttpErrorBody(response.body)
+                val suffix = if (detail.isBlank()) "" else "：" + detail
+                throw IllegalStateException("HTTP " + response.status + suffix)
             } else {
                 return response.body
             }
         }
+    }
+
+    /** 从失败响应里提炼一段可读错误说明，保留上游给出的限流/风控原文便于归因 */
+    private fun summarizeHttpErrorBody(body: String): String {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return ""
+        val fromJson = runCatching {
+            val root = org.json.JSONObject(trimmed)
+            val error = root.optJSONObject("error")
+            error?.optString("message")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: root.optString("message").trim().takeIf { it.isNotEmpty() }
+        }.getOrNull()
+        val source = fromJson?.ifBlank { trimmed } ?: trimmed
+        return source
+            .replace(Regex("(?is)<script[^>]*>.*?</script>"), " ")
+            .replace(Regex("(?is)<style[^>]*>.*?</style>"), " ")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(240)
     }
 
     private fun displayWorkPath(path: String): String = when {

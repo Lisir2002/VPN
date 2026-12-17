@@ -41,7 +41,7 @@ class AgentPromptBuilderTest {
         val staticText = prompt.staticText
         val dynamicText = prompt.dynamicText
 
-        listOf("身份与环境", "工作方式", "工具使用规则", "长期记忆", "网页检索", "安全边界", "回复规范")
+        listOf("身份与环境", "工作方式", "工具使用规则", "Code Mode 工具编排", "长期记忆", "网页检索", "安全边界", "回复规范")
             .forEach { title -> assertTrue("缺少静态区块：$title", staticText.contains("## $title")) }
         listOf("用户自定义指令", "工作区规则", "当前任务清单", "相关长期记忆", "扩展模块上下文", "运行信息")
             .forEach { title -> assertTrue("缺少动态区块：$title", dynamicText.contains("### $title")) }
@@ -82,7 +82,7 @@ class AgentPromptBuilderTest {
         assertFalse(prompt.staticText.contains("## 网页检索"))
         assertFalse(prompt.staticText.contains("todo"))
         assertFalse(prompt.dynamicText.contains("### 当前任务清单"))
-        assertTrue(prompt.dynamicText.contains("可用工具：0 个"))
+        assertTrue(prompt.dynamicText.contains("可编排工具：0 个"))
     }
 
     @Test

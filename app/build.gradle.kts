@@ -26,8 +26,8 @@ android {
         applicationId = "com.riolu.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 60
-        versionName = "0.0.1-rc60"
+        versionCode = 61
+        versionName = "0.0.1-rc61"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -129,6 +129,8 @@ dependencies {
     implementation("dev.chrisbanes.haze:haze:2.2.0")
     implementation("dev.chrisbanes.haze:haze-glass:2.2.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Code Mode 脚本沙箱：纯 Java 的 Rhino 引擎，Android 与 JVM 单测都可运行
+    implementation("org.mozilla:rhino:1.7.15.1")
     // 聊天公式渲染：JLatexMath 的 Android 版，把 LaTeX 画成位图（资源与字体在 AAR 内）
     implementation("ru.noties:jlatexmath-android:0.2.0")
     // 清单验签：Ed25519。java.security 原生 Ed25519 要 API 33+（minSdk 26 不够），

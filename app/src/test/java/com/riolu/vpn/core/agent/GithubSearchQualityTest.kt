@@ -99,4 +99,36 @@ class GithubSearchQualityTest {
         assertTrue(prompt.text.contains("scratch(action=write_memory)"))
         assertTrue(prompt.text.contains("scratch(action=clear)"))
     }
+
+    @Test
+    fun GitHub站内兜底查询与失败归因() {
+        assertEquals("个人主页 新拟态 site:github.com", WebSearchOptimizer.buildGithubFallbackQuery("个人主页 新拟态"))
+        assertEquals(
+            "新拟态主页 site:github.com",
+            WebSearchOptimizer.buildGithubFallbackQuery("找 GitHub 上开源的新拟态主页项目"),
+        )
+        assertEquals(
+            SearchFailureCode.BLOCKED_BY_FILTER,
+            SearchFailureClassifier.classify(listOf("HTTP 403：The request was rejected because it was considered high risk")),
+        )
+        assertEquals(
+            SearchFailureCode.RATE_LIMITED,
+            SearchFailureClassifier.classify(listOf("HTTP 403：API rate limit exceeded for 1.2.3.4")),
+        )
+        assertEquals(
+            SearchFailureCode.AUTH_REQUIRED,
+            SearchFailureClassifier.classify(listOf("HTTP 401：Bad credentials")),
+        )
+        assertEquals(
+            SearchFailureCode.NETWORK_ERROR,
+            SearchFailureClassifier.classify(listOf("连接超时")),
+        )
+        assertEquals(
+            SearchFailureCode.EMPTY_RESULT,
+            SearchFailureClassifier.classify(listOf("没有找到匹配仓库")),
+        )
+        assertFalse(SearchFailureClassifier.isRetryable("HTTP 403：The request was rejected because it was considered high risk"))
+        assertTrue(SearchFailureClassifier.isRetryable("连接超时"))
+        assertTrue(SearchFailureClassifier.describe(SearchFailureCode.BLOCKED_BY_FILTER).contains("github.com"))
+    }
 }

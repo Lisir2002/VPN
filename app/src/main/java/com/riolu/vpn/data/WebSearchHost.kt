@@ -4,6 +4,8 @@ import com.riolu.vpn.core.agent.ContainerFiles
 import com.riolu.vpn.core.agent.ContainerHttp
 import com.riolu.vpn.core.agent.GitHubSearchPage
 import com.riolu.vpn.core.agent.ScratchWorkspace
+import com.riolu.vpn.core.agent.SearchFailureClassifier
+import com.riolu.vpn.core.agent.SearchFailureCode
 import com.riolu.vpn.core.agent.SearchProviderConfig
 import com.riolu.vpn.core.agent.ToolOutcome
 import com.riolu.vpn.core.agent.WebSearchHit
@@ -155,14 +157,19 @@ internal class WebSearchHost(
         val apiUrl = "https://api.github.com/search/repositories?q=" + encode(query) +
             "&sort=stars&order=desc&per_page=" + candidateLimit
         val failures = mutableListOf<String>()
+        val signals = mutableListOf<String>()
         var page: GitHubSearchPage? = null
         var channel = ""
+
+        // 通道一：GitHub 网页搜索
         try {
             val html = fetchTextRetry(
                 htmlUrl,
                 mapOf(
                     "User-Agent" to mobileUserAgent,
                     "Accept" to "text/html,application/xhtml+xml",
+                    "Accept-Language" to "zh-CN,zh;q=0.9,en;q=0.8",
+                    "Referer" to "https://github.com/",
                 ),
                 "GET",
                 null,
@@ -172,14 +179,21 @@ internal class WebSearchHost(
             if (parsed.parsed) {
                 page = parsed
                 channel = "网页搜索"
+                if (parsed.error.isNotBlank()) signals += parsed.error
             } else {
-                failures += "网页搜索解析失败：" + parsed.error.ifBlank { "未找到结果数据" }
+                val detail = parsed.error.ifBlank { "未找到结果数据" }
+                failures += "网页搜索：" + detail
+                signals += detail
+                signals += html.take(4000)
             }
         } catch (error: Throwable) {
             error.rethrowIfCancellation()
-            failures += "网页搜索请求失败：" + (error.message ?: "未知原因")
+            val detail = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+            failures += "网页搜索：" + detail
+            signals += detail
         }
-        // 网页通道不可用时才回退到公开 API，并且只请求一次，避免在限流时重复消耗额度
+
+        // 通道二：公开 REST API（仅瞬时故障自动重试；风控/限流只请求一次）
         if (page == null) {
             try {
                 val json = fetchTextRetry(
@@ -187,43 +201,98 @@ internal class WebSearchHost(
                     mapOf(
                         "Accept" to "application/vnd.github+json",
                         "User-Agent" to "RioluVPN",
+                        "X-GitHub-Api-Version" to "2022-11-28",
                     ),
                     "GET",
                     null,
-                    1,
+                    2,
                 )
                 val parsed = WebSearchParser.parseGitHubPage(json, candidateLimit)
                 if (parsed.parsed) {
                     page = parsed
                     channel = "公开 API"
+                    if (parsed.error.isNotBlank()) signals += parsed.error
                 } else {
-                    failures += "API 返回错误：" + parsed.error.ifBlank { "解析失败" }
+                    val detail = parsed.error.ifBlank { "解析失败" }
+                    failures += "公开 API：" + detail
+                    signals += detail
+                    signals += json.take(2000)
                 }
             } catch (error: Throwable) {
                 error.rethrowIfCancellation()
-                failures += "API 请求失败：" + (error.message ?: "未知原因")
+                val detail = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+                failures += "公开 API：" + detail
+                signals += detail
             }
         }
+
+        // 通道三：直连失败或确实没有匹配时，用 Bing 的 site:github.com 站内检索兜底
+        var fallbackHits: List<WebSearchHit> = emptyList()
+        val fallbackQuery = WebSearchOptimizer.buildGithubFallbackQuery(text)
+        val needsFallback = page?.hits.isNullOrEmpty()
+        if (needsFallback && fallbackQuery.isNotBlank()) {
+            try {
+                val raw = bingSearch(fallbackQuery, candidateLimit)
+                val githubOnly = raw.filter { isGithubResult(it.url) }
+                fallbackHits = WebSearchOptimizer.rank(
+                    text,
+                    listOf(githubOnly),
+                    count,
+                    maxPerDomain = count,
+                )
+                if (fallbackHits.isEmpty()) {
+                    failures += "Bing 站内兜底：未返回 github.com 结果"
+                    signals += "Bing 站内兜底未找到结果"
+                }
+            } catch (error: Throwable) {
+                error.rethrowIfCancellation()
+                val detail = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+                failures += "Bing 站内兜底：" + detail
+                signals += detail
+            }
+        }
+
+        if (fallbackHits.isNotEmpty()) {
+            val excerpts = fetchExcerpts(fallbackHits, topPages, text)
+            val prefix = if (page == null) {
+                val code = SearchFailureClassifier.classify(signals)
+                "GitHub 直连通道不可用 [" + code.name + "]，已自动改用 Bing 站内检索"
+            } else {
+                "GitHub 直接搜索没有匹配结果 [EMPTY_RESULT]，已自动改用 Bing 站内检索"
+            }
+            return ToolOutcome(
+                prefix + "「" + text + "」共 " + fallbackHits.size +
+                    " 条结果（通道：Bing 站内兜底，已去重并重排）：\n\n" +
+                    formatHitsBody(fallbackHits, excerpts),
+            )
+        }
+
         val resultPage = page
         if (resultPage == null) {
-            val detail = failures.joinToString("；")
-            RioluLogger.w("AgentToolHost", "GitHub 搜索两个通道均失败：" + detail.take(400))
+            val code = SearchFailureClassifier.classify(signals)
+            val detail = failures.joinToString("；").take(500)
+            RioluLogger.w("AgentToolHost", "GitHub 搜索三个通道均失败 [" + code.name + "]：" + detail.take(400))
             return ToolOutcome(
-                "GitHub 搜索失败：已自动尝试网页搜索和公开 API 两个通道，均未成功（" + detail.take(500) +
-                    "）。如果提示限流或访问限制，请稍后重试；也可以换用更具体的关键词。",
+                "GitHub 搜索失败 [" + code.name + "]：已自动尝试网页搜索、公开 API 和 Bing 站内兜底，均未成功。\n" +
+                    "失败详情：" + detail + "\n建议：" + SearchFailureClassifier.describe(code),
                 true,
             )
         }
         val hits = WebSearchOptimizer.rank(text, listOf(resultPage.hits), count)
         if (hits.isEmpty()) {
+            val code = if (resultPage.error.isNotBlank()) {
+                SearchFailureClassifier.classify(listOf(resultPage.error))
+            } else {
+                SearchFailureCode.EMPTY_RESULT
+            }
             val hint = if (resultPage.error.isNotBlank()) {
                 "（GitHub 返回提示：" + resultPage.error.take(200) + "）"
             } else {
                 ""
             }
             return ToolOutcome(
-                "在 GitHub 开源搜索没有找到「" + text + "」的相关仓库" + hint + "。" + queryNote +
-                    "；可以换用更具体的关键词（例如项目名、技术栈或功能名）再试。",
+                "在 GitHub 开源搜索没有找到「" + text + "」的相关仓库 [" + code.name + "]" + hint + "。" +
+                    queryNote + "\n建议：" + SearchFailureClassifier.describe(code),
             )
         }
         val excerpts = fetchExcerpts(hits, topPages, text)
@@ -232,6 +301,11 @@ internal class WebSearchHost(
                 " 条结果（通道：" + channel + "，已去重并重排）：\n\n" +
                 formatHitsBody(hits, excerpts),
         )
+    }
+
+    private fun isGithubResult(url: String): Boolean {
+        val domain = WebSearchOptimizer.domainOf(url)
+        return domain == "github.com" || domain.endsWith(".github.com")
     }
 
     private suspend fun searchDouyin(
