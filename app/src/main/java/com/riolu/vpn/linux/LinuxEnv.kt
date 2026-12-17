@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -36,6 +37,8 @@ class LinuxEnv(private val context: Context) {
     private var installJob: Job? = null
     private val provisionMutex = Mutex()
     private val curlMutex = Mutex()
+    /** 容器里的 apk 共用同一把锁，避免记忆库预置与模型装软件同时写包数据库而互相报错 */
+    private val apkMutex = Mutex()
 
     @Volatile
     private var provisionError: String? = null
@@ -82,9 +85,14 @@ class LinuxEnv(private val context: Context) {
     fun install() {
         if (installJob?.isActive == true) return
         installJob = scope.launch {
-            if (store.install()) {
-                // 容器装好后立刻预置 PostgreSQL 向量记忆库，不等到第一次调用再下载
-                ensureProvisioned()
+            if (!store.install()) return@launch
+            // 容器解包后立刻预置 PostgreSQL 向量记忆库，预置完才算安装完成
+            store.markProvisioning()
+            val provisioned = ensureProvisioned()
+            if (provisioned) {
+                store.markReady()
+            } else {
+                store.markProvisionFailed(provisionError ?: "容器记忆库预置失败，请检查网络后重试")
             }
         }
     }
@@ -103,11 +111,14 @@ class LinuxEnv(private val context: Context) {
             store.prepareDirs()
             prepareContainerDns()
             RioluLogger.i("LinuxEnv", "为容器补充 HTTP 客户端 curl")
-            val result = runInternal(
-                command = "apk add --no-cache curl >/var/lib/riolu/apk-curl.log 2>&1 || { tail -n 20 /var/lib/riolu/apk-curl.log; exit 1; }",
-                timeoutMs = 180_000L,
-                fakeRoot = true,
-            )
+            val result = apkMutex.withLock {
+                prepareApkMirrorLocked()
+                runInternal(
+                    command = "apk add --no-cache curl >/var/lib/riolu/apk-curl.log 2>&1 || { tail -n 20 /var/lib/riolu/apk-curl.log; exit 1; }",
+                    timeoutMs = 180_000L,
+                    fakeRoot = true,
+                )
+            }
             if (result.exitCode == 0 && hasCurl()) {
                 true
             } else {
@@ -138,8 +149,40 @@ class LinuxEnv(private val context: Context) {
         } else {
             store.install()
         }
-        if (ready) ensureProvisioned()
-        return ready
+        if (!ready) return false
+        if (isProvisioned()) {
+            if (store.state.value !is LinuxEnvState.Ready) store.markReady()
+            return true
+        }
+        store.markProvisioning()
+        val provisioned = ensureProvisioned()
+        if (provisioned) {
+            store.markReady()
+        } else {
+            store.markProvisionFailed(provisionError ?: "容器记忆库预置失败，请检查网络后重试")
+        }
+        return provisioned
+    }
+
+    /** 串行执行会写入包数据库的 apk 命令，避免和记忆库预置互相抢锁，并支持逐块回传输出 */
+    suspend fun runApk(
+        command: String,
+        timeoutMs: Long,
+        onOutput: (suspend (String) -> Unit)? = null,
+    ): RunResult = apkMutex.withLock {
+        prepareApkMirrorLocked()
+        runInternal(command, timeoutMs, fakeRoot = true, onOutput = onOutput)
+    }
+
+    /** 第一次安装包前探测并切换到可用的国内镜像，之后靠标记文件跳过 */
+    private suspend fun prepareApkMirrorLocked() {
+        val marker = File(store.rootfsDir, ContainerProvision.MIRROR_MARKER.removePrefix("/"))
+        if (marker.isFile) return
+        runCatching {
+            runInternal(ContainerProvision.mirrorScript(), 60_000L, fakeRoot = true)
+        }.onFailure { error ->
+            RioluLogger.w("LinuxEnv", "探测 apk 国内镜像失败，将沿用默认软件源：" + (error.message ?: "未知原因"))
+        }
     }
 
     /**
@@ -162,11 +205,14 @@ class LinuxEnv(private val context: Context) {
                 RioluLogger.i("LinuxEnv", "升级容器 PostgreSQL 记忆库表结构：$previousSchema → ${ContainerProvision.SCHEMA_VERSION}")
             } else {
                 RioluLogger.i("LinuxEnv", "开始预置容器 PostgreSQL 记忆库")
-                val packages = runInternal(
-                    command = ContainerProvision.packageScript(context.applicationInfo.uid),
-                    timeoutMs = 300_000L,
-                    fakeRoot = true,
-                )
+                val packages = apkMutex.withLock {
+                    prepareApkMirrorLocked()
+                    runInternal(
+                        command = ContainerProvision.packageScript(context.applicationInfo.uid),
+                        timeoutMs = 300_000L,
+                        fakeRoot = true,
+                    )
+                }
                 if (packages.exitCode != 0) {
                     provisionError = "安装 PostgreSQL 组件失败：" + packages.output.trim().take(600)
                     RioluLogger.w("LinuxEnv", "PostgreSQL 组件安装失败：${packages.output.take(800)}")
@@ -204,7 +250,12 @@ class LinuxEnv(private val context: Context) {
     suspend fun runUnprivileged(command: String, timeoutMs: Long): RunResult =
         runInternal(command, timeoutMs, fakeRoot = false)
 
-    private suspend fun runInternal(command: String, timeoutMs: Long, fakeRoot: Boolean): RunResult {
+    private suspend fun runInternal(
+        command: String,
+        timeoutMs: Long,
+        fakeRoot: Boolean,
+        onOutput: (suspend (String) -> Unit)? = null,
+    ): RunResult {
         if (!store.isInstalled()) {
             return RunResult("本地 Linux 环境还没装好，请先在「我的 → Linux 环境」里下载安装。", 127)
         }
@@ -222,7 +273,22 @@ class LinuxEnv(private val context: Context) {
             workspaceId = workspaceId,
         ) ?: return RunResult("隔离进程当前不可用，命令未执行（不会退回应用主进程运行）。", 126)
         return try {
-            session.waitFor(timeoutMs)
+            coroutineScope {
+                val collector = onOutput?.let { callback ->
+                    launch(Dispatchers.IO) {
+                        session.events.collect { event ->
+                            if (event is LinuxEvent.Output) {
+                                callback(String(event.bytes, Charsets.UTF_8))
+                            }
+                        }
+                    }
+                }
+                try {
+                    session.waitFor(timeoutMs)
+                } finally {
+                    collector?.cancel()
+                }
+            }
         } finally {
             session.close()
         }

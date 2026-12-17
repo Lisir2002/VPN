@@ -12,6 +12,7 @@ import com.riolu.vpn.core.agent.AskUser
 import com.riolu.vpn.core.agent.ContextCompressionEngine
 import com.riolu.vpn.core.agent.ContextCompressionPlan
 import com.riolu.vpn.core.agent.ToolOutcome
+import com.riolu.vpn.core.agent.ToolProgressReporter
 import com.riolu.vpn.core.agent.normalizeLegacyCancellationMessage
 import com.riolu.vpn.core.agent.prompt.AgentPromptBuilder
 import com.riolu.vpn.core.agent.prompt.AgentPromptContext
@@ -39,6 +40,7 @@ import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.AiChatEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -477,6 +479,9 @@ class ChatViewModel(
             val calls = mutableListOf<AiToolCall>()
             val thinkingBlocks = mutableListOf<String>()
             val reasoningItems = LinkedHashMap<String, String>()
+            var streamOpsId: String? = null
+            var streamOpsStartedAt = 0L
+            val streamOpsItems = LinkedHashMap<String, ChatOp>()
             val availableSpecs = repo.agentTools.map { it.spec }.filterNot {
                 listToolsExhausted && it.name == "list_tools"
             }
@@ -504,6 +509,31 @@ class ChatViewModel(
                     }
 
                     is AiChatEvent.ToolCall -> calls += event.call
+
+                    is AiChatEvent.ToolCallProgress -> {
+                        if (streamOpsId == null) {
+                            finalizeSegment()
+                            streamOpsId = UUID.randomUUID().toString()
+                            streamOpsStartedAt = System.currentTimeMillis()
+                            liveBlocks.add(
+                                ChatBlock.Operations(id = streamOpsId, items = emptyList(), durationMs = 0L),
+                            )
+                        }
+                        val tool = repo.agentTools.firstOrNull { it.spec.name == event.name }
+                        streamOpsItems[event.key] = ChatOp(
+                            id = streamOpsId!! + "_" + event.key,
+                            kind = tool?.kind ?: ChatOpKind.Tool,
+                            name = event.name,
+                            detail = streamingOpDetail(event),
+                            state = ChatOpState.Generating,
+                            progress = streamingOpProgress(event),
+                        )
+                        publishOps(
+                            opsId = streamOpsId!!,
+                            items = streamOpsItems.values.toList(),
+                            durationMs = (System.currentTimeMillis() - streamOpsStartedAt).coerceAtLeast(0L),
+                        )
+                    }
 
                     is AiChatEvent.ReasoningItem -> {
                         val id = runCatching { JSONObject(event.raw).optString("id") }.getOrDefault("")
@@ -543,7 +573,18 @@ class ChatViewModel(
             val roundThinking = liveThinking?.toString().orEmpty()
             finalizeSegment()
             val (results, nextHistory, foldedRounds) = runTools(
-                calls, history, toolRounds, callHistory, loopState,
+                calls = calls,
+                history = history,
+                completedRounds = toolRounds,
+                callHistory = callHistory,
+                loopState = loopState,
+                draftOpsId = streamOpsId,
+                draftItems = streamOpsItems.values.toList(),
+                draftDurationMs = if (streamOpsStartedAt > 0L) {
+                    (System.currentTimeMillis() - streamOpsStartedAt).coerceAtLeast(0L)
+                } else {
+                    0L
+                },
             )
             history = nextHistory
             if (foldedRounds) toolRounds.clear()
@@ -678,12 +719,24 @@ class ChatViewModel(
         completedRounds: List<AiToolRound>,
         callHistory: MutableMap<String, CallHistory>,
         loopState: LoopState,
+        draftOpsId: String? = null,
+        draftItems: List<ChatOp> = emptyList(),
+        draftDurationMs: Long = 0L,
     ): Triple<List<AiToolResult>, List<ChatMessage>, Boolean> {
-        val opsId = UUID.randomUUID().toString()
-        val items = calls.map { call ->
+        val existingDraftIndex = if (draftOpsId != null && draftItems.size == calls.size) {
+            liveBlocks.indexOfFirst { it is ChatBlock.Operations && it.id == draftOpsId }
+        } else {
+            -1
+        }
+        val opsId = if (existingDraftIndex >= 0) draftOpsId!! else UUID.randomUUID().toString()
+        val items = calls.mapIndexed { index, call ->
             val tool = repo.agentTools.firstOrNull { it.spec.name == call.name }
             ChatOp(
-                id = call.id,
+                id = if (existingDraftIndex >= 0) {
+                    draftItems.getOrNull(index)?.id ?: call.id
+                } else {
+                    call.id
+                },
                 kind = tool?.kind ?: ChatOpKind.Tool,
                 name = call.name,
                 detail = opDetail(tool, call),
@@ -691,7 +744,16 @@ class ChatViewModel(
                 args = call.arguments,
             )
         }.toMutableList()
-        liveBlocks.add(ChatBlock.Operations(id = opsId, items = items, durationMs = 0L))
+        if (existingDraftIndex >= 0) {
+            // 复用流式生成阶段已经展示的操作卡片，避免生成完成后又多出一张重复卡片
+            liveBlocks[existingDraftIndex] = ChatBlock.Operations(
+                id = opsId,
+                items = items,
+                durationMs = draftDurationMs,
+            )
+        } else {
+            liveBlocks.add(ChatBlock.Operations(id = opsId, items = items, durationMs = 0L))
+        }
         dirty = true
 
         val results = mutableListOf<AiToolResult>()
@@ -838,7 +900,22 @@ class ChatViewModel(
 
             val started = System.currentTimeMillis()
             val outcome = try {
-                tool.run(args)
+                withContext(
+                    ToolProgressReporter { update ->
+                        withContext(Dispatchers.Main.immediate) {
+                            if (index in items.indices) {
+                                val current = items[index]
+                                items[index] = current.copy(
+                                    progress = update.text.ifBlank { current.progress },
+                                    progressPercent = update.percent ?: current.progressPercent,
+                                )
+                                publishOps(opsId, items)
+                            }
+                        }
+                    },
+                ) {
+                    tool.run(args)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
@@ -851,6 +928,8 @@ class ChatViewModel(
             items[index] = items[index].copy(
                 state = if (outcome.isError) ChatOpState.Failed else ChatOpState.Done,
                 output = outcome.output,
+                progress = "",
+                progressPercent = null,
                 durationMs = System.currentTimeMillis() - started,
             )
             publishOps(opsId, items)
@@ -975,12 +1054,64 @@ class ChatViewModel(
     }
 
     /** 更新操作子组的内容 */
-    private fun publishOps(opsId: String, items: List<ChatOp>) {
+    private fun publishOps(opsId: String, items: List<ChatOp>, durationMs: Long? = null) {
         val index = liveBlocks.indexOfFirst { it is ChatBlock.Operations && it.id == opsId }
         if (index >= 0) {
-            liveBlocks[index] = ChatBlock.Operations(id = opsId, items = items, durationMs = 0L)
+            val previous = liveBlocks[index] as ChatBlock.Operations
+            liveBlocks[index] = ChatBlock.Operations(
+                id = opsId,
+                items = items,
+                durationMs = durationMs ?: previous.durationMs,
+            )
         }
         dirty = true
+    }
+
+    /** 工具参数还在流式生成时，给出贴近具体操作的文件/命令摘要 */
+    private fun streamingOpDetail(event: AiChatEvent.ToolCallProgress): String {
+        val path = event.pathHint.trim()
+        return when (event.name) {
+            "write_file" -> path.ifEmpty { "准备写入文件" }
+            "edit_file" -> path.ifEmpty { "准备修改文件" }
+            "read_file" -> path.ifEmpty { "准备读取文件" }
+            "shell" -> partialCommand(event.argumentsPreview).ifEmpty { "准备执行命令" }
+            "list_tools" -> "列出容器内可用工具"
+            else -> when {
+                path.isNotEmpty() -> path
+                else -> partialCommand(event.argumentsPreview).ifEmpty { "准备调用 " + event.name }
+            }
+        }
+    }
+
+    private fun partialCommand(preview: String): String {
+        if (preview.isBlank()) return ""
+        val match = COMMAND_PATTERN.find(preview) ?: return ""
+        return match.groupValues[1]
+            .replace("\\n", " ")
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .trim()
+            .take(200)
+    }
+
+    private fun streamingOpProgress(event: AiChatEvent.ToolCallProgress): String {
+        val unit = when (event.name) {
+            "write_file", "edit_file" -> "文件内容"
+            "shell" -> "命令"
+            else -> "调用参数"
+        }
+        if (event.argumentsLength <= 0) return "等待模型输出" + unit + "…"
+        return "正在生成" + unit + " · 已输出 " + formatCount(event.argumentsLength) + " 字符"
+    }
+
+    private fun formatCount(value: Int): String {
+        val raw = value.toString()
+        val builder = StringBuilder()
+        raw.forEachIndexed { index, ch ->
+            if (index > 0 && (raw.length - index) % 3 == 0) builder.append(',')
+            builder.append(ch)
+        }
+        return builder.toString()
     }
 
     private fun publishLive() {
@@ -1024,12 +1155,16 @@ class ChatViewModel(
         block.copy(
             items = block.items.map { op ->
                 val waitingApproval = op.approval == ChatApproval.Pending
-                if (op.state != ChatOpState.Running && !waitingApproval) return@map op
+                val inProgress = op.state == ChatOpState.Running || op.state == ChatOpState.Generating
+                if (!inProgress && !waitingApproval) return@map op
                 op.copy(
                     state = ChatOpState.Failed,
                     approval = if (waitingApproval) ChatApproval.Denied else op.approval,
+                    progress = "",
+                    progressPercent = null,
                     output = when {
                         waitingApproval -> "已停止，未执行这次调用。"
+                        op.state == ChatOpState.Generating -> "已停止，没有生成完整参数，这次调用未执行。"
                         op.output.isNotBlank() -> op.output
                         else -> "已停止，没有拿到完整结果。"
                     },
@@ -1194,6 +1329,7 @@ class ChatViewModel(
         private const val TOOL_LOG_TAG = "RioluAgent"
         private const val CONTEXT_COMPRESS_TOOL = "context_compress"
         private const val ASK_USER_TOOL = "ask_user"
+        private val COMMAND_PATTERN = Regex("\"command\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)(?:\"|$)")
 
         /** 一轮回答里最多允许模型来回调用工具的次数，超过后给出提示并保留过程 */
         private const val MAX_ROUNDS = 24

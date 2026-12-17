@@ -167,6 +167,11 @@ class AiChatClientTest {
             val events = AiChatClient.stream(provider, "mimo-v2.6-flash", baseTurn).toList()
             val call = events.filterIsInstance<AiChatEvent.ToolCall>().single().call
             assertEquals("call_real_1", call.id)
+            val progress = events.filterIsInstance<AiChatEvent.ToolCallProgress>().filter { it.name == "write_file" }
+            assertTrue(progress.isNotEmpty())
+            assertEquals("index.html", progress.last().pathHint)
+            assertTrue(progress.last().argumentsLength > 0)
+            assertTrue(events.indexOf(progress.first()) < events.indexOfFirst { it is AiChatEvent.ToolCall })
             server.takeRequest()
 
             val second = AiTurn(
@@ -382,6 +387,42 @@ class AiChatClientTest {
             assertEquals("先写文件", content.getJSONObject(0).getString("thinking"))
             assertEquals("sig_abc", content.getJSONObject(0).getString("signature"))
             assertEquals("tool_use", content.getJSONObject(1).getString("type"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun OpenAI流式写文件参数期间持续推送进度() = runBlocking {
+        val server = MockWebServer()
+        val chunks = buildString {
+            append("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"index.html\\\",\\\"content\\\":\\\"\"}}]}}]}\n\n")
+            repeat(5) { index ->
+                append("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"<section>段落$index 内容占位符占位符占位符</section>\"}}]}}]}\n\n")
+            }
+            append("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+        }
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(chunks))
+        server.start()
+        try {
+            val provider = AiProvider(
+                id = "relay",
+                name = "Relay",
+                apiKey = "k",
+                baseUrl = server.url("/v1").toString().trimEnd('/'),
+            )
+            val events = AiChatClient.stream(
+                provider,
+                "mimo-v2.6-pro",
+                AiTurn(history = listOf(userMessage("写主页")), systemPrompt = "规则"),
+            ).toList()
+            val progress = events.filterIsInstance<AiChatEvent.ToolCallProgress>()
+            assertTrue(progress.size >= 2)
+            assertEquals("write_file", progress.first().name)
+            assertTrue(progress.any { it.pathHint == "index.html" })
+            assertTrue(progress.zipWithNext().all { (a, b) -> b.argumentsLength >= a.argumentsLength })
+            assertTrue(progress.last().argumentsLength > progress.first().argumentsLength)
+            assertEquals(1, events.filterIsInstance<AiChatEvent.ToolCall>().size)
         } finally {
             server.shutdown()
         }

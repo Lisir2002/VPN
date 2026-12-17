@@ -33,6 +33,14 @@ sealed interface AiChatEvent {
     data class Thinking(val delta: String) : AiChatEvent
     data class Text(val delta: String) : AiChatEvent
     data class ToolCall(val call: AiToolCall) : AiChatEvent
+    /** 工具调用参数仍在流式生成时推送的节流进度，用于界面实时展示正在写文件等状态 */
+    data class ToolCallProgress(
+        val key: String,
+        val name: String,
+        val argumentsLength: Int,
+        val pathHint: String,
+        val argumentsPreview: String,
+    ) : AiChatEvent
     /** Responses 协议返回的推理条目原文，后续请求要按原结构回传 */
     data class ReasoningItem(val raw: String) : AiChatEvent
     /** Anthropic 协议返回的思考块原文，带签名时后续请求要原样回传 */
@@ -111,7 +119,17 @@ object AiChatClient {
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
                     var errorSent = false
-                    val calls = ToolCallCollector()
+                    val calls = ToolCallCollector { progress ->
+                        trySend(
+                            AiChatEvent.ToolCallProgress(
+                                key = progress.key,
+                                name = progress.name,
+                                argumentsLength = progress.argumentsLength,
+                                pathHint = progress.pathHint,
+                                argumentsPreview = progress.argumentsPreview,
+                            ),
+                        )
+                    }
                     fun emit(event: AiChatEvent) {
                         if (event is AiChatEvent.Error) errorSent = true
                         trySend(event)
@@ -1250,7 +1268,17 @@ object AiChatClient {
      * Response API 按条目 id 给增量，Gemini 直接给完整参数。
      * 这里统一按 key 累积，最后一次性取出。
      */
-    private class ToolCallCollector {
+    data class ToolProgress(
+        val key: String,
+        val name: String,
+        val argumentsLength: Int,
+        val pathHint: String,
+        val argumentsPreview: String,
+    )
+
+    private class ToolCallCollector(
+        private val onProgress: ((ToolProgress) -> Unit)? = null,
+    ) {
 
         private val order = mutableListOf<String>()
         private val items = mutableMapOf<String, MutableCall>()
@@ -1278,15 +1306,61 @@ object AiChatClient {
 
         fun appendName(key: String, name: String) {
             val item = builder(key)
-            if (item.name.isEmpty()) item.name = name
+            if (item.name.isEmpty()) {
+                item.name = name
+                emitProgress(key, force = true)
+            }
         }
 
         fun appendArgs(key: String, delta: String) {
-            builder(key).args.append(delta)
+            val item = builder(key)
+            item.args.append(delta)
+            emitProgress(key, force = false)
         }
 
         fun setArgs(key: String, args: String) {
-            builder(key).args = StringBuilder(args)
+            val item = builder(key)
+            item.args = StringBuilder(args)
+            emitProgress(key, force = true)
+        }
+
+        /** 按时间与字符增量节流，避免大段文件内容流式输出时刷爆界面刷新 */
+        private fun emitProgress(key: String, force: Boolean) {
+            val callback = onProgress ?: return
+            val item = items[key] ?: return
+            if (item.name.isEmpty()) return
+            val now = System.currentTimeMillis()
+            val length = item.args.length
+            // 补齐参数时一旦路径已经出现就立刻刷新，让界面尽早显示文件名
+            val pathHint = extractPathHint(item.args)
+            val pathChanged = pathHint.isNotEmpty() && pathHint != item.lastPathHint
+            if (!force && !pathChanged) {
+                if (now - item.lastEmitAt < PROGRESS_INTERVAL_MS && length - item.lastEmitLength < PROGRESS_STEP_CHARS) {
+                    return
+                }
+            }
+            item.lastEmitAt = now
+            item.lastEmitLength = length
+            item.lastPathHint = pathHint
+            callback(
+                ToolProgress(
+                    key = key,
+                    name = item.name,
+                    argumentsLength = length,
+                    pathHint = pathHint,
+                    argumentsPreview = item.args.substring(0, minOf(item.args.length, PROGRESS_PREVIEW_CHARS)),
+                ),
+            )
+        }
+
+        private fun extractPathHint(args: StringBuilder): String {
+            if (args.isEmpty()) return ""
+            val head = args.substring(0, minOf(args.length, 4096))
+            val match = PATH_PATTERN.find(head) ?: return ""
+            return match.groupValues[1]
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+                .take(200)
         }
 
         /** 取出并移除某个 key 上的调用 */
@@ -1314,6 +1388,16 @@ object AiChatClient {
             var id: String = ""
             var name: String = ""
             var args: StringBuilder = StringBuilder()
+            var lastEmitAt: Long = 0L
+            var lastEmitLength: Int = 0
+            var lastPathHint: String = ""
+        }
+
+        companion object {
+            private const val PROGRESS_INTERVAL_MS = 140L
+            private const val PROGRESS_STEP_CHARS = 120
+            private const val PROGRESS_PREVIEW_CHARS = 200
+            private val PATH_PATTERN = Regex("\"path\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)(?:\"|$)")
         }
     }
 

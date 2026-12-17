@@ -27,6 +27,8 @@ import com.riolu.vpn.core.agent.MemoryRecord
 import com.riolu.vpn.core.agent.MemoryVector
 import com.riolu.vpn.core.agent.ToolHost
 import com.riolu.vpn.core.agent.ToolOutcome
+import com.riolu.vpn.core.agent.ToolProgressReporter
+import com.riolu.vpn.core.agent.ToolProgressUpdate
 import com.riolu.vpn.core.agent.UrlGuard
 import com.riolu.vpn.core.agent.WebSearchHit
 import com.riolu.vpn.core.agent.WebSearchParser
@@ -242,7 +244,9 @@ class AgentToolHost(
             }
         }
         val mode = if (append) "追加" else "写入"
-        return ToolOutcome("已在容器内" + mode + " " + cleaned + "（" + content.length + " 字符）")
+        return ToolOutcome(
+            "已在容器内" + mode + " " + cleaned + "（容器内路径 " + guest + "，" + content.length + " 字符）",
+        )
     }
 
     override suspend fun editFile(
@@ -1041,6 +1045,7 @@ class AgentToolHost(
         val raw = packages.trim()
         val tokens = if (raw.isEmpty()) emptyList() else raw.split(Regex("\\s+")).filter { it.isNotEmpty() }
         val validName = Regex("^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+        val reporter = currentCoroutineContext()[ToolProgressReporter]
         val command: String
         val timeout: Long
         when (verb) {
@@ -1075,18 +1080,31 @@ class AgentToolHost(
                 if (tokens.isEmpty()) return ToolOutcome("请在 packages 里填写要安装的包名，例如 curl 或 git", true)
                 val bad = tokens.firstOrNull { !validName.matches(it) }
                 if (bad != null) return ToolOutcome("包名不合法：" + bad, true)
-                command = "apk add --no-cache " + tokens.joinToString(" ")
+                command = "apk --progress add --no-cache " + tokens.joinToString(" ") + " 2>&1"
                 timeout = 240_000L
             }
 
             "update" -> {
-                command = "apk update"
+                command = "apk --progress update 2>&1"
                 timeout = 120_000L
             }
 
             else -> return ToolOutcome("不支持的 action：" + action + "，可用 search / info / list / install / update", true)
         }
-        val result = linux.run(command, timeout)
+        val result = if (verb == "install" || verb == "update") {
+            val parser = ApkProgressParser()
+            val initial = if (verb == "install") "正在解析软件包索引…" else "正在更新软件包索引…"
+            reporter?.onProgress?.invoke(ToolProgressUpdate(percent = null, text = initial))
+            val outcome = linux.runApk(command, timeout) { chunk ->
+                parser.feed(chunk)?.let { update -> reporter?.onProgress?.invoke(update) }
+            }
+            parser.finish(outcome.exitCode == 0).let { update ->
+                reporter?.onProgress?.invoke(update)
+            }
+            outcome
+        } else {
+            linux.run(command, timeout)
+        }
         if (verb == "install" && result.exitCode == 0) {
             cachedContainerTools = null
             cachedContainerToolsAt = 0L

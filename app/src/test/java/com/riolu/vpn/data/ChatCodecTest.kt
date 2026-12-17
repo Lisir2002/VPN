@@ -112,6 +112,35 @@ class ChatCodecTest {
     }
 
     @Test
+    fun 编解码保留生成中状态与实时进度() {
+        val message = ChatMessage(
+            id = "m-progress",
+            role = ChatRole.Assistant,
+            createdAt = 1L,
+            blocks = listOf(
+                ChatBlock.Operations(
+                    id = "ops-progress",
+                    items = listOf(
+                        ChatOp(
+                            id = "call-1",
+                            name = "write_file",
+                            detail = "index.html",
+                            state = ChatOpState.Generating,
+                            progress = "正在生成文件内容 · 已输出 1,024 字符",
+                            progressPercent = 42,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val decoded = ChatCodec.decode(ChatCodec.encode(listOf(message))).single()
+        val op = (decoded.blocks.single() as ChatBlock.Operations).items.single()
+        assertEquals(ChatOpState.Generating, op.state)
+        assertEquals("正在生成文件内容 · 已输出 1,024 字符", op.progress)
+        assertEquals(42, op.progressPercent)
+    }
+
+    @Test
     fun 字段缺失与损坏JSON回落默认值() {
         assertTrue(ChatCodec.decode(null).isEmpty())
         assertTrue(ChatCodec.decode("不是 JSON").isEmpty())

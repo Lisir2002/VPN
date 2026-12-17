@@ -25,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -154,6 +155,14 @@ internal fun ToolDetailSheet(
 
             Spacer(modifier = Modifier.height(RioluSpace.md))
 
+            // 下载安装类工具：单独一行展示实时进度条与百分比
+            val showProgress = (op.state == ChatOpState.Running || op.state == ChatOpState.Generating) &&
+                (op.progressPercent != null || op.progress.isNotBlank())
+            if (showProgress) {
+                DownloadProgressRow(op)
+                Spacer(modifier = Modifier.height(RioluSpace.sm))
+            }
+
             // 请求
             DetailSection(
                 title = "请求",
@@ -197,9 +206,14 @@ internal fun ToolDetailSheet(
             ) {
                 if (response.isBlank()) {
                     EmptyHint(
-                        icon = if (op.state == ChatOpState.Running) RioluIcons.chevronRight else RioluIcons.cube,
+                        icon = if (op.state == ChatOpState.Running || op.state == ChatOpState.Generating) {
+                            RioluIcons.chevronRight
+                        } else {
+                            RioluIcons.cube
+                        },
                         text = emptyResponseHint(op),
-                        trailingSpinner = op.state == ChatOpState.Running && op.approval != ChatApproval.Pending,
+                        trailingSpinner = (op.state == ChatOpState.Running || op.state == ChatOpState.Generating) &&
+                            op.approval != ChatApproval.Pending,
                     )
                 } else {
                     DetailCodeBlock(
@@ -208,6 +222,59 @@ internal fun ToolDetailSheet(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DownloadProgressRow(op: ChatOp) {
+    val t = LocalTokens.current
+    val percent = op.progressPercent?.coerceIn(0, 100)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(t.bgFill)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = op.progress.ifBlank { "正在下载安装包…" },
+                style = RioluType.captionLarge.copy(fontWeight = FontWeight.Medium),
+                color = t.textPrimary,
+                modifier = Modifier.weight(1f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (percent != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = percent.toString() + "%",
+                    style = RioluType.captionLarge.copy(fontWeight = FontWeight.Medium),
+                    color = t.textPrimary,
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        if (percent != null) {
+            LinearProgressIndicator(
+                progress = { percent / 100f },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = t.textPrimary,
+                trackColor = t.divider,
+            )
+        } else {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = t.textPrimary,
+                trackColor = t.divider,
+            )
         }
     }
 }
@@ -354,7 +421,8 @@ private fun StatusChip(op: ChatOp) {
     val (text, color) = when {
         waiting -> "等待确认" to t.textSecondary
         op.state == ChatOpState.Done -> "已完成" to t.successColor
-        op.state == ChatOpState.Running -> "执行中" to t.textSecondary
+        op.state == ChatOpState.Generating -> opStatusText(op) to t.textSecondary
+        op.state == ChatOpState.Running -> opStatusText(op) to t.textSecondary
         else -> "失败" to t.dangerColor
     }
     Row(
@@ -379,7 +447,7 @@ private fun StatusChip(op: ChatOp) {
                 modifier = Modifier.size(12.dp),
             )
 
-            op.state == ChatOpState.Running -> CircularProgressIndicator(
+            op.state == ChatOpState.Running || op.state == ChatOpState.Generating -> CircularProgressIndicator(
                 modifier = Modifier.size(10.dp),
                 strokeWidth = 1.5.dp,
                 color = color,
@@ -499,7 +567,8 @@ private fun emptyRequestHint(op: ChatOp): String = when {
 private fun emptyResponseHint(op: ChatOp): String = when {
     op.approval == ChatApproval.Pending -> "等待你确认后才开始执行。"
     op.approval == ChatApproval.Denied -> "你拒绝了这次调用，因此没有执行。"
-    op.state == ChatOpState.Running -> "正在执行，结果返回后会显示在这里…"
+    op.state == ChatOpState.Generating -> opGeneratingLabel(op) + "，完成后会显示在这里…"
+    op.state == ChatOpState.Running -> opRunningLabel(op) + "，结果返回后会显示在这里…"
     op.state == ChatOpState.Failed -> "这次调用失败了，但没有返回具体错误信息。"
     else -> "工具已执行完成，没有返回任何内容。"
 }
