@@ -29,3 +29,9 @@
     public static int d(...);
     public static int v(...);
 }
+
+# Code Mode 脚本引擎：Rhino 的 Java 互操作辅助类引用了 Android 不提供的 java.beans，
+# 沙箱本身已禁用 Java 访问，这里忽略缺失类并保留引擎实现，避免 R8 裁剪掉反射用到的类
+-keep class org.mozilla.javascript.** { *; }
+-dontwarn java.beans.**
+-dontwarn org.mozilla.javascript.**
