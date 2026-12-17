@@ -52,6 +52,8 @@ data class AgentPromptContext(
     val userInstructions: String = "",
     val workspaceInstructions: String = "",
     val todoSummary: String = "",
+    val scratchPath: String = "",
+    val scratchMemory: String = "",
     val memories: List<String> = emptyList(),
     val extraBlocks: Map<String, String> = emptyMap(),
 ) {

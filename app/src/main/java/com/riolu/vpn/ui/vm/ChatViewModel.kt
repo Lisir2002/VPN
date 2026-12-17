@@ -36,6 +36,7 @@ import com.riolu.vpn.core.model.activeAiChat
 import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.linux.WorkspaceContext
+import com.riolu.vpn.core.agent.ScratchWorkspace
 import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.AiChatEvent
 import kotlinx.coroutines.CancellationException
@@ -367,7 +368,7 @@ class ChatViewModel(
             var stopped = false
             var failure: String? = null
             try {
-                withContext(WorkspaceContext(workspaceId)) {
+                withContext(WorkspaceContext(workspaceId, conversationId)) {
                     runRounds(active.provider, active.model, history)
                 }
             } catch (error: CancellationException) {
@@ -435,15 +436,21 @@ class ChatViewModel(
         var consecutiveBlocked = 0
         val lastUserText = initialHistory.lastOrNull { it.role == ChatRole.User }?.text.orEmpty()
         val promptStarted = System.currentTimeMillis()
-        val agentPrompt = runCatching { repo.buildAgentPrompt(model, lastUserText, workspaceId) }.getOrElse { error ->
+        val agentPrompt = runCatching {
+            repo.buildAgentPrompt(model, lastUserText, workspaceId, conversationId)
+        }.getOrElse { error ->
             RioluLogger.w(TOOL_LOG_TAG, "构建提示词失败，退回内置规则：" + (error.message ?: "未知原因"))
             AgentPromptBuilder().build(
                 AgentPromptContext(
                     model = model,
                     toolNames = repo.agentTools.map { it.spec.name }.toSet(),
+                    scratchPath = ScratchWorkspace.containerPath(conversationId),
                 ),
             )
         }
+        var lastScratchSnapshot = runCatching {
+            repo.scratchPromptSummary(workspaceId, conversationId)
+        }.getOrDefault("")
         RioluLogger.i(
             TOOL_LOG_TAG,
             "Agent 提示词：静态 " + agentPrompt.staticChars + " 字（hash " + agentPrompt.staticHash + "），动态 " +
@@ -486,10 +493,24 @@ class ChatViewModel(
                 listToolsExhausted && it.name == "list_tools"
             }
             val progress = buildProgressSummary(toolRounds)
+            val scratchSnapshot = runCatching {
+                repo.scratchPromptSummary(workspaceId, conversationId)
+            }.getOrDefault("")
+            val scratchUpdate = if (scratchSnapshot.isNotBlank() && scratchSnapshot != lastScratchSnapshot) {
+                lastScratchSnapshot = scratchSnapshot
+                "\n\n## 临时记忆更新（实时同步）\n" + scratchSnapshot
+            } else {
+                ""
+            }
+            val systemPrompt = buildString {
+                append(agentPrompt.text)
+                if (scratchUpdate.isNotEmpty()) append(scratchUpdate)
+                if (progress.isNotEmpty()) append(progress)
+            }
             val turn = AiTurn(
                 history = history,
                 tools = availableSpecs,
-                systemPrompt = if (progress.isEmpty()) agentPrompt.text else agentPrompt.text + progress,
+                systemPrompt = systemPrompt,
                 rounds = toolRounds.toList(),
             )
             repo.streamAiChat(provider, model, turn).collect { event ->
@@ -1009,6 +1030,27 @@ class ChatViewModel(
                     "memory" -> "查看长期记忆" + if (query.isNotEmpty()) " · $query" else ""
                     "rollback" -> "回滚工作区" + if (id.isNotEmpty()) " · $id" else " · 最近检查点"
                     else -> "工作区"
+                }
+            }
+            "extract_data" -> {
+                val action = args.optString("action").trim()
+                val path = args.optString("path").trim()
+                val key = args.optString("key").trim()
+                val script = args.optString("script").trim()
+                return when (action) {
+                    "json_get" -> "读取 JSON 字段" + if (key.isNotEmpty()) " · $key" else " · $path"
+                    "html_get" -> "提取网页内嵌数据" + if (script.isNotEmpty()) " · $script" else " · $path"
+                    else -> "查看数据结构" + if (path.isNotEmpty()) " · $path" else ""
+                }
+            }
+            "scratch" -> {
+                val action = args.optString("action").trim()
+                val goal = args.optString("goal").trim()
+                return when (action) {
+                    "status" -> "查看临时目录与临时记忆"
+                    "write_memory" -> "更新临时记忆" + if (goal.isNotEmpty()) " · " + goal.take(36) else ""
+                    "clear" -> "清理当前任务临时目录"
+                    else -> "临时目录"
                 }
             }
             "diff_file" -> {

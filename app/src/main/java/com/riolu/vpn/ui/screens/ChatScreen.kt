@@ -64,8 +64,10 @@ import com.riolu.vpn.core.model.ChatOp
 import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.core.model.activeAiChat
 import com.riolu.vpn.data.Repository
+import com.riolu.vpn.core.agent.TodoResolver
 import com.riolu.vpn.ui.chat.AskUserDialog
 import com.riolu.vpn.ui.chat.AssistantTimeline
+import com.riolu.vpn.ui.chat.TodoDock
 import com.riolu.vpn.ui.chat.ToolDetailSheet
 import com.riolu.vpn.ui.components.HelpContent
 import com.riolu.vpn.ui.components.HelpSection
@@ -151,6 +153,11 @@ fun ChatScreen(
             .flatMap { it.items.asSequence() }
             .firstOrNull { it.id == target }
     }
+    // 输入框上方任务清单：直接从消息里的 todo 调用推导，工具完成或清单变化时随重组即时更新
+    val todoState = remember(messages, state.generating) {
+        TodoResolver.forComposer(messages, state.generating)
+    }
+    var todoExpanded by rememberSaveable(conversation.id) { mutableStateOf(false) }
 
     // 列表滚动到底的状态：只有用户真的滑过才更新跟随标记，避免内容变长被误判为离开底部
     LaunchedEffect(listState) {
@@ -307,6 +314,16 @@ fun ChatScreen(
         if (isDemo) {
             DemoReadOnlyBar()
         } else {
+            if (todoState != null && todoState.items.isNotEmpty()) {
+                TodoDock(
+                    state = todoState,
+                    expanded = todoExpanded,
+                    onToggleExpanded = { todoExpanded = !todoExpanded },
+                    modifier = Modifier
+                        .padding(horizontal = ScreenPadding)
+                        .padding(bottom = 2.dp),
+                )
+            }
             ChatComposer(
                 value = input,
                 onValueChange = { input = it },
@@ -527,6 +544,10 @@ private val ChatHelp = HelpContent(
         HelpSection(
             heading = "展开与收起",
             body = "折叠标题整行都可以点：收起时是箭头朝右的摘要行，展开后右侧变成「收起」，底部还有一行「收起执行过程」。每个思考块与操作子组也能各自来回开合；手动展开过的组不会被之后的自动折叠收掉。",
+        ),
+        HelpSection(
+            heading = "任务清单",
+            body = "模型用 todo 规划多步骤任务时，输入框上方会出现一条任务清单：显示进度环、已完成数量和当前步骤，点一下展开完整清单，再点收起。任务全部完成后显示全部完成，新一轮任务开始而模型还没写新清单时不会挂在输入框上方挡着。",
         ),
         HelpSection(
             heading = "思考与正文",

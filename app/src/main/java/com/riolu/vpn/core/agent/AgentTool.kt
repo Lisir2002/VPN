@@ -163,6 +163,19 @@ interface ToolHost {
     /** 工作区：查看工作区状态与长期记忆，并回滚到历史检查点 */
     suspend fun workspaceTool(action: String, id: String, query: String, limit: Int): ToolOutcome
 
+    /** 当前任务的专属临时目录：查看状态、写入临时记忆或经审批清理 */
+    suspend fun scratchTool(action: String, memory: ScratchMemory = ScratchMemory()): ToolOutcome
+
+    /** 从工作区内的 JSON/HTML 文件提取少量结构化数据，避免打印大段内嵌脚本 */
+    suspend fun extractDataTool(
+        path: String,
+        action: String,
+        key: String,
+        script: String,
+        offset: Int,
+        limit: Int,
+    ): ToolOutcome
+
     /** 文件差异：对比检查点快照与当前文件，或对比两个当前文件 */
     suspend fun diffFile(
         path: String,
@@ -188,6 +201,7 @@ object AgentTools {
         listTools(host),
         shell(host),
         readFile(host),
+        extractData(host),
         writeFile(host),
         editFile(host),
         applyPatch(host),
@@ -211,6 +225,7 @@ object AgentTools {
         job(host),
         checkpoint(host),
         todo(host),
+        scratch(host),
         workspace(host),
         diffFile(host),
         askUser(host),
@@ -235,7 +250,10 @@ object AgentTools {
         spec = AiToolSpec(
             name = "shell",
             title = "运行命令",
-            description = "在容器内执行一条 shell 命令，返回标准输出与退出码。",
+            description = "在容器内执行一条 shell 命令，返回标准输出与退出码。" +
+                "单次最多返回约 8000 字符，超出会标记「输出已截断」并只保留前段；" +
+                "下载大页面或生成大段 JSON/日志时不要直接打印到 stdout，请用 -o 或 > 重定向到临时目录 logs/ 下的文件，" +
+                "再用 extract_data、search_files、grep、python3 提取少量字段或 read_file 分页读取。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -287,6 +305,67 @@ object AgentTools {
                 path = args.optString("path"),
                 offset = args.optInt("offset", 1),
                 limit = args.optInt("limit", 200),
+            )
+        },
+    )
+
+    private fun extractData(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "extract_data",
+            title = "提取网页数据",
+            description = "从工作区里的 JSON 或 HTML 文件中提取少量结构化数据，避免把几 MB 的 JSON、HTML 或内嵌脚本直接打印到 shell 导致输出截断。" +
+                "大页面先用 download_file 或 shell 的 curl -o 保存到临时目录（例如 .riolu/scratch/<任务>/logs/page.html）。" +
+                "action=summary 查看 JSON 结构或 HTML 内嵌脚本列表（识别 RENDER_DATA、__INIT_PROPS__、__NEXT_DATA__ 等）；" +
+                "action=json_get 用点号路径 key 读取 JSON 字段（例如 data.items.0.title）；" +
+                "action=html_get 用 script 指定脚本 id 或标记（例如 RENDER_DATA），可选 key 深入字段；" +
+                "offset/limit 用于数组分页和控制返回字符数（默认 4000，最大 8000）。只读操作，返回内容有硬上限。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("summary").put("json_get").put("html_get"))
+                                .put("description", "summary 查看结构；json_get 读取 JSON 字段；html_get 提取 HTML 内嵌脚本中的 JSON 字段"),
+                        )
+                        .put(
+                            "path",
+                            JSONObject().put("type", "string")
+                                .put("description", "工作区内的文件路径（相对 /root），例如 .riolu/scratch/<任务>/logs/page.html"),
+                        )
+                        .put(
+                            "key",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，按点号路径读取字段，例如 data.items.0.title；数组下标也可写成 items[0]"),
+                        )
+                        .put(
+                            "script",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，action=html_get 时要读取的脚本 id 或标记，例如 RENDER_DATA、__INIT_PROPS__、__NEXT_DATA__；省略则选最大的脚本"),
+                        )
+                        .put(
+                            "offset",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，数组读取起始下标，默认 0"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，最多返回多少字符，默认 4000，范围 400-8000"),
+                        ),
+                )
+                .put("required", JSONArray().put("path").put("action")),
+        ),
+        run = { args ->
+            host.extractDataTool(
+                path = args.optString("path").trim(),
+                action = args.optString("action").trim().lowercase().ifEmpty { "summary" },
+                key = args.optString("key").trim(),
+                script = args.optString("script").trim(),
+                offset = args.optInt("offset", 0),
+                limit = args.optInt("limit", StructuredDataInspector.DEFAULT_OUTPUT_CHARS),
             )
         },
     )
@@ -889,10 +968,10 @@ object AgentTools {
             name = "web_search",
             title = "网页搜索",
             description = "在容器内联网搜索网页资料。engine 可选 auto（默认，按问题自动选择）、" +
-                "bing（必应网页搜索）、searxng（自建或第三方 SearXNG 实例）、tavily、bocha（博查）、" +
-                "github（GitHub 开源仓库搜索）、douyin（抖音内容搜索）；外部服务需先在「我的 → 搜索服务」配置，未配置或失败时回退必应。" +
+                "bing（必应网页搜索）、github（GitHub 开源仓库搜索）、douyin（抖音内容搜索）。" +
                 "复杂问题会自动拆分查询，多路结果会按规范化 URL 去重并用相关性融合重排；" +
-                "可用 site 限定域名，用 fetch_top 抓取前几条结果的正文摘录。返回带编号的标题、链接、来源和摘要，回答时请引用对应编号。",
+                "可用 site 限定域名，用 fetch_top 抓取前几条结果的正文摘录。返回带编号的标题、链接、来源和摘要，回答时请引用对应编号。" +
+                "github 引擎会自动匹配仓库名称、描述和 README，并优先走网页通道避免 API 限流；直接调用本工具即可，不需要再用 shell 或 curl 调用 GitHub API。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -906,7 +985,7 @@ object AgentTools {
                         .put(
                             "engine",
                             JSONObject().put("type", "string")
-                                .put("description", "搜索引擎：auto、bing、searxng、tavily、bocha、github 或 douyin，默认 auto；外部服务需在 我的 → 搜索服务 配置"),
+                                .put("description", "搜索引擎：auto、bing、github 或 douyin，默认 auto"),
                         )
                         .put(
                             "limit",
@@ -944,7 +1023,8 @@ object AgentTools {
             title = "抓取网页正文",
             description = "在容器内访问一个网页，去掉脚本、样式和导航后提取可读正文。" +
                 "可用于核对搜索结果、读技术文档或查看页面细节；传 query 时只返回与问题最相关的正文片段；" +
-                "不传 query 时返回正文的第 offset 到 offset+max_chars 段，内容较长可按 offset 继续读取。",
+                "不传 query 时返回正文的第 offset 到 offset+max_chars 段，内容较长可按 offset 继续读取。" +
+                "如果页面是动态渲染或内嵌 JSON，先保存到临时目录文件再用 extract_data 提取字段；不要用 shell 打印整页 HTML。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -1003,7 +1083,7 @@ object AgentTools {
                         .put(
                             "engine",
                             JSONObject().put("type", "string")
-                                .put("description", "搜索引擎：auto、bing、searxng、tavily、bocha、github 或 douyin，默认 auto"),
+                                .put("description", "搜索引擎：auto、bing、github 或 douyin，默认 auto"),
                         )
                         .put(
                             "limit",
@@ -1205,6 +1285,103 @@ object AgentTools {
                     }
                 }
                 else -> ToolOutcome("action 只能是 read 或 write。", true)
+            }
+        },
+    )
+
+    private fun scratch(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "scratch",
+            title = "临时目录",
+            description = "管理当前任务专属的临时目录（位于工作区 .riolu/scratch/<任务>，不进入项目文件统计和检查点）。" +
+                "临时测试脚本放 scripts/、临时截图放 screenshots/、临时日志放 logs/，避免污染项目根目录。" +
+                "action=status 查看临时目录路径、文件占用和当前临时记忆；" +
+                "action=write_memory 更新 memory.md 与 memory.json（跨多轮和上下文压缩保留目标、已验证结论、下一步和产物）；" +
+                "action=clear 清理当前任务的临时目录，需要用户审批；清理前把需要交付的文件复制到工作区正式位置。" +
+                "不要用 shell 执行 rm -rf 清理临时目录。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("status").put("write_memory").put("clear"))
+                                .put("description", "要执行的操作：status、write_memory、clear"),
+                        )
+                        .put(
+                            "goal",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，write_memory 时填写当前任务目标，简洁一句话"),
+                        )
+                        .put(
+                            "status",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("in_progress").put("blocked").put("done"))
+                                .put("description", "可选，write_memory 时填写任务状态：in_progress、blocked、done"),
+                        )
+                        .put(
+                            "notes",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，write_memory 时填写工作笔记：已验证的事实、关键决定或当前进度，保持简洁"),
+                        )
+                        .put(
+                            "facts",
+                            JSONObject().put("type", "array")
+                                .put("items", JSONObject().put("type", "string"))
+                                .put("description", "可选，write_memory 时填写的已验证结论列表"),
+                        )
+                        .put(
+                            "next",
+                            JSONObject().put("type", "array")
+                                .put("items", JSONObject().put("type", "string"))
+                                .put("description", "可选，write_memory 时填写的下一步列表"),
+                        )
+                        .put(
+                            "artifacts",
+                            JSONObject().put("type", "array")
+                                .put("items", JSONObject().put("type", "string"))
+                                .put("description", "可选，write_memory 时填写的产物路径列表"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        approvalCheck = { args -> args.optString("action").trim().lowercase() == "clear" },
+        run = { args ->
+            val action = args.optString("action").trim().lowercase()
+            fun arrayOf(key: String): List<String> {
+                val array = args.optJSONArray(key) ?: return emptyList()
+                return (0 until array.length()).mapNotNull { index ->
+                    array.optString(index).trim().takeIf { it.isNotEmpty() }
+                }
+            }
+            when (action) {
+                "status" -> host.scratchTool("status", ScratchMemory())
+                "write_memory" -> {
+                    val goal = args.optString("goal").trim()
+                    val notes = args.optString("notes").trim()
+                    val facts = arrayOf("facts")
+                    val next = arrayOf("next")
+                    val artifacts = arrayOf("artifacts")
+                    if (goal.isEmpty() && notes.isEmpty() && facts.isEmpty() && next.isEmpty() && artifacts.isEmpty()) {
+                        ToolOutcome("write_memory 至少需要提供 goal、notes、facts、next、artifacts 中的一项。", true)
+                    } else {
+                        host.scratchTool(
+                            "write_memory",
+                            ScratchMemory(
+                                goal = goal,
+                                status = args.optString("status").trim().ifEmpty { ScratchMemory.STATUS_IN_PROGRESS },
+                                notes = notes,
+                                facts = facts,
+                                next = next,
+                                artifacts = artifacts,
+                            ),
+                        )
+                    }
+                }
+                "clear" -> host.scratchTool("clear", ScratchMemory())
+                else -> ToolOutcome("action 只能是 status、write_memory 或 clear。", true)
             }
         },
     )

@@ -88,6 +88,49 @@ class BackgroundToolsTest {
     }
 
     @Test
+    fun 任务清单进度排除已取消项并支持文本还原() {
+        val items = listOf(
+            TodoItem("调研", "completed"),
+            TodoItem("实现", "in_progress"),
+            TodoItem("验证", "pending"),
+            TodoItem("可选清理", "cancelled"),
+        )
+        val progress = TodoList.progress(items)
+        assertEquals(1, progress.completed)
+        assertEquals(3, progress.total)
+        assertEquals(1, progress.cancelled)
+        assertEquals(1, progress.active)
+        assertFalse(progress.allDone)
+
+        val rendered = "任务清单已更新。\n" + TodoList.render(items, "按顺序推进")
+        assertTrue(rendered.contains("1/3 已完成"))
+        val parsed = TodoList.parseRendered(rendered)
+        assertNotNull(parsed)
+        assertEquals(items, parsed!!.items)
+        assertEquals("按顺序推进", parsed.explanation)
+        assertTrue(TodoList.parseRendered("任务清单已清空。")!!.items.isEmpty())
+        assertTrue(TodoList.parseRendered("当前没有任务清单。可以用 action=write 写入清单。")!!.items.isEmpty())
+        assertNull(TodoList.parseRendered("无法识别的文本"))
+
+        val args = JSONObject()
+            .put("action", "write")
+            .put("explanation", "即时预览")
+            .put(
+                "items",
+                JSONArray()
+                    .put(JSONObject().put("content", "步骤一").put("status", "completed"))
+                    .put(JSONObject().put("content", "步骤二").put("status", "in_progress")),
+            )
+            .toString()
+        val preview = TodoList.parseWriteArgs(args)
+        assertNotNull(preview)
+        assertEquals(2, preview!!.items.size)
+        assertEquals("即时预览", preview.explanation)
+        assertNull(TodoList.parseWriteArgs("{\"action\":\"read\"}"))
+        assertNull(TodoList.parseWriteArgs("{\"action\":\"write\",\"items\":"))
+    }
+
+    @Test
     fun 检查点编号与说明经过校验和清理() {
         assertTrue(Checkpoints.validId("cp-20261217-034501"))
         assertTrue(Checkpoints.validId("cp-20261217-034501-2"))

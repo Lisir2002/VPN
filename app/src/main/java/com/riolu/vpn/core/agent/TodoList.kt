@@ -16,6 +16,19 @@ data class TodoState(
     val updatedAt: Long = 0L,
 )
 
+/** 任务清单的完成情况；已取消的任务不计入分母 */
+data class TodoProgress(
+    val completed: Int,
+    val total: Int,
+    val active: Int,
+    val cancelled: Int,
+) {
+    val allDone: Boolean get() = total > 0 && completed == total
+    val allCancelled: Boolean get() = total == 0 && cancelled > 0
+    val fraction: Float get() = if (total > 0) completed.toFloat() / total else 0f
+    val percent: Int get() = (fraction * 100f + 0.5f).toInt().coerceIn(0, 100)
+}
+
 /**
  * 任务清单的校验、序列化与展示。
  *
@@ -84,11 +97,79 @@ object TodoList {
         return TodoState(items = items, explanation = explanation, updatedAt = updatedAt) to null
     }
 
+    /** 统计有效任务的完成进度：cancelled 项只展示，不占分母 */
+    fun progress(items: List<TodoItem>): TodoProgress {
+        val effective = items.filter { it.status != "cancelled" }
+        return TodoProgress(
+            completed = effective.count { it.status == "completed" },
+            total = effective.size,
+            active = effective.count { it.status == "in_progress" },
+            cancelled = items.size - effective.size,
+        )
+    }
+
+    /**
+     * 从模型写入参数里提取清单，用于工具执行期间的即时预览。
+     * 参数尚不完整或校验不通过时返回 null，界面继续沿用上一份有效清单。
+     */
+    fun parseWriteArgs(rawArgs: String): TodoState? {
+        if (rawArgs.isBlank()) return null
+        val root = runCatching { JSONObject(rawArgs) }.getOrNull() ?: return null
+        if (!root.optString("action").trim().equals("write", ignoreCase = true)) return null
+        val (items, _) = parseItems(root.optJSONArray("items"))
+        if (items == null) return null
+        return TodoState(
+            items = items,
+            explanation = root.optString("explanation").trim().take(MAX_EXPLANATION_CHARS),
+        )
+    }
+
+    /**
+     * 解析工具返回的任务清单文本，兼容 write 与 read 的输出。
+     * 返回空清单表示清单被清空或当前没有清单；无法识别时返回 null。
+     */
+    fun parseRendered(raw: String): TodoState? {
+        val text = raw.replace("\r\n", "\n").replace('\r', '\n').trim()
+        if (text.isEmpty()) return null
+        if (text.startsWith("任务清单已清空") ||
+            text.startsWith("当前没有任务清单") ||
+            text.startsWith("当前任务清单为空")
+        ) {
+            return TodoState(emptyList())
+        }
+        val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val headerIndex = lines.indexOfFirst { it.startsWith("任务清单（") && it.endsWith("已完成）") }
+        if (headerIndex < 0) return null
+        val itemPattern = Regex("""^(\d+)\.\s*\[(pending|in_progress|completed|cancelled)]\s*(.*)$""")
+        val items = mutableListOf<TodoItem>()
+        var explanation = ""
+        for (line in lines.drop(headerIndex + 1)) {
+            val match = itemPattern.matchEntire(line)
+            if (match != null) {
+                val content = match.groupValues[3].trim()
+                if (content.isNotEmpty()) {
+                    items += TodoItem(content = content, status = match.groupValues[2])
+                }
+                continue
+            }
+            if (line.startsWith("说明：")) {
+                explanation = line.removePrefix("说明：").trim().take(MAX_EXPLANATION_CHARS)
+            }
+        }
+        if (items.size > MAX_ITEMS) return null
+        if (items.count { it.status == "in_progress" } > 1) return null
+        return TodoState(items = items, explanation = explanation)
+    }
+
     fun render(items: List<TodoItem>, explanation: String = ""): String {
         if (items.isEmpty()) return "当前任务清单为空。"
-        val completed = items.count { it.status == "completed" }
+        val stateProgress = progress(items)
         val builder = StringBuilder()
-        builder.append("任务清单（").append(completed).append("/").append(items.size).append(" 已完成）\n")
+        builder.append("任务清单（")
+            .append(stateProgress.completed)
+            .append("/")
+            .append(stateProgress.total)
+            .append(" 已完成）\n")
         items.forEachIndexed { index, item ->
             builder.append(index + 1)
                 .append(". [")

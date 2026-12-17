@@ -9,56 +9,6 @@ import org.junit.Test
 class WebFetchToolsTest {
 
     @Test
-    fun 解析SearXNG搜索结果() {
-        val json = """
-            {"results":[
-              {"title":"Kotlin 文档","url":"https://kotlinlang.org/docs","content":"Kotlin 语言文档","engine":"google","publishedDate":"2026-01-02"},
-              {"title":"<b>转义</b> 标题","url":"https://example.com/a","content":"内容 &amp; 摘要","engine":"bing"}
-            ]}
-        """.trimIndent()
-        val hits = WebSearchParser.parseSearxngJson(json, 5)
-        assertEquals(2, hits.size)
-        assertEquals("Kotlin 文档", hits[0].title)
-        assertEquals("searxng/google", hits[0].source)
-        assertEquals("2026-01-02", hits[0].published)
-        assertEquals("转义 标题", hits[1].title)
-        assertEquals("内容 & 摘要", hits[1].snippet)
-        assertEquals("searxng/bing", hits[1].source)
-    }
-
-    @Test
-    fun 解析Tavily搜索结果() {
-        val json = """
-            {"results":[
-              {"title":"Compose 指南","url":"https://developer.android.com/jetpack/compose","content":"Jetpack Compose 文档","published_date":"2025-12-01"}
-            ]}
-        """.trimIndent()
-        val hits = WebSearchParser.parseTavilyJson(json, 5)
-        assertEquals(1, hits.size)
-        assertEquals("Compose 指南", hits[0].title)
-        assertEquals("tavily", hits[0].source)
-        assertEquals("2025-12-01", hits[0].published)
-        assertTrue(hits[0].snippet.contains("Jetpack Compose"))
-        assertTrue(WebSearchParser.parseTavilyJson("not json", 5).isEmpty())
-    }
-
-    @Test
-    fun 解析博查搜索结果并优先使用摘要() {
-        val json = """
-            {"code":200,"data":{"webPages":{"value":[
-              {"name":"容器部署","url":"https://example.com/deploy","summary":"详细摘要内容","snippet":"短摘要","siteName":"示例站","datePublished":"2026-02-03"}
-            ]}}}
-        """.trimIndent()
-        val hits = WebSearchParser.parseBochaJson(json, 5)
-        assertEquals(1, hits.size)
-        assertEquals("容器部署", hits[0].title)
-        assertEquals("bocha", hits[0].source)
-        assertEquals("[示例站] 详细摘要内容", hits[0].snippet)
-        assertEquals("2026-02-03", hits[0].published)
-        assertTrue(WebSearchParser.parseBochaJson("{\"code\":401}", 5).isEmpty())
-    }
-
-    @Test
     fun 正文提取清理脚本导航并保留标题段落() {
         val html = """
             <html><head><title>测试页</title><style>body{color:red}</style></head>
@@ -97,19 +47,17 @@ class WebFetchToolsTest {
     }
 
     @Test
-    fun 搜索服务配置归一化与优先级() {
+    fun 搜索服务配置只保留免密钥来源并归一化旧值() {
         val empty = SearchProviderConfig().normalized()
         assertEquals("auto", empty.primary)
-        assertEquals(null, empty.preferredConfiguredProvider())
-        val bochaOnly = SearchProviderConfig(primary = "unknown", bochaKey = " k ").normalized()
-        assertEquals("auto", bochaOnly.primary)
-        assertEquals("bocha", bochaOnly.preferredConfiguredProvider())
-        assertEquals("博查", SearchProviderConfig.labelOf("bocha"))
-        val both = SearchProviderConfig(searxngUrl = " https://s.example.com/ ", tavilyKey = "t").normalized()
-        assertEquals("https://s.example.com", both.searxngUrl)
-        assertEquals("searxng", both.preferredConfiguredProvider())
-        assertTrue(both.isConfigured("searxng"))
-        assertFalse(SearchProviderConfig().isConfigured("tavily"))
-        assertTrue(SearchProviderConfig().isConfigured("bing"))
+        assertEquals("自动 · 必应", empty.primaryLabel())
+        assertEquals("auto", SearchProviderConfig("unknown").normalized().primary)
+        assertEquals("auto", SearchProviderConfig("searxng").normalized().primary)
+        assertEquals("auto", SearchProviderConfig("tavily").normalized().primary)
+        assertEquals("auto", SearchProviderConfig("bocha").normalized().primary)
+        assertEquals("bing", SearchProviderConfig("bing").normalized().primary)
+        assertEquals("必应", SearchProviderConfig.labelOf("bing"))
+        assertEquals("GitHub", SearchProviderConfig.labelOf("github"))
+        assertEquals(listOf("auto", "bing"), SearchProviderConfig.PRIMARY_OPTIONS)
     }
 }

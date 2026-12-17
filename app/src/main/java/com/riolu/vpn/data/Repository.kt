@@ -3,6 +3,7 @@ package com.riolu.vpn.data
 import com.riolu.vpn.core.agent.AgentTool
 import com.riolu.vpn.core.agent.AgentTools
 import com.riolu.vpn.core.agent.MemoryAudit
+import com.riolu.vpn.core.agent.ScratchWorkspace
 import com.riolu.vpn.core.agent.prompt.AgentPrompt
 import com.riolu.vpn.core.agent.prompt.AgentPromptBuilder
 import com.riolu.vpn.core.agent.prompt.AgentPromptContext
@@ -123,7 +124,7 @@ class Repository(
         return true
     }
 
-    /** 可选搜索服务的本机配置，供搜索工具与设置页共用 */
+    /** 搜索服务的本机配置，设置页与聊天页共用 */
     val searchProviders = SearchProviderStore(appContext)
 
     /** Agent 用户自定义指令的本机存储，作为动态上下文注入系统提示词 */
@@ -136,7 +137,7 @@ class Repository(
     private val promptExtensionBlocks = ConcurrentHashMap<String, String>()
 
     /** 工具宿主：工具调用与后台记忆审计共用同一个实例，数据库访问统一串行 */
-    private val toolHost = AgentToolHost(linuxEnv, searchProviders, appContext)
+    private val toolHost = AgentToolHost(linuxEnv, appContext)
 
     /** 模型可以调用的工具清单 */
     val agentTools: List<AgentTool> = AgentTools.registry(toolHost)
@@ -291,7 +292,15 @@ class Repository(
 
     fun renameConversation(id: String, title: String) = conversation.rename(id, title)
     fun toggleConversationPin(id: String) = conversation.togglePin(id)
-    fun deleteConversation(id: String) = conversation.delete(id)
+    fun deleteConversation(id: String) {
+        if (conversation.isBuiltIn(id)) return
+        val workspaceId = conversation.workspaceIdOf(id)
+        conversation.delete(id)
+        val workDir = linuxEnv.workDir(workspaceId)
+        scope.launch(Dispatchers.IO) {
+            runCatching { ScratchWorkspace.clearTask(workDir, id) }
+        }
+    }
     fun reorderConversations(orderedIds: List<String>) = conversation.reorder(orderedIds)
     fun isBuiltInConversation(id: String): Boolean = conversation.isBuiltIn(id)
     fun conversationWorkspaceId(id: String): String =
@@ -364,6 +373,7 @@ class Repository(
         model: String,
         userText: String,
         workspaceId: String = activeWorkspaceId.value,
+        taskId: String = "",
     ): AgentPrompt = withContext(Dispatchers.IO) {
         val toolNames = agentTools.map { it.spec.name }.toSet()
         val ready = linuxEnv.isReady()
@@ -376,6 +386,20 @@ class Repository(
         }
         val todoSummary = if (ready && toolNames.contains("todo")) {
             runCatching { AgentPromptFiles.readTodoSummary(workDir) }.getOrDefault("")
+        } else {
+            ""
+        }
+        val scratchTask = taskId.trim()
+        val scratchPath = if (scratchTask.isNotEmpty()) {
+            ScratchWorkspace.containerPath(scratchTask)
+        } else {
+            ScratchWorkspace.containerPath("default")
+        }
+        val scratchMemory = if (scratchTask.isNotEmpty()) {
+            runCatching {
+                ScratchWorkspace.ensureTask(workDir, scratchTask)
+                ScratchWorkspace.readSummary(workDir, scratchTask)
+            }.getOrDefault("")
         } else {
             ""
         }
@@ -399,10 +423,22 @@ class Repository(
             userInstructions = agentPromptStore.current(),
             workspaceInstructions = workspaceRules,
             todoSummary = todoSummary,
+            scratchPath = scratchPath,
+            scratchMemory = scratchMemory,
             memories = memories,
             extraBlocks = promptExtensionBlocks.toMap(),
         )
         agentPromptBuilder.build(context)
+    }
+
+    /** 读取当前任务临时记忆摘要，供工具轮次之间实时同步到系统提示词 */
+    suspend fun scratchPromptSummary(workspaceId: String, taskId: String): String = withContext(Dispatchers.IO) {
+        if (taskId.isBlank()) return@withContext ""
+        val workDir = linuxEnv.workDir(workspaceId)
+        runCatching {
+            ScratchWorkspace.ensureTask(workDir, taskId)
+            ScratchWorkspace.readSummary(workDir, taskId)
+        }.getOrDefault("")
     }
 
     private suspend fun recallMemoriesForPrompt(query: String): List<String> {

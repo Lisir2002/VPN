@@ -10,8 +10,7 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * 搜索服务配置的本机存储。
  *
- * 主搜索源与 SearXNG 地址放在普通偏好里；SearXNG 访问令牌、Tavily Key、博查 Key
- * 走 SecretStore 加密保存，不进入普通偏好或日志。
+ * 只保存主搜索源；早期版本写入的外部服务地址与密钥会在读取时清理。
  */
 class SearchProviderStore(context: Context) {
 
@@ -22,6 +21,10 @@ class SearchProviderStore(context: Context) {
     private val _config = MutableStateFlow(read())
     val config: StateFlow<SearchProviderConfig> = _config.asStateFlow()
 
+    init {
+        purgeLegacyConfig()
+    }
+
     fun current(): SearchProviderConfig = _config.value
 
     @Synchronized
@@ -29,28 +32,25 @@ class SearchProviderStore(context: Context) {
         val normalized = value.normalized()
         prefs.edit()
             .putString(KEY_PRIMARY, normalized.primary)
-            .putString(KEY_SEARXNG_URL, normalized.searxngUrl)
             .apply()
-        putSecret(KEY_SEARXNG_TOKEN, normalized.searxngKey)
-        putSecret(KEY_TAVILY_KEY, normalized.tavilyKey)
-        putSecret(KEY_BOCHA_KEY, normalized.bochaKey)
         _config.value = normalized
     }
 
     private fun read(): SearchProviderConfig {
         val primary = prefs.getString(KEY_PRIMARY, SearchProviderConfig.PRIMARY_AUTO).orEmpty()
-        val url = prefs.getString(KEY_SEARXNG_URL, "").orEmpty()
-        return SearchProviderConfig(
-            primary = SearchProviderConfig.normalizePrimary(primary),
-            searxngUrl = url,
-            searxngKey = secret.get(KEY_SEARXNG_TOKEN).orEmpty(),
-            tavilyKey = secret.get(KEY_TAVILY_KEY).orEmpty(),
-            bochaKey = secret.get(KEY_BOCHA_KEY).orEmpty(),
-        ).normalized()
+        return SearchProviderConfig(primary = primary).normalized()
     }
 
-    private fun putSecret(key: String, value: String) {
-        if (value.isBlank()) secret.remove(key) else secret.put(key, value)
+    /** 清理旧版本遗留的 SearXNG 地址与外部搜索密钥 */
+    private fun purgeLegacyConfig() {
+        prefs.edit()
+            .remove(KEY_SEARXNG_URL)
+            .remove(KEY_TAVILY_KEY)
+            .remove(KEY_BOCHA_KEY)
+            .apply()
+        secret.remove(KEY_SEARXNG_TOKEN)
+        secret.remove(KEY_TAVILY_KEY)
+        secret.remove(KEY_BOCHA_KEY)
     }
 
     private companion object {
