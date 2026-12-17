@@ -72,6 +72,8 @@ object SubagentContributor : PromptContributor {
 
 ## 持久记忆三级分级
 
+记忆库由 Linux 环境内置的 PostgreSQL 19 与 pgvector 提供：环境包已包含运行组件，预置时只在本机初始化数据目录、启动服务并迁移表结构，不再依赖首次联网装包；升级环境包会备份并逐文件校验 `/var/lib/riolu/pgdata` 与记忆数据，失败自动回滚，不覆盖原数据。
+
 记忆表 `riolu_memories` 通过 `scope` / `scope_key` / `parent_workspace_id` / `promoted_from` 区分三级作用域，存量记忆回填为 `workspace` 级：
 
 - **conversation（对话级）**：只属于当前对话；对话删除时直接清除。

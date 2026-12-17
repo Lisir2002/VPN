@@ -65,8 +65,10 @@ keyPassword=...
 | `app/src/main/java/com/riolu/vpn/log/` | 日志门面、落盘存储、崩溃捕获与日志行解析 |
 | `fonts/` | 字体资源包与清单 `fonts.json` |
 | `scripts/fonts-manifest.py` | 按 `fonts/` 内容重算清单 |
+| `scripts/rootfs/` | Linux 环境 rootfs 的固定包清单、Dockerfile 与构建打包脚本 |
 | `kernel.json` | 内核版本清单 |
 | `.github/workflows/release.yml` | 打 tag 自动构建并发布 |
+| `.github/workflows/rootfs.yml` | 云端构建 arm64 rootfs 并发布 `rootfs-v*` Release |
 
 ## 资源下发
 
@@ -75,7 +77,11 @@ keyPassword=...
 - 内核：`kernel.json` 给出版本、地址、大小与 SHA-256；下载把直连与公共代理线路放在一起抢答式探测，哪条先应答先用哪条并缓存几分钟，支持分段的线路分块并行取回再拼装，断线换线续传，落盘前核对摘要。
 - 公共下载镜像：内核、应用更新与 Linux 用户态默认会尝试第三方公共代理下载，代理站可以看到请求地址与访问来源；可在「我的 - 应用设置 - 公共下载镜像」关闭，关闭后只直连 GitHub 与 Alpine 官方源。
 - 字体：`fonts/fonts.json` 给出包名、地址、摘要与说明。新增字体只需把压缩包放进 `fonts/`、跑一次 `python3 scripts/fonts-manifest.py`、补上中文名与说明后提交，无需改代码或发版。
-- Linux 用户态：rootfs 不随包分发，首次使用时从 Alpine 镜像下载（清单里配置了官方源与国内镜像，会自动切换），支持断点续传，校验 SHA-256 后解包到暂存目录再替换正式目录；随包的运行时（proot 与 loader）取自 Termux 的 aarch64 包，依赖名改写脚本见 `scripts/patch-elf-needed.py`，取包脚本见 `scripts/fetch-linux-env.sh`。
+- Linux 用户态：rootfs 不随包分发，首次使用时从 GitHub Release 下载项目自建的 Alpine 3.25.1 arm64 环境包（`rootfs-v*` 标签发布，内置 PostgreSQL 19、pgvector、curl 与 busybox），清单 `app/src/main/assets/linux-env.json` 配置版本、地址、SHA-256、体积与代理线路，支持断点续传，校验通过后解包到暂存目录再替换正式目录。
+- 环境包预置：rootfs 已带齐数据库组件时只做本机 initdb、配置、启动、建库建表与 schema 迁移，不再默认执行 `apk add`；旧环境包缺少组件时保留镜像与官方源兜底安装，并把退出码、缺失组件与日志尾部写入错误详情。
+- 数据保护：升级环境包时先校验 PGDATA 主版本，把 `/var/lib/riolu`（含 `pgdata` 与记忆库数据）复制到新环境包目录并逐文件核对路径、体积与 SHA-256，再切换目录；初始化或迁移失败会自动回滚旧环境与原数据。
+- 环境包构建：`scripts/rootfs/packages.txt` 固定全部包版本，`scripts/rootfs/Dockerfile` 校验 PostgreSQL 19 与 pgvector 文件，`scripts/rootfs/build-rootfs.sh` 支持本地 `--from-dir` 验证，也可由 `.github/workflows/rootfs.yml` 在云端构建并发布；详见 `docs/linux-rootfs.md`。
+- Linux 随包运行时：proot 与 loader 取自 Termux 的 aarch64 包，依赖名改写脚本见 `scripts/patch-elf-needed.py`，取包脚本见 `scripts/fetch-linux-env.sh`。
 
 ## 发版
 

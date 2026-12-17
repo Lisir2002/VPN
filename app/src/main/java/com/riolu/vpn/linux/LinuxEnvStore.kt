@@ -405,9 +405,9 @@ class LinuxEnvStore(private val context: Context) {
         backupDir.deleteRecursively()
         val manifestTotal = manifest.rootfsSize
         val sources = if (DownloadMirrors.enabled) {
-            manifest.sources.ifEmpty { listOf(LinuxEnvSource("官方源", manifest.rootfsUrl)) }
+            manifest.sources.ifEmpty { listOf(LinuxEnvSource("GitHub 直连", manifest.rootfsUrl)) }
         } else {
-            listOf(LinuxEnvSource("官方源", manifest.rootfsUrl))
+            listOf(LinuxEnvSource("GitHub 直连", manifest.rootfsUrl))
         }
         val maxAttempts = sources.size.coerceAtLeast(1)
         var lastError = "下载失败，请检查网络后重试"
