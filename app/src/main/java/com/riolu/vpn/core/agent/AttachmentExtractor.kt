@@ -73,6 +73,31 @@ object AttachmentExtractor {
         return meta
     }
 
+    /**
+     * 提取文档正文副本；返回提取结果与副本 sidecar 的相对路径。
+     * 非文档类型、原件缺失或解析失败时不带副本，状态与原因写在结果里。
+     */
+    fun documentCopy(record: AttachmentRecord, inboxRoot: File): Pair<DocumentExtractResult, String?> {
+        if (record.mainType != AttachmentType.DOCUMENT) {
+            return DocumentExtractResult("unknown", null, 0, AttachmentStatus.PARTIAL, "非文档类型", false) to null
+        }
+        val source = File(inboxRoot, record.relativePath)
+        if (!source.isFile) {
+            return DocumentExtractResult(
+                DocumentBodyExtractor.documentFormat(record.originalName), null, 0,
+                AttachmentStatus.FAILED, "附件原件不存在，无法提取正文。", false,
+            ) to null
+        }
+        val result = DocumentBodyExtractor.extract(source, record.originalName)
+        val sidecar = result.text?.let { copy ->
+            val sidecar = File(inboxRoot, record.id + "-doc.txt")
+            sidecar.parentFile?.mkdirs()
+            sidecar.writeText(copy)
+            sidecar.relativeTo(inboxRoot).path
+        }
+        return result to sidecar
+    }
+
     /** 列出 zip 类压缩包条目；返回条目清单文本与条目数，非压缩包返回空 */
     fun archiveListing(record: AttachmentRecord, inboxRoot: File): Pair<String?, Int> {
         if (record.mainType != AttachmentType.ARCHIVE) return null to 0
@@ -103,7 +128,14 @@ object AttachmentExtractor {
         AttachmentType.IMAGE -> "已读取尺寸并保留原件路径；本地未接入 OCR 与视觉模型，文字识别待后续能力。"
         AttachmentType.TEXT -> "已生成 UTF-8 可读副本并标注语言；超长内容已截断到副本上限。"
         AttachmentType.ARCHIVE -> "已列出安全条目清单；解压到工作区需经确认，可执行内容不自动展开。"
-        AttachmentType.DOCUMENT -> "正文解析在当前版本未启用，仅保留原件与元信息；PDF/Office 正文提取待后续能力。"
+        AttachmentType.DOCUMENT -> when (DocumentBodyExtractor.documentFormat(record.originalName)) {
+            "pdf" -> "PDF 已离线提取文本层与页数；扫描件、图片型 PDF 与加密 PDF 不提供文字。"
+            "docx" -> "Word 文档已提取段落文本与段落数；超长内容已截断到副本上限。"
+            "xlsx" -> "表格已提取单元格文本与工作表数；超长内容已截断到副本上限。"
+            "pptx" -> "幻灯片已提取文本与幻灯片数；超长内容已截断到副本上限。"
+            "legacy" -> "旧版 .doc/.xls/.ppt 与 RTF/OpenDocument 暂不支持正文提取，请另存为 PDF 或 OOXML。"
+            else -> "该文档格式尚未接入正文提取，仅保留原件与元信息。"
+        }
         AttachmentType.VIDEO -> "已读取时长与分辨率等基础元信息；抽帧、音频提取与字幕转写待后续能力。"
         AttachmentType.AUDIO -> "已读取时长等基础元信息；音频提取与转写待后续能力。"
         AttachmentType.PACKAGE -> "仅做静态识别与元信息记录，不在本机安装；IPA/EXE/DMG/DEB 等不承诺安装运行。"

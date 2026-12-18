@@ -11,6 +11,7 @@ import com.riolu.vpn.core.agent.MemoryDraft
 import com.riolu.vpn.core.agent.MemoryRecord
 import com.riolu.vpn.core.agent.MemoryRefinement
 import com.riolu.vpn.core.agent.ScratchWorkspace
+import com.riolu.vpn.core.agent.ToolOutcome
 import com.riolu.vpn.core.agent.prompt.AgentPrompt
 import com.riolu.vpn.core.agent.prompt.AgentPromptBuilder
 import com.riolu.vpn.core.agent.prompt.AgentPromptContext
@@ -150,15 +151,35 @@ class Repository(
     /** 最近一次外部分享进入收件箱的附件，供聊天界面观察并展示附件卡片 */
     val lastIncomingAttachment = MutableStateFlow<AttachmentRecord?>(null)
 
+    /** 进程内保留的源文件 Uri；进程结束或跨进程后授权可能失效，不再用于重试 */
+    private val retainedAttachmentUris = mutableMapOf<String, Uri>()
+
     /** 把外部分享或选择器给出的文件 Uri 接收进当前会话私有收件箱 */
     suspend fun ingestAttachment(uri: Uri, originalName: String, messageId: String): AttachmentRecord? {
         val record = toolHost.ingestAttachment(uri, originalName, messageId)
-        if (record != null) lastIncomingAttachment.value = record
+        if (record != null) {
+            retainedAttachmentUris[record.id] = uri
+            lastIncomingAttachment.value = record
+        }
         return record
     }
 
+    /** 进程内是否仍保留该附件的源 Uri，供失败卡片判断能否重试 */
+    fun isAttachmentUriRetained(id: String): Boolean = retainedAttachmentUris.containsKey(id)
+
+    /** 凭保留的源 Uri 重新接收并识别失败附件；Uri 已失效时返回空，由界面提示重新选择 */
+    suspend fun retryAttachment(record: AttachmentRecord): AttachmentRecord? {
+        val uri = retainedAttachmentUris[record.id] ?: return null
+        return ingestAttachment(uri, record.originalName, record.messageId)
+    }
+
+    /** 把收件箱附件复制到当前工作区；覆盖与可执行内容确认走既有导入链路 */
+    suspend fun importAttachmentToWorkspace(id: String, targetPath: String): ToolOutcome =
+        toolHost.attachmentImport(id, targetPath)
+
     /** 关闭输入栏上方的最近附件提示，不删除收件箱内已落盘的文件 */
     fun dismissIncomingAttachment() {
+        retainedAttachmentUris.remove(lastIncomingAttachment.value?.id)
         lastIncomingAttachment.value = null
     }
 

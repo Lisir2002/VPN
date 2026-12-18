@@ -31,8 +31,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -63,7 +65,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.riolu.vpn.core.agent.AttachmentActionPolicy
 import com.riolu.vpn.core.agent.AttachmentRecord
+import com.riolu.vpn.core.agent.AttachmentStatus
 import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.ChatBlock
 import com.riolu.vpn.core.model.ChatMessage
@@ -89,6 +93,7 @@ import com.riolu.vpn.ui.theme.LocalTokens
 import com.riolu.vpn.ui.theme.RioluShape
 import com.riolu.vpn.ui.theme.RioluSpace
 import com.riolu.vpn.ui.theme.RioluType
+import com.riolu.vpn.ui.theme.dangerColor
 import com.riolu.vpn.ui.vm.ChatViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
@@ -116,6 +121,7 @@ fun ChatScreen(
     )
     val state by vm.uiState.collectAsState()
     val incoming by repo.lastIncomingAttachment.collectAsState()
+    var pendingImport by remember { mutableStateOf<AttachmentRecord?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -343,7 +349,13 @@ fun ChatScreen(
                 )
             }
             incoming?.let { record ->
-                AttachmentChip(record = record, onDismiss = { repo.dismissIncomingAttachment() })
+                AttachmentChip(
+                    record = record,
+                    retainedUri = repo.isAttachmentUriRetained(record.id),
+                    onDismiss = { repo.dismissIncomingAttachment() },
+                    onRetry = { scope.launch { repo.retryAttachment(record) } },
+                    onImport = { pendingImport = record },
+                )
             }
             ChatComposer(
                 value = input,
@@ -375,6 +387,38 @@ fun ChatScreen(
                 onContinue = vm::respondSuspendContinue,
                 onAbort = vm::respondSuspendAbort,
                 onRewrite = vm::respondSuspendRewrite,
+            )
+        }
+        pendingImport?.let { record ->
+            AlertDialog(
+                onDismissRequest = { pendingImport = null },
+                containerColor = t.bgSurface,
+                titleContentColor = t.textPrimary,
+                textContentColor = t.textSecondary,
+                title = { Text("导入工作区", style = RioluType.headline, color = t.textPrimary) },
+                text = {
+                    Text(
+                        "将「${record.originalName}」复制到当前工作区根目录；同名文件将被覆盖，压缩包与可执行内容不会自动解压。",
+                        style = RioluType.captionLarge,
+                        color = t.textSecondary,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        scope.launch {
+                            val outcome = repo.importAttachmentToWorkspace(record.id, record.originalName)
+                            if (outcome.isError) repo.postNotice(outcome.output)
+                        }
+                        pendingImport = null
+                    }) {
+                        Text("导入", color = t.textPrimary)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingImport = null }) {
+                        Text("取消", color = t.textSecondary)
+                    }
+                },
             )
         }
     }
@@ -581,10 +625,17 @@ private fun ChatComposer(
     }
 }
 
-/** 输入栏上方的最近附件提示：展示文件名、类型与处理状态，关闭只隐藏提示不删收件箱文件 */
+/** 输入栏上方的最近附件提示：展示文件名、类型与处理状态，按状态提供重试或导入入口，关闭只隐藏提示 */
 @Composable
-private fun AttachmentChip(record: AttachmentRecord, onDismiss: () -> Unit) {
+private fun AttachmentChip(
+    record: AttachmentRecord,
+    retainedUri: Boolean,
+    onDismiss: () -> Unit,
+    onRetry: () -> Unit,
+    onImport: () -> Unit,
+) {
     val t = LocalTokens.current
+    val statusColor = if (record.status == AttachmentStatus.FAILED) t.dangerColor else t.textSecondary
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -602,7 +653,7 @@ private fun AttachmentChip(record: AttachmentRecord, onDismiss: () -> Unit) {
             Icon(
                 imageVector = RioluIcons.upload,
                 contentDescription = null,
-                tint = t.textSecondary,
+                tint = statusColor,
                 modifier = Modifier.size(16.dp),
             )
             Spacer(modifier = Modifier.width(8.dp))
@@ -613,6 +664,22 @@ private fun AttachmentChip(record: AttachmentRecord, onDismiss: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        when {
+            AttachmentActionPolicy.canRetry(record.status, retainedUri) -> {
+                ChipAction(label = "重试", color = t.textPrimary, onClick = onRetry)
+            }
+            AttachmentActionPolicy.needsReselection(record.status, retainedUri) -> {
+                Text(
+                    text = "请重新选择文件",
+                    style = RioluType.captionLarge,
+                    color = t.textTertiary,
+                    maxLines = 1,
+                )
+            }
+        }
+        if (AttachmentActionPolicy.canImport(record.status)) {
+            ChipAction(label = "导入", color = t.textPrimary, onClick = onImport)
         }
         Spacer(modifier = Modifier.width(8.dp))
         Box(
@@ -629,6 +696,19 @@ private fun AttachmentChip(record: AttachmentRecord, onDismiss: () -> Unit) {
                 modifier = Modifier.size(16.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun ChipAction(label: String, color: Color, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RioluShape.pill)
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, style = RioluType.captionLarge, color = color, maxLines = 1)
     }
 }
 

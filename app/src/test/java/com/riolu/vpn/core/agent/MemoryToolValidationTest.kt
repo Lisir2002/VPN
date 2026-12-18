@@ -102,6 +102,30 @@ class MemoryToolValidationTest {
     }
 
     @Test
+    fun 空白作用域与类型仍走默认与推断() {
+        val calls = mutableListOf<String>()
+        val host = recordingHost(calls)
+        val ok = runTool(
+            host,
+            "memory_save",
+            JSONObject().put("content", "一条偏好").put("kind", "   ").put("scope", ""),
+        )
+        assertFalse(ok.isError)
+        assertTrue(calls.contains("memoryTool:store"))
+    }
+
+    @Test
+    fun 类型与作用域合法值集合可被纯函数判定() {
+        assertFalse(MemoryRanking.isAllowedKind("not_a_kind"))
+        assertTrue(MemoryRanking.isAllowedKind(""))
+        assertTrue(MemoryRanking.isAllowedKind("偏好"))
+        assertTrue(MemoryRanking.isAllowedKind("conclusion"))
+        assertNull(MemoryScope.parseOrNull("outerspace"))
+        assertEquals(MemoryScope.WORKSPACE, MemoryScope.parseOrNull("workspace"))
+        assertEquals(MemoryScope.CONVERSATION, MemoryScope.parseOrNull("对话"))
+    }
+
+    @Test
     fun 整理记忆需要编号的动作必须带合法编号() {
         val calls = mutableListOf<String>()
         val host = recordingHost(calls)

@@ -1274,9 +1274,23 @@ class AgentToolHost(
                 val text = MemoryRanking.normalizeContent(content)
                 if (text.isEmpty()) return ToolOutcome("memory_save 需要提供 content（要记住的内容）", true)
                 if (text.length > 4000) return ToolOutcome("记忆内容过长（${text.length} 字），请压缩到 4000 字以内。", true)
-                val requested = MemoryScope.parseOrNull(scope) ?: MemoryScope.WORKSPACE
+                val scopeRaw = scope.trim()
+                val requested = when {
+                    scopeRaw.isEmpty() -> MemoryScope.WORKSPACE
+                    else -> MemoryScope.parseOrNull(scopeRaw) ?: return ToolOutcome(
+                        "scope 取值非法：$scopeRaw。合法作用域为 global（全局）、workspace（工作区）、conversation（对话）。",
+                        true,
+                    )
+                }
                 if (requested == MemoryScope.CONVERSATION && conversationId.isEmpty()) {
                     return ToolOutcome("当前没有对话上下文，不能写入对话级记忆；请改用 workspace 或 global（全局需审批）。", true)
+                }
+                val kindRaw = kind.trim()
+                if (kindRaw.isNotEmpty() && !MemoryRanking.isAllowedKind(kindRaw)) {
+                    return ToolOutcome(
+                        "kind 取值非法：$kindRaw。合法类型为 preference、fact、task、conclusion、general。",
+                        true,
+                    )
                 }
                 val storedKind = MemoryRanking.normalizeKind(kind, text)
                 val storedImportance = MemoryRanking.inferImportance(text, storedKind)
@@ -1615,11 +1629,37 @@ class AgentToolHost(
             }
         }
 
-        val understood = record.mainType in listOf(AttachmentType.IMAGE, AttachmentType.TEXT, AttachmentType.ARCHIVE)
+        var docStatus: String? = null
+        var docError = ""
+        AttachmentExtractor.documentCopy(record, root).let { (result, copy) ->
+            if (copy != null) {
+                products["doc_copy"] = copy
+                meta.put("docFormat", result.format)
+                meta.put("structureCount", result.structureCount)
+                meta.put("truncated", result.truncated)
+            }
+            if (result.error.isNotBlank()) {
+                meta.put("documentNote", result.error)
+                docError = result.error
+            }
+            docStatus = result.status
+        }
+
+        val understood = when {
+            record.mainType == AttachmentType.DOCUMENT -> docStatus == AttachmentStatus.UNDERSTANDABLE
+            record.mainType in listOf(AttachmentType.IMAGE, AttachmentType.TEXT, AttachmentType.ARCHIVE) -> true
+            else -> false
+        }
+        val status = when {
+            record.mainType == AttachmentType.DOCUMENT -> docStatus ?: AttachmentStatus.PARTIAL
+            understood -> AttachmentStatus.UNDERSTANDABLE
+            else -> AttachmentStatus.PARTIAL
+        }
         val updated = record.copy(
-            status = if (understood) AttachmentStatus.UNDERSTANDABLE else AttachmentStatus.PARTIAL,
+            status = status,
             products = products,
             meta = meta,
+            error = if (status == AttachmentStatus.FAILED) docError else "",
             updatedAt = System.currentTimeMillis(),
         )
         box.upsert(conv, updated)
