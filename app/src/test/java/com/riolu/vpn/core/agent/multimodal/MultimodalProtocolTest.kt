@@ -63,6 +63,38 @@ class MultimodalProtocolTest {
         assertEquals("QUJD", inline.getString("data"))
     }
 
+    @Test
+    fun `四协议都为 JPEG 图片生成图像内容块`() {
+        val images = listOf(media("img-9"))
+        assertEquals(1, countByType(ProtocolBlocks.openAiChat("图", images), "image_url"))
+        assertEquals(1, countByType(ProtocolBlocks.responses("图", images), "input_image"))
+        assertEquals(1, countByType(ProtocolBlocks.anthropic("图", images), "image"))
+        assertEquals(1, countByKey(ProtocolBlocks.gemini("图", images), "inlineData"))
+    }
+
+    @Test
+    fun `附件在当前会话查不到记录时不进入图片保留计划`() {
+        val history = listOf(message("one", listOf(attachment("missing-1"))))
+        val plan = ImageBudget.plan(history) { null }
+        assertTrue(plan.keptByMessage.isEmpty())
+    }
+
+    private fun countByType(blocks: JSONArray, type: String): Int {
+        var count = 0
+        for (i in 0 until blocks.length()) {
+            if (blocks.getJSONObject(i).optString("type") == type) count++
+        }
+        return count
+    }
+
+    private fun countByKey(blocks: JSONArray, key: String): Int {
+        var count = 0
+        for (i in 0 until blocks.length()) {
+            if (blocks.getJSONObject(i).has(key)) count++
+        }
+        return count
+    }
+
     // —— 历史图片预算 ——
 
     @Test

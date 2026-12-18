@@ -1702,14 +1702,28 @@ class AgentToolHost(
         return ToolOutcome("已${action}到工作区：" + displayWorkPath(guest) + "（" + formatBytes(source.length()) + "）。普通提取产物保留在附件缓存，未写入长期记忆。")
     }
 
-    /** 接收外部分享或系统选择器给出的文件 Uri，落盘到当前会话收件箱，供 ViewModel 调用 */
-    suspend fun ingestAttachment(uri: Uri, originalName: String, messageId: String): AttachmentRecord? {
-        val conv = currentTaskId()
-        val workspace = currentWorkspaceId()
+    /**
+     * 接收外部分享或系统选择器给出的文件 Uri，落盘到指定会话收件箱。
+     *
+     * 会话标识由调用方显式传入：缺少会话标识时直接拒绝，不再按无上下文回落 default 目录，
+     * 避免附件落到别的会话收件箱导致本轮请求查不到图片记录。
+     */
+    suspend fun ingestAttachment(
+        uri: Uri,
+        originalName: String,
+        messageId: String,
+        workspaceId: String,
+        conversationId: String,
+    ): AttachmentRecord? {
+        if (conversationId.isBlank()) {
+            RioluLogger.w("AgentToolHost", "附件接收缺少会话标识，已拒绝落盘：$originalName")
+            return null
+        }
+        val workspace = workspaceId.ifBlank { currentWorkspaceId() }
         val mime = runCatching { appContext.contentResolver.getType(uri) }.getOrNull().orEmpty()
         val stream = runCatching { appContext.contentResolver.openInputStream(uri) }.getOrNull()
             ?: return null
-        return inbox().ingest(conv, messageId, originalName, mime, stream, workspace)
+        return inbox().ingest(conversationId, messageId, originalName, mime, stream, workspace)
     }
 
     override suspend fun memoryStoreBatch(drafts: List<MemoryDraft>): ToolOutcome {

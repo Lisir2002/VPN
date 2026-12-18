@@ -45,11 +45,14 @@ class MainActivity : ComponentActivity() {
         } ?: return
         lifecycleScope.launch {
             val name = withContext(Dispatchers.IO) { queryDisplayName(uri) }
-            val record = repository.ingestAttachment(uri, name, "")
+            val record = repository.attachInboundAttachment(uri, name)
             if (record == null) {
                 RioluLogger.w("MainActivity", "附件接收失败：无法打开分享文件 $uri")
             } else {
-                RioluLogger.i("MainActivity", "附件已进入收件箱：${record.originalName}（${record.mainType}）")
+                RioluLogger.i(
+                    "MainActivity",
+                    "附件已进入会话 ${record.conversationId} 收件箱：${record.originalName}（${record.mainType}）",
+                )
             }
         }
     }
