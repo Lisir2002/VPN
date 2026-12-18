@@ -32,6 +32,7 @@ typedef int riolu_key_t;
 #define RIOLU_SYS_mmap 222
 #define RIOLU_SYS_munmap 215
 #define RIOLU_SYS_getpid 172
+#define RIOLU_SYS_lseek 62
 
 #define RIOLU_IPC_RMID 0
 #define RIOLU_IPC_SET 1
@@ -44,8 +45,8 @@ typedef int riolu_key_t;
 #define RIOLU_EINVAL 22
 #define RIOLU_ENOSPC 28
 
-#define RIOLU_MAX_SEGMENTS 64
-#define RIOLU_MAX_MAPPINGS 128
+#define RIOLU_MAX_SEGMENTS 256
+#define RIOLU_MAX_MAPPINGS 256
 #define RIOLU_PATH_SIZE 128
 #define RIOLU_PAGE_SIZE 4096
 
@@ -226,6 +227,14 @@ int shmget(riolu_key_t key, riolu_size_t size, int flags) {
         }
     }
 
+    /* 附加已有段时调用方传入 size=0，必须从文件读取真实大小。 */
+    {
+        long actual = riolu_syscall3(RIOLU_SYS_lseek, fd, 0, 2);
+        if (actual > 0) {
+            size = (riolu_size_t)actual;
+        }
+    }
+
     for (index = 0; index < RIOLU_MAX_SEGMENTS; index++) {
         if (!riolu_segments[index].used) {
             break;
@@ -244,6 +253,9 @@ int shmget(riolu_key_t key, riolu_size_t size, int flags) {
     riolu_segments[index].key = key;
     riolu_segments[index].size = size;
     riolu_segments[index].map_size = riolu_page_align(size);
+    if (riolu_segments[index].map_size == 0) {
+        riolu_segments[index].map_size = RIOLU_PAGE_SIZE;
+    }
     riolu_copy_str(riolu_segments[index].path, &path_offset,
                    RIOLU_PATH_SIZE, path);
 
