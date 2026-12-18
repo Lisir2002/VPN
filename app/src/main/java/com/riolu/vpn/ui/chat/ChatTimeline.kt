@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -56,6 +57,8 @@ import com.riolu.vpn.core.model.ChatOp
 import com.riolu.vpn.core.model.ChatOpKind
 import com.riolu.vpn.core.model.ChatOpState
 import com.riolu.vpn.core.model.ChatReplyKind
+import com.riolu.vpn.core.model.ReplyActionsPolicy
+import com.riolu.vpn.core.model.ReplyPlainText
 import com.riolu.vpn.core.model.ChatThinking
 import com.riolu.vpn.core.agent.TodoList
 import com.riolu.vpn.core.agent.TodoResolver
@@ -385,11 +388,13 @@ private fun SegmentCard(
                 }
                 Spacer(modifier = Modifier.height(3.dp))
             }
-            MarkdownText(
-                markdown = reply.text,
-                baseStyle = RioluType.body,
-                color = t.textPrimary,
-            )
+            SelectionContainer {
+                MarkdownText(
+                    markdown = reply.text,
+                    baseStyle = RioluType.body,
+                    color = t.textPrimary,
+                )
+            }
         }
     }
 }
@@ -1008,12 +1013,20 @@ private fun FinalSegment(
         }
         if (replyText.isNotEmpty()) {
             Spacer(modifier = Modifier.height(4.dp))
-            MarkdownText(
-                markdown = if (streaming) replyText + "▍" else replyText,
-                modifier = Modifier.fillMaxWidth(),
-                baseStyle = RioluType.body,
-                color = t.textPrimary,
-            )
+            SelectionContainer {
+                MarkdownText(
+                    markdown = if (streaming) replyText + "▍" else replyText,
+                    modifier = Modifier.fillMaxWidth(),
+                    baseStyle = RioluType.body,
+                    color = t.textPrimary,
+                )
+            }
+        }
+        val hasFinal = segment.reply?.kind == ChatReplyKind.Final
+        val showActions = ReplyActionsPolicy.shouldShow(replyText, streaming, stopped, hasFinal)
+        if (showActions) {
+            Spacer(modifier = Modifier.height(8.dp))
+            ReplyActionBar(plainText = remember(replyText) { ReplyPlainText.extract(replyText) })
         }
         if (stopped) {
             Spacer(modifier = Modifier.height(if (replyText.isNotEmpty()) 6.dp else 4.dp))
