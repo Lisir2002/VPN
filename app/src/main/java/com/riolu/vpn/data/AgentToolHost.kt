@@ -1648,7 +1648,9 @@ class AgentToolHost(
                     meta.put("tableOddRows", table.oddRows)
                 }
             }
-            normalized.notes.forEach { note -> meta.append("note", note) }
+            val notesArray = meta.optJSONArray("notes") ?: JSONArray()
+            normalized.notes.forEach { notesArray.put(it) }
+            meta.put("notes", notesArray)
         }
         val imageMeta = AttachmentExtractor.imageMeta(record, root)
         imageMeta.keys().asSequence().forEach { key ->
