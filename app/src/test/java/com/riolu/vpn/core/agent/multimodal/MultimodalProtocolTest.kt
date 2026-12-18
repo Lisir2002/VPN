@@ -110,11 +110,67 @@ class MultimodalProtocolTest {
     }
 
     @Test
-    fun `错误体明确指向图片时才判为不支持`() {
+    fun `错误体明确指向图片且能力缺失时才判为不支持`() {
         val unsupported = classify(400, "{\"error\":{\"message\":\"this model does not support image input\"}}")
         assertEquals(MediaErrorKind.UnsupportedMedia, unsupported.kind)
         val generic = classify(400, "{\"error\":{\"message\":\"invalid parameter value\"}}")
         assertEquals(MediaErrorKind.Unknown, generic.kind)
+    }
+
+    // —— 合规性拒绝不得误判为模型不支持 ——
+
+    @Test
+    fun `图片超大小限制归为请求不合规而非能力缺失`() {
+        val english = classify(400, "{\"error\":{\"message\":\"image exceeds maximum size 5MB\"}}")
+        assertEquals(MediaErrorKind.InvalidRequest, english.kind)
+        val chinese = classify(400, "{\"error\":{\"message\":\"图片大小不能超过 10MB\"}}")
+        assertEquals(MediaErrorKind.InvalidRequest, chinese.kind)
+    }
+
+    @Test
+    fun `图片格式非法归为请求不合规而非能力缺失`() {
+        val english = classify(400, "{\"error\":{\"message\":\"invalid image format\"}}")
+        assertEquals(MediaErrorKind.InvalidRequest, english.kind)
+        val notSupportedFormat = classify(400, "{\"error\":{\"message\":\"the uploaded image format is not supported\"}}")
+        assertEquals(MediaErrorKind.InvalidRequest, notSupportedFormat.kind)
+    }
+
+    @Test
+    fun `内容审核拦截归为请求不合规而非能力缺失`() {
+        val body = "{\"error\":{\"message\":\"This content was blocked by the safety policy: sensitive image\"}}"
+        assertEquals(MediaErrorKind.InvalidRequest, classify(400, body).kind)
+    }
+
+    // —— 各协议明确能力缺失的真实错误形态 ——
+
+    @Test
+    fun `OpenAI 形态明确不支持图片判为能力缺失`() {
+        // 来源：OpenAI 错误体结构 https://platform.openai.com/docs/guides/error-codes；
+        // 消息形态参考公开报错 “Model '...' does not support image inputs. Try again with a vision model.”
+        val body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Model 'gpt-x' does not support image inputs. Try again with a vision model.\"}}"
+        assertEquals(MediaErrorKind.UnsupportedMedia, classify(400, body).kind)
+    }
+
+    @Test
+    fun `中文明确不支持图片输入判为能力缺失`() {
+        val body = "{\"error\":{\"message\":\"当前模型不支持图片输入\"}}"
+        assertEquals(MediaErrorKind.UnsupportedMedia, classify(400, body).kind)
+    }
+
+    @Test
+    fun `Anthropic 形态明确不支持图片判为能力缺失`() {
+        // 来源：https://docs.anthropic.com/claude/reference/errors，错误体为
+        // {"type":"error","error":{"type":"invalid_request_error","message":"..."}}
+        val body = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"This model does not support images\"}}"
+        assertEquals(MediaErrorKind.UnsupportedMedia, classify(400, body).kind)
+    }
+
+    @Test
+    fun `Gemini 形态明确不支持图片判为能力缺失`() {
+        // 来源：https://ai.google.dev/gemini-api/docs/generate-content/api-errors，错误体为
+        // {"error":{"code":400,"status":"INVALID_ARGUMENT","message":"..."}}
+        val body = "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"This model does not support images\"}}"
+        assertEquals(MediaErrorKind.UnsupportedMedia, classify(400, body).kind)
     }
 
     @Test

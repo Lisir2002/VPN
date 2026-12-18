@@ -34,12 +34,18 @@
 
 ### 2.2 错误分类原则
 
-不按模型名限制能力，默认所有模型都尝试原生图片多模态；只有错误能明确判定为“供应商/模型不支持图片或多模态内容”时才降级。
+不按模型名限制能力，默认所有模型都尝试原生图片多模态；只有错误能明确判定为“供应商/模型缺少图片/多模态能力”时才降级。
 
-- 401/403 → 鉴权失败；429 → 限流；5xx → 服务异常；网络/超时/解析失败 → 网络错误；其余 4xx → 未知。这些一律不得误判为图片不支持。
-- 仅当错误码属于 400/404/415/422 且错误体明确包含 image/vision/visual/media/multimodal/picture/photo 或对应中文关键词时，才判为不支持图片。
+- 401/403 → 鉴权失败；429 → 限流；5xx → 服务异常；网络/超时/解析失败 → 网络错误；其余无法归类的 4xx → 未知。这些一律不得误判为图片不支持。
+- 判为能力缺失（UnsupportedMedia）需同时满足：错误码属于 400/404/415/422；错误体同时命中媒体词（image/vision/visual/media/multimodal/picture/photo 或对应中文）与“无能力”表述（not support/unsupported/cannot process/does not accept/vision not enabled 或 不支持图片/无法处理图片/未开通视觉等）。
+- 合规性拒绝优先排除：尺寸超限、格式或 MIME 非法、分辨率/画幅超限、额度计费、内容审核与安全拦截，即使包含图片词也归为 InvalidRequest，不弹出 OCR 降级审批。
 
-分类纯函数在 `core/agent/multimodal/MultimodalError.kt`，单测覆盖各协议真实错误码形态。
+各协议错误体结构与状态码来源：
+- OpenAI：`{"error":{"message","type","code"}}`，400 BadRequest / 404 NotFound / 422 UnprocessableEntity，https://platform.openai.com/docs/guides/error-codes
+- Anthropic：`{"type":"error","error":{"type":"invalid_request_error","message"}}`，400 invalid_request_error / 404 not_found_error / 413 request_too_large，https://docs.anthropic.com/claude/reference/errors
+- Gemini：`{"error":{"code","message","status"}}`，400 INVALID_ARGUMENT，https://ai.google.dev/gemini-api/docs/generate-content/api-errors
+
+三家官方规范均未为“模型缺少视觉能力”预留专用错误码或类型，能力判断结合错误消息措辞；分类纯函数在 `core/agent/multimodal/MultimodalError.kt`，单测覆盖尺寸/格式/审核合规拒绝与三协议能力缺失形态。
 
 ### 2.3 图片预算与历史退化
 
