@@ -125,6 +125,9 @@ interface ToolHost {
     /** 一次数据库会话内批量写入记忆审计结果，自动去重合并 */
     suspend fun memoryStoreBatch(drafts: List<MemoryDraft>): ToolOutcome
 
+    /** 只读查询记忆库系统目录：表结构、字段、索引、向量维度与扩展版本，不接受任意 SQL */
+    suspend fun memorySchemaTool(): ToolOutcome
+
     /** 用内置搜索引擎检索网页，支持域名限制与可选正文摘录 */
     suspend fun webSearch(
         query: String,
@@ -213,6 +216,7 @@ object AgentTools {
         memorySearch(host),
         memorySave(host),
         memoryReview(host),
+        memorySchema(host),
         webSearch(host),
         webFetch(host),
         job(host),
@@ -935,16 +939,21 @@ object AgentTools {
         ),
         run = { args ->
             val action = args.optString("action").trim().lowercase().ifEmpty { "search" }
-            host.memoryTool(
-                action = action,
-                content = "",
-                query = args.optString("query"),
-                id = -1L,
-                limit = args.optInt("limit", 5),
-                kind = args.optString("kind"),
-                minScore = args.optDouble("min_score", 0.0).takeIf { !it.isNaN() } ?: 0.0,
-                scope = "",
-            )
+            val query = args.optString("query").trim()
+            if (action == "search" && query.isEmpty()) {
+                ToolOutcome("memory_search(action=search) 需要提供非空的 query（要检索的问题或关键词）。", true)
+            } else {
+                host.memoryTool(
+                    action = action,
+                    content = "",
+                    query = query,
+                    id = -1L,
+                    limit = args.optInt("limit", 5),
+                    kind = args.optString("kind"),
+                    minScore = args.optDouble("min_score", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                    scope = "",
+                )
+            }
         },
     )
 
@@ -983,16 +992,33 @@ object AgentTools {
             MemoryScope.parseOrNull(args.optString("scope")) == MemoryScope.GLOBAL
         },
         run = { args ->
-            host.memoryTool(
-                action = "store",
-                content = args.optString("content"),
-                query = "",
-                id = -1L,
-                limit = 5,
-                kind = args.optString("kind"),
-                minScore = 0.0,
-                scope = args.optString("scope"),
-            )
+            val content = args.optString("content").trim()
+            val rawKind = args.optString("kind").trim()
+            val kind = if (rawKind.isEmpty()) "" else MemoryRanking.normalizeKind(rawKind, content)
+            val rawScope = args.optString("scope").trim()
+            val parsedScope = MemoryScope.parseOrNull(rawScope)
+            val error = when {
+                content.isEmpty() -> "memory_save 需要提供非空的 content（要记住的内容）。"
+                rawKind.isNotEmpty() && !MemoryRanking.isAllowedKind(rawKind) ->
+                    "memory_save 的 kind 只能是 preference、fact、task、conclusion、general；当前值「$rawKind」不合法。"
+                rawScope.isNotEmpty() && parsedScope == null ->
+                    "memory_save 的 scope 只能是 global、workspace、conversation；当前值「$rawScope」不合法。"
+                else -> null
+            }
+            if (error != null) {
+                ToolOutcome(error, true)
+            } else {
+                host.memoryTool(
+                    action = "store",
+                    content = content,
+                    query = "",
+                    id = -1L,
+                    limit = 5,
+                    kind = kind,
+                    minScore = 0.0,
+                    scope = parsedScope?.wire ?: "",
+                )
+            }
         },
     )
 
@@ -1036,17 +1062,41 @@ object AgentTools {
             action == "delete" || action == "approve"
         },
         run = { args ->
-            host.memoryTool(
-                action = args.optString("action"),
-                content = "",
-                query = "",
-                id = args.optLong("id", -1L),
-                limit = args.optInt("limit", 5),
-                kind = "",
-                minScore = 0.0,
-                scope = "",
-            )
+            val action = args.optString("action").trim().lowercase()
+            val rawId = args.optString("id").trim()
+            val id = rawId.toLongOrNull() ?: -1L
+            val needsId = action == "approve" || action == "keep_local" || action == "reject" || action == "delete"
+            if (needsId && id <= 0L) {
+                ToolOutcome(
+                    "memory_review(action=$action) 需要提供有效的编号 id（正整数）。",
+                    true,
+                )
+            } else {
+                host.memoryTool(
+                    action = action,
+                    content = "",
+                    query = "",
+                    id = id,
+                    limit = args.optInt("limit", 5),
+                    kind = "",
+                    minScore = 0.0,
+                    scope = "",
+                )
+            }
         },
+    )
+
+    private fun memorySchema(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "memory_schema",
+            title = "查看记忆库表结构",
+            description = "只读查看记忆库 PostgreSQL 的系统目录：riolu_memories、riolu_memory_promotions 两张表的字段名、类型、可空性、默认值、索引定义、向量列维度与已安装扩展版本。" +
+                "只查询固定的系统目录视图，不执行任意 SQL，也不提供 psql 或 shell 入口；需要回忆具体记忆内容用 memory_search。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put("properties", JSONObject()),
+        ),
+        run = { host.memorySchemaTool() },
     )
 
     private fun webSearch(host: ToolHost) = AgentTool(

@@ -63,6 +63,7 @@ class CodeModeTest {
         assertFalse(found.isError)
         assertTrue(found.output.contains("task_memory"))
         assertFalse(found.output.contains("\"parameters\""))
+        assertTrue(found.output.contains("参数："))
         val listed = runBlocking { search.run(JSONObject().put("query", "")) }
         assertFalse(listed.isError)
         assertTrue(listed.output.contains("read_file"))

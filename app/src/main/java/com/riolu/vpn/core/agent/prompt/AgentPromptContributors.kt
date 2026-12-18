@@ -68,7 +68,7 @@ private object OrchestrationContributor : PromptContributor {
         if (context.toolNames.isEmpty()) return null
         return buildString {
             append("任务需要执行、查文件、联网或操作容器时，通过 Code Mode 元工具完成：\n")
-            append("- 先用 code_search 按简短关键词检索，再用 code_describe 查看参数 schema，最后把步骤写进 code_execute 的同步 JavaScript。\n")
+            append("- 先用 code_search 按简短关键词检索；简单工具按结果里的精简签名直接传参，参数复杂时再用 code_describe 查看完整 schema，最后把步骤写进 code_execute 的同步 JavaScript。\n")
             append("- 脚本内用 tools.<工具名>({参数对象}) 调用，同步返回输出字符串；工具失败会抛出 JS Error，可用 try/catch 捕获后调整参数或继续。\n")
             append("- 脚本使用同步 JavaScript：通过 tools.* 调用宿主工具完成文件与网络操作，使用同步返回、循环和 JSON 处理。\n")
             append("- 文件写入成功后保持局部修改；局部调整优先使用编辑工具；专用工具优先处理文件读写、搜索、编辑、补丁、差异和记忆检索，专用工具不足时再使用 shell。\n")

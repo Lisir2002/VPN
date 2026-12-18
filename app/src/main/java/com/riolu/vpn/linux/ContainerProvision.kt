@@ -15,6 +15,9 @@ internal object ContainerProvision {
     const val PGDATA = "/var/lib/riolu/pgdata"
     const val PGPORT = "54329"
     const val DATABASE = "riolu_memory"
+    const val DB_USER = "postgres"
+    /** PostgreSQL 监听的本机 Unix socket 目录，只供容器内本机连接，不对外暴露 */
+    const val SOCKET_DIR = "/tmp"
     const val MARKER = "/var/lib/riolu/.provisioned"
     const val RUNTIME_MARKER = "/var/lib/riolu/.runtime"
     const val MIRROR_MARKER = "/var/lib/riolu/.apk-mirror"
@@ -271,13 +274,13 @@ internal object ContainerProvision {
           mv "${'$'}PG_BIN/postgres.real" "${'$'}PG_BIN/postgres"
         fi
         if [ ! -f "$PGDATA/PG_VERSION" ]; then
-          /usr/bin/initdb -D "$PGDATA" -U postgres --auth=trust --encoding=UTF8 --locale=C >/var/lib/riolu/initdb.log 2>&1 || {
+          /usr/bin/initdb -D "$PGDATA" -U $DB_USER --auth=trust --encoding=UTF8 --locale=C >/var/lib/riolu/initdb.log 2>&1 || {
             tail -n 30 /var/lib/riolu/initdb.log
             exit 1
           }
         fi
         if ! grep -q "riolu-memory" "$PGDATA/postgresql.conf"; then
-          printf '\n# riolu-memory\nlisten_addresses = %s\nport = $PGPORT\nunix_socket_directories = %s\nshared_buffers = 16MB\nmax_connections = 20\n' "''" "'/tmp'" >> "$PGDATA/postgresql.conf"
+          printf '\n# riolu-memory\nlisten_addresses = %s\nport = $PGPORT\nunix_socket_directories = %s\nshared_buffers = 16MB\nmax_connections = 20\n' "''" "'$SOCKET_DIR'" >> "$PGDATA/postgresql.conf"
         fi
         if ! /usr/bin/pg_ctl -D "$PGDATA" status >/dev/null 2>&1; then
           /usr/bin/pg_ctl -D "$PGDATA" -l /var/lib/riolu/postgres.log -w start >/dev/null || {
@@ -289,8 +292,8 @@ internal object ContainerProvision {
           /usr/bin/pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
         }
         trap cleanup EXIT
-        /usr/bin/psql -h /tmp -p $PGPORT -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $DATABASE;" >/dev/null 2>&1 || true
-        /usr/bin/psql -h /tmp -p $PGPORT -U postgres -d $DATABASE -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+        /usr/bin/psql -h $SOCKET_DIR -p $PGPORT -U $DB_USER -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $DATABASE;" >/dev/null 2>&1 || true
+        /usr/bin/psql -h $SOCKET_DIR -p $PGPORT -U $DB_USER -d $DATABASE -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE TABLE IF NOT EXISTS riolu_memories (
   id BIGSERIAL PRIMARY KEY,
@@ -358,7 +361,7 @@ SQL
               /usr/bin/pg_ctl -D "${'$'}PGDATA" -m fast -w stop >/dev/null 2>&1 || true
             }
             trap cleanup EXIT
-            PGOPTIONS='-c hnsw.ef_search=80' /usr/bin/psql -h /tmp -p $PGPORT -U postgres -d $DATABASE -v ON_ERROR_STOP=1 $flags -c ${shellQuote(sql)}
+            PGOPTIONS='-c hnsw.ef_search=80' /usr/bin/psql -h $SOCKET_DIR -p $PGPORT -U $DB_USER -d $DATABASE -v ON_ERROR_STOP=1 $flags -c ${shellQuote(sql)}
         """.trimIndent()
     }
 

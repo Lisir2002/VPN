@@ -1343,6 +1343,7 @@ class ChatViewModel(
                     else -> "整理记忆"
                 }
             }
+            "memory_schema" -> "查看记忆库表结构"
             "task_memory" -> {
                 val action = args.optString("action").trim()
                 val goal = args.optString("goal").trim()

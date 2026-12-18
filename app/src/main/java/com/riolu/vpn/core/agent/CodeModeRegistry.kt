@@ -91,22 +91,29 @@ class CodeModeRegistry(val tools: List<AgentTool>) {
             val summary = meta.summary.lowercase()
             val keywords = meta.keywords.joinToString(" ").lowercase()
             val description = tool.spec.description.lowercase()
-            val haystack = listOf(name, title, summary, keywords, meta.group.lowercase()).joinToString(" ")
+            val haystack = listOf(name, title, summary, keywords, description, meta.group.lowercase()).joinToString(" ")
             var score = 0
+            var tokenHits = 0
             if (name == q) score += 120
             if (keywords.contains(q)) score += 45
             if (summary.contains(q) || title.contains(q)) score += 20
             tokens.forEach { token ->
-                if (name.contains(token)) score += 40
-                if (title.contains(token)) score += 24
-                if (keywords.contains(token)) score += 18
-                if (summary.contains(token)) score += 12
-                if (description.contains(token)) score += 4
+                var hit = false
+                if (name.contains(token)) { score += 40; hit = true }
+                if (title.contains(token)) { score += 24; hit = true }
+                if (keywords.contains(token)) { score += 18; hit = true }
+                if (summary.contains(token)) { score += 12; hit = true }
+                if (description.contains(token)) { score += 4; hit = true }
+                if (hit) tokenHits++
             }
-            if (q.length >= 2) {
+            if (q.length >= 2 && queryBigrams.isNotEmpty()) {
                 val target = bigrams(haystack)
                 val overlap = queryBigrams.count { it in target }
                 score += overlap * 7
+                score += (overlap.toDouble() / queryBigrams.size * 30).toInt()
+            }
+            if (tokens.isNotEmpty()) {
+                score += (tokenHits.toDouble() / tokens.size * 20).toInt()
             }
             if (score > 0) CodeToolMatch(tool, meta, score) else null
         }
@@ -157,9 +164,10 @@ class CodeModeRegistry(val tools: List<AgentTool>) {
             CodeToolMeta("export_file", "网页与数据", "把工作区文件导出到手机系统下载目录。", listOf("导出", "下载目录", "发送到手机", "export", "文件"), false),
             CodeToolMeta("web_search", "网页与数据", "网页搜索，支持 GitHub、抖音等搜索场景，返回标题、链接和摘要。", listOf("搜索网页", "网页搜索", "搜索", "网页", "搜索引擎", "web", "search", "github", "抖音", "douyin"), true),
             CodeToolMeta("web_fetch", "网页与数据", "抓取网页正文并转成可读文本，支持分页读取。", listOf("抓取网页", "网页抓取", "抓取", "网页", "正文", "链接", "fetch", "url", "web"), true),
-            CodeToolMeta("memory_search", "记忆与任务", "只读检索三级作用域记忆向量库（对话 / 工作区 / 全局），支持语义检索、最近记忆与记忆库状态。", listOf("长期记忆", "记忆", "回忆", "检索记忆", "查询记忆", "搜索记忆", "memory", "search", "recent", "status"), true),
-            CodeToolMeta("memory_save", "记忆与任务", "保存一条记忆到指定作用域，默认工作区级；写入全局级需用户审批，相似内容自动去重合并。", listOf("保存记忆", "记住", "写入记忆", "长期记忆", "保存偏好", "memory", "save", "store", "remember"), false),
-            CodeToolMeta("memory_review", "记忆与任务", "整理记忆：查看待审批的全局记忆提升，批准、留在工作区或丢弃，以及按编号删除记忆。", listOf("待审批", "全局记忆", "记忆审批", "删除记忆", "清理记忆", "memory", "review", "pending", "approve", "delete"), false),
+            CodeToolMeta("memory_search", "记忆与任务", "只读检索三级作用域记忆向量库（对话 / 工作区 / 全局），支持语义检索、最近记忆与记忆库状态。", listOf("长期记忆", "记忆", "回忆", "检索记忆", "查询记忆", "搜索记忆", "向量", "pgvector", "数据库", "状态", "memory", "search", "recent", "status"), true),
+            CodeToolMeta("memory_save", "记忆与任务", "保存一条记忆到指定作用域，默认工作区级；写入全局级需用户审批，相似内容自动去重合并。", listOf("保存记忆", "记住", "写入记忆", "长期记忆", "保存偏好", "记忆类型", "作用域", "memory", "save", "store", "remember"), false),
+            CodeToolMeta("memory_review", "记忆与任务", "整理记忆：查看待审批的全局记忆提升，批准、留在工作区或丢弃，以及按编号删除记忆。", listOf("待审批", "全局记忆", "记忆审批", "删除记忆", "清理记忆", "审批", "memory", "review", "pending", "approve", "delete"), false),
+            CodeToolMeta("memory_schema", "记忆与任务", "只读查看两张记忆表的列、类型、可空性、默认值、索引、向量维度与已安装扩展版本，不执行任意 SQL。", listOf("表结构", "数据库结构", "字段", "列", "索引", "向量维度", "向量", "pgvector", "扩展", "schema", "index", "memory"), true),
             CodeToolMeta("todo", "记忆与任务", "读取或写入当前任务清单，用于多步骤计划跟踪。", listOf("任务", "计划", "待办", "清单", "todo", "plan"), false),
             CodeToolMeta("scratch", "记忆与任务", "查看当前任务临时目录占用与临时记忆摘要，或清理临时目录（需审批）。", listOf("临时目录", "草稿", "清理", "scratch", "tmp"), false),
             CodeToolMeta("task_memory", "记忆与任务", "读写当前任务的临时记忆（目标、已验证结论、下一步和产物），跨轮次与上下文压缩保留。", listOf("临时记忆", "任务记忆", "任务进度", "工作笔记", "草稿", "task_memory", "scratch", "memory", "progress"), false),

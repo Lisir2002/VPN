@@ -10,7 +10,40 @@ import java.util.Locale
  */
 object MemorySql {
 
+    /** 受管记忆表清单；schema 只读查询只覆盖这两张表 */
+    val MEMORY_TABLES = listOf("riolu_memories", "riolu_memory_promotions")
+
     private fun lit(value: String): String = "'" + value.replace("'", "''") + "'"
+
+    /** 两张记忆表的列定义：类型、可空性、默认值与用户自定义类型 */
+    fun schemaColumns(): String {
+        val tables = MEMORY_TABLES.joinToString(", ") { lit(it) }
+        return "SELECT c.table_name, c.column_name, c.data_type, c.is_nullable, " +
+            "COALESCE(c.column_default, ''), c.udt_name " +
+            "FROM information_schema.columns c " +
+            "WHERE c.table_name IN ($tables) " +
+            "ORDER BY c.table_name, c.ordinal_position;"
+    }
+
+    /** 两张记忆表上的索引定义 */
+    fun schemaIndexes(): String {
+        val tables = MEMORY_TABLES.joinToString(", ") { lit(it) }
+        return "SELECT i.tablename, i.indexname, i.indexdef FROM pg_indexes i " +
+            "WHERE i.tablename IN ($tables) ORDER BY i.tablename, i.indexname;"
+    }
+
+    /** 数据库已安装扩展及版本，用于确认 pgvector 可用 */
+    fun schemaExtensions(): String =
+        "SELECT e.extname, e.extversion FROM pg_extension e ORDER BY e.extname;"
+
+    /** 向量列的类型修饰值，用于解析向量维度（typmod = 维度 + 4） */
+    fun schemaVectorColumns(): String {
+        val tables = MEMORY_TABLES.joinToString(", ") { lit(it) }
+        return "SELECT t.relname, a.attname, a.atttypmod FROM pg_attribute a " +
+            "JOIN pg_class t ON t.oid = a.attrelid " +
+            "WHERE t.relname IN ($tables) AND NOT a.attisdropped " +
+            "AND a.atttypid = 'vector'::regtype ORDER BY t.relname, a.attname;"
+    }
 
     private fun cleanContent(content: String): String =
         "replace(replace(replace(content, E'\\t', ' '), chr(10), ' '), chr(13), ' ')"

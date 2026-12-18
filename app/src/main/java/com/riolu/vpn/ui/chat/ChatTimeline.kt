@@ -1050,6 +1050,7 @@ internal fun opGeneratingLabel(op: ChatOp): String = when (op.name) {
     "memory_search" -> "正在生成检索参数"
     "memory_save" -> "正在生成记忆内容"
     "memory_review" -> "正在整理记忆"
+    "memory_schema" -> "正在读取表结构"
     "extract_data" -> "正在准备数据提取"
     else -> "正在生成参数"
 }
@@ -1071,6 +1072,7 @@ internal fun opRunningLabel(op: ChatOp): String = when (op.name) {
     "memory_search" -> "正在检索记忆"
     "memory_save" -> "正在保存记忆"
     "memory_review" -> "正在整理记忆"
+    "memory_schema" -> "正在读取表结构"
     "workspace_status" -> "正在检查工作区"
     "extract_data" -> "正在提取数据"
     else -> "执行中"

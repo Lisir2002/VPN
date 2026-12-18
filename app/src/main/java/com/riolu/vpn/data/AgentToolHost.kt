@@ -32,6 +32,7 @@ import com.riolu.vpn.core.agent.StructuredDataInspector
 import com.riolu.vpn.core.agent.ScratchMemory
 import com.riolu.vpn.core.agent.ScratchWorkspace
 import com.riolu.vpn.core.agent.MemoryRecord
+import com.riolu.vpn.core.agent.MemorySchemaReport
 import com.riolu.vpn.core.agent.MemoryVector
 import com.riolu.vpn.core.agent.ToolHost
 import com.riolu.vpn.core.agent.ToolOutcome
@@ -1400,9 +1401,13 @@ class AgentToolHost(
                 val globalCount = parts.getOrNull(2)?.toLongOrNull() ?: 0L
                 val pendingCount = parts.getOrNull(3)?.toLongOrNull() ?: 0L
                 val visibleCount = parts.getOrNull(4)?.toLongOrNull() ?: (convCount + wsCount + globalCount)
+                val connectLine = "容器内连接：psql -h ${ContainerProvision.SOCKET_DIR} -p ${ContainerProvision.PGPORT} " +
+                    "-U ${ContainerProvision.DB_USER} -d ${ContainerProvision.DATABASE}" +
+                    "（仅本机 Unix socket 可用，外部不可连；本机受信任连接，未配置密码，不要在记忆或日志里记录口令）"
                 ToolOutcome(
                     "容器记忆库已连接：PostgreSQL + pgvector。对话级 $convCount 条，工作区级 $wsCount 条，" +
-                        "全局级 $globalCount 条；当前上下文可用 $visibleCount 条，待审批全局提升 $pendingCount 条。",
+                        "全局级 $globalCount 条；当前上下文可用 $visibleCount 条，待审批全局提升 $pendingCount 条。\n" +
+                        connectLine,
                 )
             }
 
@@ -1474,6 +1479,56 @@ class AgentToolHost(
                 true,
             )
         }
+    }
+
+    override suspend fun memorySchemaTool(): ToolOutcome {
+        if (!linux.isReady()) {
+            return ToolOutcome("本地 Linux 环境还没装好，请先在「我的 → Linux 环境」里下载安装。", true)
+        }
+        if (!linux.ensureProvisioned()) {
+            return ToolOutcome(
+                "内置记忆库还没准备好：" + (linux.provisionError() ?: "请到「我的 → Linux 环境」查看状态并重试。"),
+                true,
+            )
+        }
+
+        suspend fun execSchema(sqlText: String, timeoutMs: Long = 60_000L): Pair<Int, List<String>> {
+            val result = memoryDbMutex.withLock {
+                linux.runUnprivileged(ContainerProvision.queryScript(sqlText, true), timeoutMs)
+            }
+            if (result.exitCode != 0) return result.exitCode to listOf(result.output.trim())
+            return 0 to result.output.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        }
+
+        val (colCode, colRows) = execSchema(MemorySql.schemaColumns())
+        if (colCode != 0) {
+            val detail = colRows.firstOrNull()?.ifBlank { "退出码 $colCode" } ?: "退出码 $colCode"
+            return ToolOutcome("读取记忆表结构失败：" + detail.take(1200), true)
+        }
+        val (idxCode, idxRows) = execSchema(MemorySql.schemaIndexes())
+        if (idxCode != 0) {
+            val detail = idxRows.firstOrNull()?.ifBlank { "退出码 $idxCode" } ?: "退出码 $idxCode"
+            return ToolOutcome("读取记忆表索引失败：" + detail.take(1200), true)
+        }
+        val (extCode, extRows) = execSchema(MemorySql.schemaExtensions())
+        if (extCode != 0) {
+            val detail = extRows.firstOrNull()?.ifBlank { "退出码 $extCode" } ?: "退出码 $extCode"
+            return ToolOutcome("读取数据库扩展失败：" + detail.take(1200), true)
+        }
+        val (vecCode, vecRows) = execSchema(MemorySql.schemaVectorColumns())
+        if (vecCode != 0) {
+            val detail = vecRows.firstOrNull()?.ifBlank { "退出码 $vecCode" } ?: "退出码 $vecCode"
+            return ToolOutcome("读取向量列信息失败：" + detail.take(1200), true)
+        }
+
+        val columns = colRows.mapNotNull(MemorySchemaReport::parseColumn)
+        val indexes = idxRows.mapNotNull(MemorySchemaReport::parseIndex)
+        val extensions = extRows.mapNotNull(MemorySchemaReport::parseExtension)
+        val vectors = vecRows.mapNotNull(MemorySchemaReport::parseVector)
+        if (columns.isEmpty()) {
+            return ToolOutcome("查询成功，但没有读取到记忆表的列定义；请确认记忆库已完成初始化。", true)
+        }
+        return ToolOutcome(MemorySchemaReport.format(columns, indexes, extensions, vectors))
     }
 
     override suspend fun memoryStoreBatch(drafts: List<MemoryDraft>): ToolOutcome {
