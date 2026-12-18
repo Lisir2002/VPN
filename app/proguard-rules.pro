@@ -35,3 +35,11 @@
 -keep class org.mozilla.javascript.** { *; }
 -dontwarn java.beans.**
 -dontwarn org.mozilla.javascript.**
+
+# PDF 提取：PDFBox 通过反射加载安全处理器、字体与字形类，保留实现与资源绑定
+-keep class com.tom_roush.pdfbox.** { *; }
+-keep class com.tom_roush.fontbox.** { *; }
+-keep,allowobfuscation class * extends com.tom_roush.pdfbox.pdmodel.encryption.SecurityHandler {
+    public <init>(...);
+}
+-dontwarn com.tom_roush.**

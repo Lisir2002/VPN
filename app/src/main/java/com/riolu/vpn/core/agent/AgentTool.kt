@@ -1160,8 +1160,8 @@ object AgentTools {
         spec = AiToolSpec(
             name = "attachment_extract",
             title = "提取附件产物",
-            description = "为单个附件生成模型友好的产物：文本/代码生成 UTF-8 可读副本并标注语言，图像读取尺寸并保留原件路径，" +
-                "压缩包列出安全条目清单；暂不支持的解析只说明原因，不伪装已提取。产物留在附件缓存，不写入工作区。",
+            description = "为单个附件生成模型友好的产物：文本/代码生成 UTF-8 可读副本并标注语言，PDF 与 docx/xlsx/pptx 提取正文与结构计数，" +
+                "图像读取尺寸并保留原件路径，压缩包列出安全条目清单；暂不支持的解析只说明原因，不伪装已提取。产物留在附件缓存，不写入工作区。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(

@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.riolu.vpn.core.agent.AgentTool
+import com.riolu.vpn.core.agent.AttachmentActionPolicy
 import com.riolu.vpn.core.agent.AskQuestion
 import com.riolu.vpn.core.agent.AskUser
 import com.riolu.vpn.core.agent.CodeModePolicy
@@ -35,6 +36,7 @@ import com.riolu.vpn.core.model.AiToolRound
 import com.riolu.vpn.core.model.AiTurn
 import com.riolu.vpn.core.model.ChatApproval
 import com.riolu.vpn.core.model.ChatBlock
+import com.riolu.vpn.core.model.ChatAttachment
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatOp
 import com.riolu.vpn.core.model.ChatOpKind
@@ -345,17 +347,22 @@ class ChatViewModel(
         }
     }
 
-    /** 发送一条用户消息并开始流式回复；没有可用供应商时只提示，不往列表里塞消息 */
-    fun send(raw: String) {
-        if (builtIn || _uiState.value.generating) return
+    /** 发送一条用户消息并开始流式回复；没有可用供应商或附件未就绪时只提示，不往列表里塞消息。返回是否已接受发送 */
+    fun send(raw: String, attachments: List<ChatAttachment> = emptyList()): Boolean {
+        if (builtIn || _uiState.value.generating) return false
         val text = raw.trim()
-        if (text.isEmpty()) return
+        if (text.isEmpty() && attachments.isEmpty()) return false
+        val blocked = AttachmentActionPolicy.gate(attachments)
+        if (blocked != null) {
+            _uiState.value = _uiState.value.copy(error = blocked)
+            return false
+        }
         val active = activeAiChat(repo.aiProviders.value)
         if (active == null) {
             _uiState.value = _uiState.value.copy(
                 error = "还没有可用的 AI 供应商：请到「我的 → AI 供应商」添加一家、填好密钥并选好默认模型。",
             )
-            return
+            return false
         }
         val now = System.currentTimeMillis()
         val userMessage = ChatMessage(
@@ -363,6 +370,7 @@ class ChatViewModel(
             role = ChatRole.User,
             createdAt = now,
             text = text,
+            attachments = attachments,
         )
         val assistantId = UUID.randomUUID().toString()
         // 先放一条空的助手消息占位：流式增量、工具审批与最终回复都更新在这条消息上
@@ -425,6 +433,7 @@ class ChatViewModel(
                 finishLive(stopped = stopped, failure = failure)
             }
         }
+        return true
     }
 
     /** 停止生成：取消请求，已流出的部分保留并标记「已停止」 */
@@ -1711,7 +1720,8 @@ class ChatViewModel(
                     id = message.id,
                     role = ChatRole.User,
                     createdAt = message.createdAt,
-                    text = message.text,
+                    text = AttachmentActionPolicy.userPromptText(message.text, message.attachments),
+                    attachments = message.attachments,
                 )
 
                 ChatRole.Assistant -> {

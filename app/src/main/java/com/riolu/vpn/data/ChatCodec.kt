@@ -1,6 +1,7 @@
 package com.riolu.vpn.data
 
 import com.riolu.vpn.core.model.ChatApproval
+import com.riolu.vpn.core.model.ChatAttachment
 import com.riolu.vpn.core.model.ChatBlock
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatOp
@@ -34,6 +35,20 @@ internal object ChatCodec {
                     put("model", message.model)
                     put("processMs", message.processMs)
                     put("stopped", message.stopped)
+                    put("attachments", JSONArray().apply {
+                        message.attachments.forEach { attachment ->
+                            put(
+                                JSONObject().apply {
+                                    put("id", attachment.id)
+                                    put("originalName", attachment.originalName)
+                                    put("mainType", attachment.mainType)
+                                    put("mime", attachment.mime)
+                                    put("size", attachment.size)
+                                    put("status", attachment.status)
+                                },
+                            )
+                        }
+                    })
                     put("blocks", JSONArray().apply {
                         message.blocks.forEach { block ->
                             when (block) {
@@ -110,10 +125,28 @@ internal object ChatCodec {
                     model = obj.optString("model"),
                     processMs = obj.optLong("processMs", 0L),
                     stopped = obj.optBoolean("stopped", false),
+                    attachments = decodeAttachments(obj.optJSONArray("attachments")),
                     blocks = decodeBlocks(obj.optJSONArray("blocks")),
                 )
             }
         }.getOrDefault(emptyList())
+    }
+
+    private fun decodeAttachments(items: JSONArray?): List<ChatAttachment> {
+        if (items == null) return emptyList()
+        return (0 until items.length()).mapNotNull { index ->
+            val obj = items.optJSONObject(index) ?: return@mapNotNull null
+            val id = obj.optString("id").trim()
+            if (id.isEmpty()) return@mapNotNull null
+            ChatAttachment(
+                id = id,
+                originalName = obj.optString("originalName"),
+                mainType = obj.optString("mainType"),
+                mime = obj.optString("mime"),
+                size = obj.optLong("size", 0L),
+                status = obj.optString("status"),
+            )
+        }
     }
 
     private fun decodeBlocks(items: JSONArray?): List<ChatBlock> {

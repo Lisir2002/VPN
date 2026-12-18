@@ -32,6 +32,7 @@
 | AndroidX / Jetpack Compose | Apache License 2.0 |
 | OkHttp / Okio | Apache License 2.0 |
 | BouncyCastle（bcprov-jdk18on） | MIT 风格许可（Bouncy Castle Licence） |
+| PDFBox-Android（com.tom-roush:pdfbox-android） | Apache License 2.0 |
 | haze（dev.chrisbanes.haze） | Apache License 2.0 |
 | Kotlin / kotlinx.coroutines | Apache License 2.0 |
 
