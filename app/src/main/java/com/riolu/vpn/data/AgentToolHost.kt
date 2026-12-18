@@ -28,6 +28,12 @@ import com.riolu.vpn.core.agent.StructuredDataInspector
 import com.riolu.vpn.core.agent.ScratchMemory
 import com.riolu.vpn.core.agent.ScratchWorkspace
 import com.riolu.vpn.core.agent.AttachmentExtractor
+import com.riolu.vpn.core.agent.grounding.FetchError
+import com.riolu.vpn.core.agent.grounding.FetchErrorClassifier
+import com.riolu.vpn.core.agent.grounding.FetchedPage
+import com.riolu.vpn.core.agent.grounding.FileKind
+import com.riolu.vpn.core.agent.grounding.FileKindDetector
+import com.riolu.vpn.core.agent.grounding.WebPageParser
 import com.riolu.vpn.core.agent.AttachmentInbox
 import com.riolu.vpn.core.agent.AttachmentRecord
 import com.riolu.vpn.core.agent.AttachmentStatus
@@ -1835,7 +1841,8 @@ class AgentToolHost(
         limit: Int,
         site: String,
         fetchTop: Int,
-    ): ToolOutcome = webSearchHost.webSearch(query, engine, limit, site, fetchTop)
+        timeRange: String,
+    ): ToolOutcome = webSearchHost.webSearch(query, engine, limit, site, fetchTop, timeRange)
 
     override suspend fun webFetch(
         url: String,
@@ -1849,27 +1856,42 @@ class AgentToolHost(
         if (!isAllowedHttpUri(uri)) return ToolOutcome("不允许访问本机或内网地址：" + (uri.host ?: url), true)
         val limit = maxChars.coerceIn(500, 12_000)
         val start = offset.coerceAtLeast(0)
+
+        val kind = FileKindDetector.kindOf(cleaned, null)
+        if (kind != FileKind.HTML) {
+            return ToolOutcome(
+                "目标是${kindLabel(kind)}，不是可直接解析的网页；请先用 download_file 保存到工作区，" +
+                    "再走 attachment_extract / read_file 等既有文档提取链路读取，不要在 fetch 内重写解析。",
+                true,
+            )
+        }
+
         val html = try {
             fetchPublicTextRetry(cleaned, mapOf("User-Agent" to mobileUserAgent, "Accept" to "text/html,application/xhtml+xml"))
         } catch (error: Throwable) {
             error.rethrowIfCancellation()
-            return ToolOutcome("网页抓取失败：" + (error.message ?: "未知原因"), true)
+            val status = Regex("HTTP\\s+(\\d+)").find(error.message.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
+            val classified = FetchErrorClassifier.classify(status, error.message)
+            return ToolOutcome("网页抓取失败：" + FetchErrorClassifier.describe(classified) +
+                "（" + (error.message ?: "未知原因") + "）", true)
         }
         if (html.indexOf('\u0000') >= 0) {
             return ToolOutcome("目标地址返回的内容不是可读文本网页，无法提取正文。", true)
         }
-        val readable = WebPageExtractor.readableText(html)
+        val page = WebPageParser.parse(html, cleaned)
+        val readable = page.text
         if (readable.isBlank()) {
+            if (FetchErrorClassifier.looksLikeJsRender(html, readable)) {
+                return ToolOutcome(FetchErrorClassifier.describe(FetchError.JS_RENDER), true)
+            }
             return ToolOutcome("网页没有提取到可读正文（可能需要登录、由脚本动态渲染或禁止抓取）。", true)
         }
-        val title = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-            .find(html)?.groupValues?.get(1)?.let { WebSearchParser.cleanText(it) }.orEmpty()
         val focus = query.replace(Regex("\\s+"), " ").trim()
         if (focus.isNotEmpty()) {
             val excerpt = WebPageExtractor.extract(html, focus, maxPassages = 3, maxChars = limit)
             if (excerpt.isNotBlank()) {
                 return ToolOutcome(
-                    "网页：" + cleaned + (if (title.isNotBlank()) "\n标题：" + title else "") +
+                    buildPageHeader(cleaned, page, readable.length) +
                         "\n正文共 " + readable.length + " 字符（已按问题提取相关片段）：\n\n" + excerpt,
                 )
             }
@@ -1881,12 +1903,35 @@ class AgentToolHost(
         val chunk = readable.substring(start, end)
         val remaining = readable.length - end
         val header = buildString {
-            append("网页：").append(cleaned)
-            if (title.isNotBlank()) append("\n标题：").append(title)
+            append(buildPageHeader(cleaned, page, readable.length))
             append("\n正文位置：").append(start).append("-").append(end).append(" / ").append(readable.length).append(" 字符")
             if (remaining > 0) append("（还有 ").append(remaining).append(" 字符，继续读取请传 offset=").append(end).append("）")
         }
         return ToolOutcome(header + "\n\n" + chunk)
+    }
+
+    private fun buildPageHeader(url: String, page: FetchedPage, totalChars: Int): String = buildString {
+        append("网页：").append(url)
+        if (page.title.isNotBlank()) append("\n标题：").append(page.title)
+        if (page.author.isNotBlank()) append("\n作者：").append(page.author)
+        if (page.published.isNotBlank()) append("\n发布时间：").append(page.published)
+        if (page.site.isNotBlank()) append("\n站点：").append(page.site)
+        if (page.canonicalUrl.isNotBlank()) append("\n规范地址：").append(page.canonicalUrl)
+        if (page.headings.isNotEmpty()) append("\n标题层级：").append(page.headings.size).append(" 段")
+        if (page.links.isNotEmpty()) append("\n正文链接：").append(page.links.size).append(" 条")
+        append("\n正文共 ").append(totalChars).append(" 字符")
+    }
+
+    private fun kindLabel(kind: FileKind): String = when (kind) {
+        FileKind.PDF -> "PDF 文档"
+        FileKind.OFFICE -> "Office 文档"
+        FileKind.CSV -> "CSV 表格"
+        FileKind.MARKDOWN -> "Markdown 文件"
+        FileKind.CODE -> "代码文件"
+        FileKind.ARCHIVE -> "压缩包"
+        FileKind.IMAGE -> "图片"
+        FileKind.HTML -> "网页"
+        FileKind.OTHER -> "其他类型文件"
     }
 
     override suspend fun jobTool(
