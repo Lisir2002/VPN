@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -444,15 +445,17 @@ private fun UserMessage(message: ChatMessage) {
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (message.text.isNotBlank()) {
-                Text(
-                    text = message.text,
-                    style = RioluType.body,
-                    color = t.textPrimary,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(t.bgFill)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                )
+                SelectionContainer {
+                    Text(
+                        text = message.text,
+                        style = RioluType.body,
+                        color = t.textPrimary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(t.bgFill)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+                }
             }
             message.attachments.forEach { attachment ->
                 Row(
