@@ -4,11 +4,14 @@ import android.content.Context
 import android.net.ConnectivityManager
 import com.riolu.vpn.core.model.WorkspaceDefaults
 import com.riolu.vpn.log.RioluLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.coroutineScope
@@ -49,6 +52,11 @@ class LinuxEnv(private val context: Context) {
 
     val state: StateFlow<LinuxEnvState> = store.state
 
+    private val _provisioned = MutableStateFlow(isProvisioned())
+
+    /** 记忆库预置状态，随安装、预置与页面刷新同步更新，避免界面停留在旧快照 */
+    val provisioned: StateFlow<Boolean> = _provisioned.asStateFlow()
+
     /** 当前选中的项目工作区，终端等没有显式指定工作区的入口默认使用它 */
     @Volatile
     var activeWorkspaceId: String = WorkspaceDefaults.DEFAULT_ID
@@ -86,22 +94,78 @@ class LinuxEnv(private val context: Context) {
     /** 重新读一遍磁盘上的安装状态，离开安装中的状态才生效 */
     fun refreshState() {
         store.refreshState()
+        val provisionedNow = refreshProvisioned()
+        if (!provisionedNow && store.isInstalled() && store.state.value is LinuxEnvState.Ready) {
+            RioluLogger.w(
+                "LinuxEnv",
+                "环境状态与记忆库标记不一致：" +
+                    ContainerProvision.provisionStatus(store.rootfsDir, store.manifest()?.rootfsVersion.orEmpty()),
+            )
+        }
     }
+
+    /** 重新读取磁盘上的记忆库完成标记并更新可观察状态 */
+    private fun refreshProvisioned(): Boolean = isProvisioned().also { _provisioned.value = it }
 
     /** 开始下载并安装环境；已经在安装中时忽略重复调用 */
     fun install() {
         if (installJob?.isActive == true) return
         installJob = scope.launch {
-            if (!store.install()) return@launch
-            // 容器解包后立刻预置 PostgreSQL 向量记忆库，预置完才算安装完成
-            store.markProvisioning()
-            val provisioned = ensureProvisioned()
-            if (provisioned) {
-                store.markReady()
-            } else {
-                store.markProvisionFailed(provisionError ?: "内置记忆库初始化失败，请重试或查看运行日志")
+            try {
+                if (!store.install()) return@launch
+                // 容器解包后立刻预置 PostgreSQL 向量记忆库，预置完才算安装完成
+                store.markProvisioning()
+                val provisioned = ensureProvisioned()
+                _provisioned.value = provisioned
+                if (provisioned) {
+                    store.markReady()
+                } else {
+                    store.markProvisionFailed(provisionError ?: "内置记忆库初始化失败，请重试或查看运行日志")
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Throwable) {
+                markProvisionException(error)
             }
         }
+    }
+
+    /**
+     * 后台补齐尚未完成的记忆库预置。
+     *
+     * 权限页打开或终端启动时调用：若环境已经解包但记忆库还没预置完成，
+     * 立即进入初始化流程并同步界面状态，而不是停留在旧的待初始化快照。
+     */
+    fun ensureProvisionedAsync() {
+        if (installJob?.isActive == true) return
+        if (!store.isInstalled() || isProvisioned()) {
+            refreshProvisioned()
+            return
+        }
+        installJob = scope.launch {
+            try {
+                store.markProvisioning()
+                val provisioned = ensureProvisioned()
+                _provisioned.value = provisioned
+                if (provisioned) {
+                    store.markReady()
+                } else {
+                    store.markProvisionFailed(provisionError ?: "内置记忆库初始化失败，请重试或查看运行日志")
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Throwable) {
+                markProvisionException(error)
+            }
+        }
+    }
+
+    private fun markProvisionException(error: Throwable) {
+        _provisioned.value = false
+        val message = "内置记忆库初始化失败：" + (error.message ?: error.javaClass.simpleName)
+        provisionError = message
+        RioluLogger.w("LinuxEnv", message, error)
+        store.markProvisionFailed(message)
     }
 
     /** 容器里是否有 curl；没有时 HTTP 工具会先补装，失败再用 busybox wget 兜底 */
@@ -165,6 +229,7 @@ class LinuxEnv(private val context: Context) {
         }
         store.markProvisioning()
         val provisioned = ensureProvisioned()
+        _provisioned.value = provisioned
         if (provisioned) {
             store.markReady()
         } else {
@@ -252,11 +317,13 @@ class LinuxEnv(private val context: Context) {
             RioluLogger.w("LinuxEnv", "共享内存兼容库安装失败：${shimSource.absolutePath}")
         }
         if (isProvisioned()) {
+            _provisioned.value = true
             store.commitUpgrade()
             return true
         }
         return provisionMutex.withLock {
             if (isProvisioned()) {
+                _provisioned.value = true
                 store.commitUpgrade()
                 return@withLock true
             }
@@ -318,6 +385,7 @@ class LinuxEnv(private val context: Context) {
                 return@withLock failProvisioning(detail)
             }
             provisionError = null
+            _provisioned.value = true
             store.commitUpgrade()
             RioluLogger.i("LinuxEnv", "容器 PostgreSQL 记忆库已就绪（环境 $runtimeVersion）")
             true
@@ -398,6 +466,7 @@ class LinuxEnv(private val context: Context) {
     /** 预置失败时保留诊断信息，并尝试回滚升级前的环境与数据 */
     private fun failProvisioning(message: String): Boolean {
         val base = message.ifBlank { "内置记忆库初始化失败，请重试或查看运行日志" }
+        _provisioned.value = false
         val rolledBack = runCatching { store.rollbackUpgrade() }.getOrDefault(false)
         provisionError = if (rolledBack) {
             base + "；已回滚到升级前的环境与记忆数据，原数据未受影响"
@@ -523,8 +592,8 @@ class LinuxEnv(private val context: Context) {
             store.prepareDirs()
             store.prepareWorkspaceDirs(workspaceId)
             prepareContainerDns()
-            // 打开终端时顺便在后台完成记忆库预置
-            scope.launch { runCatching { ensureProvisioned() } }
+            // 打开终端时顺便在后台完成记忆库预置，并同步界面状态
+            ensureProvisionedAsync()
             open(listOf("/bin/sh", "-l"), cols, rows, capture = false, allowLocalFallback = true, workspaceId = workspaceId)
         }
 
