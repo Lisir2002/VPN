@@ -1,5 +1,6 @@
 package com.riolu.vpn.data
 
+import com.riolu.vpn.core.model.ChatAttachment
 import com.riolu.vpn.core.model.ChatBlock
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatOp
@@ -149,5 +150,38 @@ class ChatCodecTest {
         assertEquals(ChatRole.User, list.single().role)
         assertTrue(list.single().blocks.isEmpty())
         assertEquals(0L, list.single().processMs)
+    }
+
+    @Test
+    fun 编解码往返保留随消息持久化的附件引用() {
+        val message = ChatMessage(
+            id = "m-attach",
+            role = ChatRole.User,
+            createdAt = 5L,
+            text = "这份文档怎么读",
+            attachments = listOf(
+                ChatAttachment(
+                    id = "att-1",
+                    originalName = "报告.pdf",
+                    mainType = "文档",
+                    mime = "application/pdf",
+                    size = 2048L,
+                    status = "understandable",
+                ),
+            ),
+        )
+        val decoded = ChatCodec.decode(ChatCodec.encode(listOf(message))).single()
+        assertEquals(message, decoded)
+        val attachment = decoded.attachments.single()
+        assertEquals("att-1", attachment.id)
+        assertEquals("报告.pdf", attachment.originalName)
+        assertEquals("application/pdf", attachment.mime)
+        assertEquals(2048L, attachment.size)
+    }
+
+    @Test
+    fun 旧版消息缺少附件字段回落空列表() {
+        val decoded = ChatCodec.decode("""[{"id":"m1","role":"user","text":"老消息"}]""").single()
+        assertTrue(decoded.attachments.isEmpty())
     }
 }

@@ -19,6 +19,7 @@ import com.riolu.vpn.core.agent.prompt.AgentPromptFiles
 import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.AiModel
 import com.riolu.vpn.core.model.AiTurn
+import com.riolu.vpn.core.model.ChatAttachment
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.core.model.ChatRole
@@ -176,6 +177,16 @@ class Repository(
     /** 把收件箱附件复制到当前工作区；覆盖与可执行内容确认走既有导入链路 */
     suspend fun importAttachmentToWorkspace(id: String, targetPath: String): ToolOutcome =
         toolHost.attachmentImport(id, targetPath)
+
+    /** 把收件箱记录映射成随消息持久化的附件引用 */
+    fun chatAttachmentOf(record: AttachmentRecord): ChatAttachment = ChatAttachment(
+        id = record.id,
+        originalName = record.originalName,
+        mainType = record.mainType,
+        mime = record.mime,
+        size = record.size,
+        status = record.status,
+    )
 
     /** 关闭输入栏上方的最近附件提示，不删除收件箱内已落盘的文件 */
     fun dismissIncomingAttachment() {

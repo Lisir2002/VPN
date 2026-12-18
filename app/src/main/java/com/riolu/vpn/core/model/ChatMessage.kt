@@ -91,10 +91,21 @@ data class ChatMessage(
     val role: ChatRole,
     val createdAt: Long = 0L,
     val text: String = "",
+    val attachments: List<ChatAttachment> = emptyList(),
     val blocks: List<ChatBlock> = emptyList(),
     val model: String = "",
     val processMs: Long = 0L,
     val stopped: Boolean = false,
+)
+
+/** 随一条消息一起发送的附件引用：记录收件箱编号与基础元信息，正文副本经附件工具读取 */
+data class ChatAttachment(
+    val id: String,
+    val originalName: String,
+    val mainType: String,
+    val mime: String,
+    val size: Long = 0L,
+    val status: String = "",
 )
 
 /** 助手这一轮最终交出的正文：取最后一段正式回复；用户消息直接取 text */

@@ -229,11 +229,17 @@ fun ChatScreen(
     }
 
     fun submit() {
+        if (state.generating || isDemo) return
+        val record = incoming
+        val refs = record?.let { listOf(repo.chatAttachmentOf(it)) }.orEmpty()
         val text = input.trim()
-        if (text.isEmpty() || state.generating || isDemo) return
-        followTail = true
-        input = ""
-        vm.send(text)
+        if (text.isEmpty() && refs.isEmpty()) return
+        val accepted = vm.send(text, refs)
+        if (accepted) {
+            followTail = true
+            input = ""
+            repo.dismissIncomingAttachment()
+        }
     }
 
     Column(
@@ -365,6 +371,7 @@ fun ChatScreen(
                 onAttach = { picker.launch("*/*") },
                 generating = state.generating,
                 canSend = active != null,
+                hasAttachment = incoming != null,
                 onFocus = { followTail = true },
             )
         }
@@ -424,7 +431,7 @@ fun ChatScreen(
     }
 }
 
-/** 用户消息：右对齐的浅底胶囊 */
+/** 用户消息：右对齐的浅底胶囊；附件在正文下方列出，便于回看本轮带了哪些文件 */
 @Composable
 private fun UserMessage(message: ChatMessage) {
     val t = LocalTokens.current
@@ -432,16 +439,47 @@ private fun UserMessage(message: ChatMessage) {
         modifier = Modifier.fillMaxWidth(),
         contentAlignment = Alignment.CenterEnd,
     ) {
-        Text(
-            text = message.text,
-            style = RioluType.body,
-            color = t.textPrimary,
-            modifier = Modifier
-                .widthIn(max = 300.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .background(t.bgFill)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-        )
+        Column(
+            modifier = Modifier.widthIn(max = 300.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (message.text.isNotBlank()) {
+                Text(
+                    text = message.text,
+                    style = RioluType.body,
+                    color = t.textPrimary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(t.bgFill)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                )
+            }
+            message.attachments.forEach { attachment ->
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(t.bgFill)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = RioluIcons.upload,
+                        contentDescription = null,
+                        tint = t.textSecondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = attachment.originalName,
+                        style = RioluType.captionLarge,
+                        color = t.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 220.dp),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -535,12 +573,13 @@ private fun ChatComposer(
     onAttach: () -> Unit,
     generating: Boolean,
     canSend: Boolean,
+    hasAttachment: Boolean = false,
     modifier: Modifier = Modifier,
     onFocus: () -> Unit = {},
 ) {
     val t = LocalTokens.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val sendEnabled = generating || (canSend && value.isNotBlank())
+    val sendEnabled = generating || (canSend && (value.isNotBlank() || hasAttachment))
     val containerColor: Color = if (sendEnabled) t.textPrimary else t.bgFill
     val iconTint: Color = if (sendEnabled) t.textInverse else t.textDisabled
 
@@ -593,7 +632,7 @@ private fun ChatComposer(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(
                     onSend = {
-                        if (canSend && !generating && value.isNotBlank()) {
+                        if (canSend && !generating && (value.isNotBlank() || hasAttachment)) {
                             onSend()
                             keyboard?.hide()
                         }
