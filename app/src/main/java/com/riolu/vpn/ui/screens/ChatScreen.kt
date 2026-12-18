@@ -128,7 +128,13 @@ fun ChatScreen(
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
-            repo.ingestAttachment(uri, queryDisplayName(context, uri), "")
+            repo.ingestAttachment(
+                uri = uri,
+                originalName = queryDisplayName(context, uri),
+                messageId = "",
+                workspaceId = repo.conversationWorkspaceId(conversation.id),
+                conversationId = conversation.id,
+            )
         }
     }
     val providers by repo.aiProviders.collectAsState()

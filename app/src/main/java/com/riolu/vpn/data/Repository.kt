@@ -52,6 +52,7 @@ import com.riolu.vpn.vpn.KernelProgress
 import com.riolu.vpn.vpn.KernelStage
 import com.riolu.vpn.vpn.KernelStatus
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
@@ -158,9 +159,18 @@ class Repository(
     /** 进程内保留的源文件 Uri；进程结束或跨进程后授权可能失效，不再用于重试 */
     private val retainedAttachmentUris = mutableMapOf<String, Uri>()
 
-    /** 把外部分享或选择器给出的文件 Uri 接收进当前会话私有收件箱 */
-    suspend fun ingestAttachment(uri: Uri, originalName: String, messageId: String): AttachmentRecord? {
-        val record = toolHost.ingestAttachment(uri, originalName, messageId)
+    /**
+     * 把外部分享或选择器给出的文件 Uri 接收进指定会话私有收件箱。
+     * 会话与工作区标识由调用方显式传入，缺少会话标识时不落 default 目录。
+     */
+    suspend fun ingestAttachment(
+        uri: Uri,
+        originalName: String,
+        messageId: String,
+        workspaceId: String,
+        conversationId: String,
+    ): AttachmentRecord? {
+        val record = toolHost.ingestAttachment(uri, originalName, messageId, workspaceId, conversationId)
         if (record != null) {
             retainedAttachmentUris[record.id] = uri
             lastIncomingAttachment.value = record
@@ -168,13 +178,31 @@ class Repository(
         return record
     }
 
+    /**
+     * 系统分享进入且没有打开具体会话时的接收入口：归入当前工作区最近活跃会话；
+     * 没有普通会话时新建一条，避免附件落进无归属的 default 目录。
+     */
+    suspend fun attachInboundAttachment(uri: Uri, originalName: String): AttachmentRecord? {
+        val target = resolveInboundConversation() ?: run {
+            RioluLogger.w("Repository", "分享附件缺少可归属的会话，已拒绝落盘：$originalName")
+            return null
+        }
+        return ingestAttachment(uri, originalName, "", target.workspaceId, target.id)
+    }
+
     /** 进程内是否仍保留该附件的源 Uri，供失败卡片判断能否重试 */
     fun isAttachmentUriRetained(id: String): Boolean = retainedAttachmentUris.containsKey(id)
 
-    /** 凭保留的源 Uri 重新接收并识别失败附件；Uri 已失效时返回空，由界面提示重新选择 */
+    /** 凭保留的源 Uri 重新接收并识别失败附件；沿用原记录所属会话与工作区，Uri 失效时返回空 */
     suspend fun retryAttachment(record: AttachmentRecord): AttachmentRecord? {
         val uri = retainedAttachmentUris[record.id] ?: return null
-        return ingestAttachment(uri, record.originalName, record.messageId)
+        return ingestAttachment(
+            uri = uri,
+            originalName = record.originalName,
+            messageId = record.messageId,
+            workspaceId = record.workspaceId,
+            conversationId = record.conversationId,
+        )
     }
 
     /** 把收件箱附件复制到当前工作区；覆盖与可执行内容确认走既有导入链路 */
@@ -183,10 +211,35 @@ class Repository(
 
     /** 按图片预算解析历史消息：保留最近轮次的原图，更早的图片退化为引用占位；编码结果不持久化 */
     suspend fun resolveMediaPlan(history: List<ChatMessage>): HistoryMediaPlan {
-        val records = history.flatMap { it.attachments }.distinctBy { it.id }
-            .mapNotNull { toolHost.attachmentRecord(it.id) }
+        val refs = history.flatMap { it.attachments }.distinctBy { it.id }
+        val records = mutableListOf<AttachmentRecord>()
+        val missing = mutableListOf<String>()
+        refs.forEach { ref ->
+            val record = toolHost.attachmentRecord(ref.id)
+            if (record != null) records += record else missing += ref.id
+        }
         val encoded = toolHost.encodeImages(records).associateBy { it.id }
+        val sessionId = currentCoroutineContext()[WorkspaceContext]?.taskId?.ifBlank { "-" } ?: "-"
+        if (missing.isNotEmpty()) {
+            RioluLogger.d(
+                "MediaPlan",
+                "附件记录未在当前会话收件箱命中：会话 $sessionId，未命中 ${missing.size} 条（${missing.joinToString(",")}）",
+            )
+        }
+        if (encoded.isNotEmpty()) {
+            val summary = encoded.values.joinToString(";") { media ->
+                "${media.id}/${media.mimeType}/${media.width}x${media.height}/${media.base64.length}b"
+            }
+            RioluLogger.d("MediaPlan", "本轮编码图片 ${encoded.size} 条：$summary")
+        }
         return ImageBudget.plan(history) { encoded[it.id] }
+    }
+
+    /** 系统分享归属会话：当前工作区最近活跃的普通对话；缺失时新建一条 */
+    private fun resolveInboundConversation(): AgentConversation? {
+        conversations.value.filterNot { it.builtIn || conversation.isBuiltIn(it.id) }
+            .firstOrNull()?.let { return it }
+        return runCatching<AgentConversation> { createConversation(null) }.getOrNull()
     }
 
     /** 本轮随请求发送的已编码图片；消息库只存引用，编码结果不写入存储 */
