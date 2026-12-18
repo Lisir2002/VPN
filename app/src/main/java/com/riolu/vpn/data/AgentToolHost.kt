@@ -1,12 +1,7 @@
 package com.riolu.vpn.data
 
-import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
-import android.webkit.MimeTypeMap
 import com.riolu.vpn.core.agent.CheckpointInfo
 import com.riolu.vpn.core.agent.Checkpoints
 import com.riolu.vpn.core.agent.ContainerFiles
@@ -988,68 +983,6 @@ class AgentToolHost(
             )
         } finally {
             linux.run("/bin/rm -rf -- " + ContainerFiles.quote(tempDir), 10_000L)
-        }
-    }
-
-    override suspend fun exportFile(path: String, name: String): ToolOutcome {
-        val cleaned = path.trim()
-        if (cleaned.isEmpty()) return ToolOutcome("路径不能为空", true)
-        val guest = ContainerFiles.resolveWorkPath(cleaned)
-            ?: return ToolOutcome("路径不合法：" + cleaned + "，只能导出容器工作目录 /root 下的文件。", true)
-        if (guest == ContainerFiles.HOME) return ToolOutcome("不能导出 /root 目录本身，请指定具体文件", true)
-        val result = linux.run(ContainerFiles.exportReadCommand(guest), 60_000L)
-        if (result.exitCode != 0) {
-            val reason = result.output.trim().ifEmpty { "退出码 " + result.exitCode }
-            return ToolOutcome("读取待导出文件失败：" + displayWorkPath(guest) + "\n" + reason.take(500), true)
-        }
-        val bytes = runCatchingCancellable { Base64.getMimeDecoder().decode(result.output.trim()) }.getOrNull()
-            ?: return ToolOutcome("导出失败：无法解码文件内容", true)
-        if (bytes.size > ContainerFiles.EXPORT_MAX_BYTES) {
-            return ToolOutcome("导出失败：文件超过 " + ContainerFiles.EXPORT_MAX_BYTES + " 字节上限", true)
-        }
-        val defaultName = guest.substringAfterLast('/')
-        val rawName = name.trim().ifEmpty { defaultName }
-        val safeName = rawName
-            .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_")
-            .trim()
-            .trim('.')
-            .take(120)
-        if (safeName.isBlank()) return ToolOutcome("导出文件名不合法", true)
-        val extension = safeName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val resolver = appContext.contentResolver
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/")
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: return ToolOutcome("导出失败：系统下载目录不可写", true)
-                try {
-                    val stream = resolver.openOutputStream(uri)
-                        ?: return ToolOutcome("导出失败：无法打开目标文件", true)
-                    stream.use { it.write(bytes) }
-                    val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                    resolver.update(uri, done, null, null)
-                } catch (error: Throwable) {
-                    runCatchingCancellable { resolver.delete(uri, null, null) }
-                    return ToolOutcome("导出失败：" + (error.message ?: "写入系统下载目录出错"), true)
-                }
-                ToolOutcome("已导出到手机「下载」目录：$safeName（" + formatBytes(bytes.size.toLong()) + "）")
-            } else {
-                val dir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                    ?: return ToolOutcome("导出失败：应用下载目录不可用", true)
-                if (!dir.exists()) dir.mkdirs()
-                val target = File(dir, safeName)
-                target.writeBytes(bytes)
-                ToolOutcome("已导出到应用下载目录：" + target.absolutePath + "（" + formatBytes(bytes.size.toLong()) + "）")
-            }
-        } catch (error: Throwable) {
-            error.rethrowIfCancellation()
-            ToolOutcome("导出失败：" + (error.message ?: "未知原因"), true)
         }
     }
 

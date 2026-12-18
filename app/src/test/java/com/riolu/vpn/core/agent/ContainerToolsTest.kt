@@ -100,7 +100,6 @@ class ContainerToolsTest {
             override suspend fun applyPatch(patch: String) = ToolOutcome("")
             override suspend fun chmodPath(path: String, mode: String, recursive: Boolean) = ToolOutcome("")
             override suspend fun downloadFile(url: String, path: String, overwrite: Boolean) = ToolOutcome("")
-            override suspend fun exportFile(path: String, name: String) = ToolOutcome("")
             override suspend fun httpRequest(url: String, method: String, body: String?, headers: Map<String, String>) = ToolOutcome("")
             override suspend fun apkTool(action: String, packages: String) = ToolOutcome("")
             override suspend fun memoryTool(action: String, content: String, query: String, id: Long, limit: Int, kind: String, minScore: Double, scope: String) = ToolOutcome("")
@@ -124,12 +123,12 @@ class ContainerToolsTest {
         val tools = AgentTools.registry(host).associateBy { it.spec.name }
         val fileTools = listOf(
             "list_dir", "make_dir", "copy_path", "move_path", "delete_path", "edit_file", "apply_patch",
-            "search_files", "find_files", "stat_path", "chmod_path", "download_file", "export_file",
+            "search_files", "find_files", "stat_path", "chmod_path", "download_file",
         )
         fileTools.forEach { name -> assertTrue("缺少工具 $name", tools.containsKey(name)) }
         listOf(
             "make_dir", "copy_path", "move_path", "delete_path", "write_file", "edit_file",
-            "apply_patch", "chmod_path", "download_file", "export_file",
+            "apply_patch", "chmod_path", "download_file",
         ).forEach { name ->
             assertTrue("$name 需要审批", tools[name]!!.requiresApproval(JSONObject()))
         }

@@ -164,7 +164,6 @@ class CodeModeRegistry(val tools: List<AgentTool>) {
             CodeToolMeta("extract_data", "网页与数据", "从工作区 JSON/HTML 文件的内嵌数据中取结构摘要或按路径分页提取字段。", listOf("提取数据", "数据提取", "提取", "JSON", "HTML", "解析", "内嵌", "extract", "data", "RENDER_DATA"), true),
             CodeToolMeta("http_request", "网页与数据", "在容器内发起一次 HTTP 请求（GET/POST 等）。", listOf("HTTP", "请求", "接口", "API", "request", "post", "get"), false),
             CodeToolMeta("download_file", "网页与数据", "把 URL 内容下载到工作区文件，可覆盖已存在文件。", listOf("下载", "URL", "download", "http", "文件"), false),
-            CodeToolMeta("export_file", "网页与数据", "把工作区文件导出到手机系统下载目录。", listOf("导出", "下载目录", "发送到手机", "export", "文件"), false),
             CodeToolMeta("web_search", "网页与数据", "网页搜索，支持 GitHub、抖音等搜索场景，返回标题、链接和摘要。", listOf("搜索网页", "网页搜索", "搜索", "网页", "搜索引擎", "web", "search", "github", "抖音", "douyin"), true),
             CodeToolMeta("web_fetch", "网页与数据", "抓取网页正文并转成可读文本，支持分页读取。", listOf("抓取网页", "网页抓取", "抓取", "网页", "正文", "链接", "fetch", "url", "web"), true),
             CodeToolMeta("memory_search", "记忆与任务", "只读检索三级作用域记忆向量库（对话 / 工作区 / 全局），支持语义检索、最近记忆与记忆库状态。", listOf("长期记忆", "记忆", "回忆", "检索记忆", "查询记忆", "搜索记忆", "向量", "pgvector", "数据库", "状态", "memory", "search", "recent", "status"), true),
