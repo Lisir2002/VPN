@@ -144,13 +144,14 @@ interface ToolHost {
     /** 按行段读取文本/代码附件的归一化副本；不读取二进制内容 */
     suspend fun attachmentRead(id: String, startLine: Int, endLine: Int): ToolOutcome
 
-    /** 用内置搜索引擎检索网页，支持域名限制与可选正文摘录 */
+    /** 用内置搜索引擎检索网页，支持域名限制、时间范围与可选正文摘录 */
     suspend fun webSearch(
         query: String,
         engine: String,
         limit: Int,
         site: String = "",
         fetchTop: Int = 0,
+        timeRange: String = "",
     ): ToolOutcome
 
     /** 抓取单个网页并提取可读正文，可按查询选片段并分段续读 */
@@ -1301,6 +1302,11 @@ object AgentTools {
                             "fetch_top",
                             JSONObject().put("type", "integer")
                                 .put("description", "可选，抓取前几条结果网页正文并附上相关摘录，默认 0，范围 0-3；需要读细节时再用"),
+                        )
+                        .put(
+                            "time_range",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，时效范围：any（默认）、day、week、month、year"),
                         ),
                 )
                 .put("required", JSONArray().put("query")),
@@ -1312,6 +1318,7 @@ object AgentTools {
                 limit = args.optInt("limit", 5),
                 site = args.optString("site"),
                 fetchTop = args.optInt("fetch_top", 0),
+                timeRange = args.optString("time_range"),
             )
         },
     )

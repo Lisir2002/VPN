@@ -52,12 +52,17 @@ internal class WebSearchHost(
         limit: Int,
         site: String,
         fetchTop: Int,
+        timeRange: String = "",
     ): ToolOutcome {
         val text = query.replace(Regex("\\s+"), " ").trim()
         if (text.isEmpty()) return ToolOutcome("搜索关键词不能为空", true)
         if (text.length > 2000) return ToolOutcome("搜索关键词过长，请提炼到 2000 字符以内", true)
         val cleanSite = WebSearchOptimizer.normalizeSite(site)
             ?: return ToolOutcome("site 不合法：" + site + "，请填写域名，例如 github.com", true)
+        val cleanRange = timeRange.trim().lowercase(Locale.ROOT)
+        if (cleanRange.isNotEmpty() && cleanRange !in setOf("any", "day", "week", "month", "year")) {
+            return ToolOutcome("time_range 只能是 any、day、week、month、year", true)
+        }
         val count = limit.coerceIn(1, 10)
         val topPages = fetchTop.coerceIn(0, 3)
         val provider = resolveSearchProvider(engine, text)
@@ -65,7 +70,7 @@ internal class WebSearchHost(
             return ToolOutcome("不支持的 engine：" + engine + "，可用 auto / bing / github / douyin", true)
         }
         val cacheKey = searchCacheKey(
-            listOf(provider, text, cleanSite, count.toString(), topPages.toString()),
+            listOf(provider, text, cleanSite, count.toString(), topPages.toString(), cleanRange),
         )
         val ttlSeconds = when (provider) {
             "douyin" -> 300L
@@ -79,7 +84,7 @@ internal class WebSearchHost(
             val outcome = when (provider) {
                 SearchProviderConfig.PRIMARY_GITHUB -> searchGithub(text, count, topPages)
                 SearchProviderConfig.PRIMARY_DOUYIN -> searchDouyin(text, cleanSite, count, topPages)
-                else -> searchBing(text, cleanSite, count, topPages)
+                else -> searchBing(text, cleanSite, count, topPages, cleanRange)
             }
             if (!outcome.isError && topPages == 0 && outcome.output.isNotBlank()) {
                 writeSearchCache(cacheKey, outcome.output)
@@ -106,9 +111,12 @@ internal class WebSearchHost(
         site: String,
         count: Int,
         topPages: Int,
+        timeRange: String = "",
     ): ToolOutcome {
         val baseQueries = WebSearchOptimizer.buildQueries(text)
-        val queries = baseQueries.map { WebSearchOptimizer.applySite(it, site) }.distinct()
+        val queries = baseQueries.map {
+            WebSearchOptimizer.applyTimeRange(WebSearchOptimizer.applySite(it, site), timeRange)
+        }.distinct()
         val candidateLimit = (count * 2).coerceIn(5, 20)
         val attempts = coroutineScope {
             queries.map { item ->

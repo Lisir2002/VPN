@@ -117,6 +117,18 @@ object WebSearchOptimizer {
         return (query.trim() + " site:" + site).trim()
     }
 
+    /** 把时间范围约束折算成查询提示词；各引擎对日期操作符支持不一，这里只追加中性时效词 */
+    fun applyTimeRange(query: String, range: String?): String {
+        val hint = when (range?.trim()?.lowercase(Locale.ROOT)) {
+            "day" -> "最近一天"
+            "week" -> "最近一周"
+            "month" -> "最近一个月"
+            "year" -> "最近一年"
+            else -> return query
+        }
+        return (query.trim() + " " + hint).trim()
+    }
+
     /**
      * 生成用于召回的查询列表。
      *
