@@ -1,0 +1,170 @@
+package com.riolu.vpn.core.agent.multimodal
+
+import com.riolu.vpn.core.agent.AttachmentStatus
+import com.riolu.vpn.core.agent.AttachmentType
+import com.riolu.vpn.core.model.ChatAttachment
+import com.riolu.vpn.core.model.ChatMessage
+import com.riolu.vpn.core.model.ChatRole
+import org.json.JSONArray
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.SocketTimeoutException
+
+class MultimodalProtocolTest {
+
+    // —— 协议内容块 ——
+
+    @Test
+    fun `OpenAI Chat 块同时含文本与 image_url`() {
+        val blocks = ProtocolBlocks.openAiChat("看图", listOf(media("img-1")))
+        val text = blocks.getJSONObject(0)
+        val image = blocks.getJSONObject(1)
+        assertEquals("text", text.getString("type"))
+        assertEquals("看图", text.getString("text"))
+        assertEquals("image_url", image.getString("type"))
+        val imageUrl = image.getJSONObject("image_url")
+        assertEquals("data:image/jpeg;base64,QUJD", imageUrl.getString("url"))
+        assertEquals("auto", imageUrl.getString("detail"))
+    }
+
+    @Test
+    fun `Responses 块含 input_text 与 input_image`() {
+        val blocks = ProtocolBlocks.responses("看", listOf(media("img-2")))
+        assertEquals("input_text", blocks.getJSONObject(0).getString("type"))
+        val image = blocks.getJSONObject(1)
+        assertEquals("input_image", image.getString("type"))
+        assertEquals("data:image/jpeg;base64,QUJD", image.getString("image_url"))
+    }
+
+    @Test
+    fun `Anthropic 块用 base64 source 且剔除不支持格式`() {
+        val blocks = ProtocolBlocks.anthropic(
+            "图",
+            listOf(media("img-3", "image/png"), media("img-4", "image/bmp")),
+        )
+        assertEquals("text", blocks.getJSONObject(0).getString("type"))
+        val image = blocks.getJSONObject(1)
+        assertEquals("image", image.getString("type"))
+        val source = image.getJSONObject("source")
+        assertEquals("base64", source.getString("type"))
+        assertEquals("image/png", source.getString("media_type"))
+        assertEquals("QUJD", source.getString("data"))
+        assertFalse(blocks.toString().contains("image/bmp"))
+    }
+
+    @Test
+    fun `Gemini 块含 text 与 inlineData`() {
+        val blocks = ProtocolBlocks.gemini("图", listOf(media("img-5")))
+        assertEquals("图", blocks.getJSONObject(0).getString("text"))
+        val inline = blocks.getJSONObject(1).getJSONObject("inlineData")
+        assertEquals("image/jpeg", inline.getString("mimeType"))
+        assertEquals("QUJD", inline.getString("data"))
+    }
+
+    // —— 历史图片预算 ——
+
+    @Test
+    fun `最近两个用户轮保留原图更早轮退化为引用`() {
+        val history = listOf(
+            message("old", listOf(attachment("old-1"))),
+            message("mid", listOf(attachment("mid-1"))),
+            message("new", listOf(attachment("new-1"))),
+        )
+        val plan = ImageBudget.plan(history) { encoded[it.id] }
+        assertEquals(setOf("mid", "new"), plan.keptByMessage.keys)
+        assertEquals(setOf("old"), plan.degradedNotes.keys)
+        assertTrue(plan.degradedNotes.getValue("old").contains("old-1"))
+    }
+
+    @Test
+    fun `单轮图片数量上限被截断`() {
+        val many = (1..9).map { attachment("img-$it") }
+        val history = listOf(message("one", many))
+        val plan = ImageBudget.plan(history) { encoded[it.id] }
+        assertEquals(ImageBudget.MAX_IMAGES_PER_TURN, plan.keptByMessage.getValue("one").size)
+    }
+
+    @Test
+    fun `非图像附件不进入图片保留计划`() {
+        val history = listOf(
+            message("doc", listOf(attachment("doc-1", mainType = AttachmentType.TEXT))),
+        )
+        val plan = ImageBudget.plan(history) { encoded[it.id] }
+        assertTrue(plan.keptByMessage.isEmpty())
+    }
+
+    // —— 错误分类 ——
+
+    @Test
+    fun `鉴权失败不判为图片不支持`() {
+        assertEquals(MediaErrorKind.AuthDenied, classify(401).kind)
+        assertEquals(MediaErrorKind.AuthDenied, classify(403).kind)
+    }
+
+    @Test
+    fun `限流与服务异常分别归类`() {
+        assertEquals(MediaErrorKind.RateLimited, classify(429).kind)
+        assertEquals(MediaErrorKind.ServerError, classify(502).kind)
+    }
+
+    @Test
+    fun `错误体明确指向图片时才判为不支持`() {
+        val unsupported = classify(400, "{\"error\":{\"message\":\"this model does not support image input\"}}")
+        assertEquals(MediaErrorKind.UnsupportedMedia, unsupported.kind)
+        val generic = classify(400, "{\"error\":{\"message\":\"invalid parameter value\"}}")
+        assertEquals(MediaErrorKind.Unknown, generic.kind)
+    }
+
+    @Test
+    fun `网络异常归为网络错误`() {
+        val outcome = MediaErrorClassifier.classify(null, null, SocketTimeoutException("timeout"))
+        assertEquals(MediaErrorKind.NetworkError, outcome.kind)
+    }
+
+    // —— 降级授权策略 ——
+
+    @Test
+    fun `始终允许才可自动降级并持久化`() {
+        assertTrue(MediaConsentPolicy.mayAutoFallback(MediaConsentDecision.AllowAlways))
+        assertTrue(MediaConsentPolicy.persistForSupplier(MediaConsentDecision.AllowAlways))
+        assertFalse(MediaConsentPolicy.mayAutoFallback(MediaConsentDecision.AllowOnce))
+        assertFalse(MediaConsentPolicy.persistForSupplier(MediaConsentDecision.AllowOnce))
+        assertFalse(MediaConsentPolicy.persistForSupplier(MediaConsentDecision.Deny))
+    }
+
+    // —— 夹具 ——
+
+    private val encoded: Map<String, EncodedMedia> = listOf(
+        "old-1", "mid-1", "new-1", "doc-1",
+        *((1..9).map { "img-$it" }.toTypedArray()),
+    ).associateWith { media(it) }
+
+    private fun media(id: String, mime: String = "image/jpeg") = EncodedMedia(
+        id = id,
+        originalName = "$id.jpg",
+        mimeType = mime,
+        base64 = "QUJD",
+        kind = MediaKind.IMAGE,
+    )
+
+    private fun attachment(id: String, mainType: String = AttachmentType.IMAGE) = ChatAttachment(
+        id = id,
+        originalName = "$id.bin",
+        mainType = mainType,
+        mime = "image/jpeg",
+        size = 1000L,
+        status = AttachmentStatus.UNDERSTANDABLE,
+    )
+
+    private fun message(id: String, attachments: List<ChatAttachment>) = ChatMessage(
+        id = id,
+        role = ChatRole.User,
+        text = "消息 $id",
+        attachments = attachments,
+    )
+
+    private fun classify(code: Int?, body: String? = "{\"error\":{\"message\":\"x\"}}") =
+        MediaErrorClassifier.classify(code, body, null)
+}

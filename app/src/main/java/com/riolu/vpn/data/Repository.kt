@@ -23,6 +23,9 @@ import com.riolu.vpn.core.model.ChatAttachment
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.finalReplyText
 import com.riolu.vpn.core.model.ChatRole
+import com.riolu.vpn.core.agent.multimodal.EncodedMedia
+import com.riolu.vpn.core.agent.multimodal.HistoryMediaPlan
+import com.riolu.vpn.core.agent.multimodal.ImageBudget
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AuthState
 import com.riolu.vpn.core.model.FlowRecord
@@ -177,6 +180,18 @@ class Repository(
     /** 把收件箱附件复制到当前工作区；覆盖与可执行内容确认走既有导入链路 */
     suspend fun importAttachmentToWorkspace(id: String, targetPath: String): ToolOutcome =
         toolHost.attachmentImport(id, targetPath)
+
+    /** 按图片预算解析历史消息：保留最近轮次的原图，更早的图片退化为引用占位；编码结果不持久化 */
+    suspend fun resolveMediaPlan(history: List<ChatMessage>): HistoryMediaPlan {
+        val records = history.flatMap { it.attachments }.distinctBy { it.id }
+            .mapNotNull { toolHost.attachmentRecord(it.id) }
+        val encoded = toolHost.encodeImages(records).associateBy { it.id }
+        return ImageBudget.plan(history) { encoded[it.id] }
+    }
+
+    /** 本轮随请求发送的已编码图片；消息库只存引用，编码结果不写入存储 */
+    suspend fun resolveTurnMedia(history: List<ChatMessage>): List<EncodedMedia> =
+        resolveMediaPlan(history).keptByMessage.values.flatten()
 
     /** 把收件箱记录映射成随消息持久化的附件引用 */
     fun chatAttachmentOf(record: AttachmentRecord): ChatAttachment = ChatAttachment(

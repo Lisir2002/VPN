@@ -61,6 +61,11 @@ data class AiTurn(
     val toolCalls: List<AiToolCall> = emptyList(),
     val toolResults: List<AiToolResult> = emptyList(),
     val rounds: List<AiToolRound> = emptyList(),
+    /**
+     * 已按会话收件箱现读并编码的图片，按附件编号与历史消息对应；消息库只存引用，
+     * 不在持久化层写入 base64。非图像附件不进入此表。
+     */
+    val media: List<com.riolu.vpn.core.agent.multimodal.EncodedMedia> = emptyList(),
 ) {
     /** 把所有工具往返整理成按顺序排列的轮次，兼容只传单轮字段的调用方 */
     fun toolRounds(): List<AiToolRound> = if (rounds.isNotEmpty()) {

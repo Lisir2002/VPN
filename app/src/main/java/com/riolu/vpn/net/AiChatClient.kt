@@ -6,6 +6,8 @@ import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AiToolCall
 import com.riolu.vpn.core.model.AiToolSpec
 import com.riolu.vpn.core.model.AiTurn
+import com.riolu.vpn.core.agent.multimodal.EncodedMedia
+import com.riolu.vpn.core.agent.multimodal.ProtocolBlocks
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.log.RioluLogger
@@ -211,6 +213,13 @@ object AiChatClient {
         return builder.build()
     }
 
+    /** 按附件编号取出本轮已编码图片；消息库只存引用，编码结果由上层解析后放入 turn.media */
+    private fun imagesFor(turn: AiTurn, message: ChatMessage): List<EncodedMedia> {
+        if (turn.media.isEmpty()) return emptyList()
+        val ids = message.attachments.map { it.id }.toSet()
+        return turn.media.filter { it.id in ids }
+    }
+
     /** 把历史消息合并成角色交替的文本对：同角色相邻的消息并成一条，空消息丢掉 */
     private fun mergeHistory(history: List<ChatMessage>): List<Pair<ChatRole, String>> {
         val merged = mutableListOf<Pair<ChatRole, String>>()
@@ -239,11 +248,12 @@ object AiChatClient {
         }
         turn.history.forEach { message ->
             val text = message.text.trim()
-            if (text.isEmpty()) return@forEach
+            val images = imagesFor(turn, message)
+            if (text.isEmpty() && images.isEmpty()) return@forEach
             messages.put(
                 JSONObject().apply {
                     put("role", if (message.role == ChatRole.User) "user" else "assistant")
-                    put("content", text)
+                    put("content", ProtocolBlocks.openAiChat(text, images))
                 },
             )
         }
@@ -332,21 +342,20 @@ object AiChatClient {
         val input = JSONArray()
         turn.history.forEach { message ->
             val text = message.text.trim()
-            if (text.isEmpty()) return@forEach
+            val images = imagesFor(turn, message)
+            if (text.isEmpty() && images.isEmpty()) return@forEach
             val isUser = message.role == ChatRole.User
+            // 助手历史只回传文本条目；图像属于用户输入，不进助手块
+            val blocks = if (isUser) {
+                ProtocolBlocks.responses(text, images)
+            } else {
+                JSONArray().put(JSONObject().put("type", "output_text").put("text", text))
+            }
             input.put(
                 JSONObject().apply {
                     put("type", "message")
                     put("role", if (isUser) "user" else "assistant")
-                    put(
-                        "content",
-                        JSONArray().put(
-                            JSONObject().apply {
-                                put("type", if (isUser) "input_text" else "output_text")
-                                put("text", text)
-                            },
-                        ),
-                    )
+                    put("content", blocks)
                 },
             )
         }
@@ -483,16 +492,24 @@ object AiChatClient {
     }
 
     internal fun buildAnthropicBody(model: String, turn: AiTurn): JSONObject {
-        val merged = mergeHistory(turn.history).toMutableList()
-        if (merged.isNotEmpty() && merged.first().first == ChatRole.Assistant) {
-            merged.add(0, ChatRole.User to "继续")
-        }
         val messages = JSONArray()
-        merged.forEach { (role, text) ->
+        val history = turn.history
+        if (history.isNotEmpty() && history.first().role == ChatRole.Assistant) {
             messages.put(
                 JSONObject().apply {
-                    put("role", if (role == ChatRole.User) "user" else "assistant")
-                    put("content", text)
+                    put("role", "user")
+                    put("content", JSONArray().put(JSONObject().put("type", "text").put("text", "继续")))
+                },
+            )
+        }
+        history.forEach { message ->
+            val text = message.text.trim()
+            val images = imagesFor(turn, message)
+            if (text.isEmpty() && images.isEmpty()) return@forEach
+            messages.put(
+                JSONObject().apply {
+                    put("role", if (message.role == ChatRole.User) "user" else "assistant")
+                    put("content", ProtocolBlocks.anthropic(text, images))
                 },
             )
         }
@@ -605,11 +622,14 @@ object AiChatClient {
 
     private fun buildGeminiBody(model: String, turn: AiTurn): JSONObject {
         val contents = JSONArray()
-        mergeHistory(turn.history).forEach { (role, text) ->
+        turn.history.forEach { message ->
+            val text = message.text.trim()
+            val images = imagesFor(turn, message)
+            if (text.isEmpty() && images.isEmpty()) return@forEach
             contents.put(
                 JSONObject().apply {
-                    put("role", if (role == ChatRole.User) "user" else "model")
-                    put("parts", JSONArray().put(JSONObject().put("text", text)))
+                    put("role", if (message.role == ChatRole.User) "user" else "model")
+                    put("parts", ProtocolBlocks.gemini(text, images))
                 },
             )
         }

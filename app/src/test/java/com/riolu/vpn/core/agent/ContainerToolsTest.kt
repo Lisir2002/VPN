@@ -110,6 +110,7 @@ class ContainerToolsTest {
             override suspend fun attachmentInspect(id: String) = ToolOutcome("")
             override suspend fun attachmentExtract(id: String) = ToolOutcome("")
             override suspend fun attachmentImport(id: String, targetPath: String) = ToolOutcome("")
+            override suspend fun attachmentRead(id: String, startLine: Int, endLine: Int) = ToolOutcome("")
             override suspend fun webSearch(query: String, engine: String, limit: Int, site: String, fetchTop: Int) = ToolOutcome("")
             override suspend fun webFetch(url: String, query: String, offset: Int, maxChars: Int) = ToolOutcome("")
             override suspend fun jobTool(action: String, command: String, id: String, offset: Long, lines: Int) = ToolOutcome("")

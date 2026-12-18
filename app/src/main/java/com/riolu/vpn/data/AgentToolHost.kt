@@ -38,6 +38,9 @@ import com.riolu.vpn.core.agent.AttachmentRecord
 import com.riolu.vpn.core.agent.AttachmentStatus
 import com.riolu.vpn.core.agent.AttachmentType
 import com.riolu.vpn.core.agent.MemoryRecord
+import com.riolu.vpn.core.agent.multimodal.AndroidImageEncoder
+import com.riolu.vpn.core.agent.multimodal.EncodedMedia
+import com.riolu.vpn.core.agent.text.TextNormalizer
 import com.riolu.vpn.core.agent.MemorySchemaReport
 import com.riolu.vpn.core.agent.MemoryVector
 import com.riolu.vpn.core.agent.ToolHost
@@ -1553,6 +1556,20 @@ class AgentToolHost(
 
     private fun inbox() = AttachmentInbox(File(appContext.filesDir, "attachments"))
 
+    private val imageEncoder = AndroidImageEncoder()
+
+    /** 取当前会话收件箱里的指定附件；找不到返回 null */
+    suspend fun attachmentRecord(id: String): AttachmentRecord? = inbox().get(currentTaskId(), id)
+
+    /** 把给定附件中的图像解码编码为多模态媒体；非图像或损坏项跳过 */
+    suspend fun encodeImages(records: List<AttachmentRecord>): List<EncodedMedia> {
+        val root = inbox().inboxRoot(currentTaskId())
+        return records.mapNotNull { record ->
+            if (record.mainType != AttachmentType.IMAGE) return@mapNotNull null
+            imageEncoder.encode(record, root)
+        }
+    }
+
     private fun statusLabel(status: String): String = when (status) {
         AttachmentStatus.RECEIVING -> "接收中"
         AttachmentStatus.SAVED -> "已落盘"
@@ -1614,9 +1631,24 @@ class AgentToolHost(
         val products = record.products.toMutableMap()
         val meta = JSONObject(record.meta.toString())
 
-        AttachmentExtractor.textCopy(record, root)?.let { copy ->
-            products["text_copy"] = copy
-            meta.put("language", AttachmentExtractor.languageOf(record.originalName))
+        val source = File(root, record.relativePath)
+        if (record.mainType == AttachmentType.TEXT && source.isFile) {
+            val normalized = TextNormalizer.normalize(source.readBytes(), record.originalName)
+            if (normalized.text.isNotEmpty()) {
+                val sidecar = File(root, record.id + "-text.txt")
+                sidecar.writeText(normalized.text)
+                products["text_copy"] = sidecar.relativeTo(root).path
+                meta.put("language", normalized.language)
+                meta.put("charset", normalized.charset)
+                meta.put("lineCount", normalized.lineCount)
+                meta.put("truncated", normalized.truncated)
+                normalized.table?.let { table ->
+                    meta.put("tableColumns", table.columnCount)
+                    meta.put("tableRows", table.rowCount)
+                    meta.put("tableOddRows", table.oddRows)
+                }
+            }
+            normalized.notes.forEach { note -> meta.append("note", note) }
         }
         val imageMeta = AttachmentExtractor.imageMeta(record, root)
         imageMeta.keys().asSequence().forEach { key ->
@@ -1667,6 +1699,30 @@ class AgentToolHost(
         val productLines = products.map { (kind, path) -> "- $kind: $path" }
         val summary = if (productLines.isEmpty()) "当前版本没有可生成的模型友好产物。" else "已生成产物：\n" + productLines.joinToString("\n")
         return ToolOutcome("附件 ${record.originalName}（${statusLabel(updated.status)}）\n$summary\n说明：" + AttachmentExtractor.capabilityNote(updated))
+    }
+
+    override suspend fun attachmentRead(id: String, startLine: Int, endLine: Int): ToolOutcome {
+        val conv = currentTaskId()
+        val record = inbox().get(conv, id)
+            ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
+        val source = inbox().sourceFile(conv, record)
+        if (!source.isFile) return ToolOutcome("附件原件不存在，无法读取。", true)
+        val normalized = TextNormalizer.normalize(source.readBytes(), record.originalName)
+        if (normalized.text.isEmpty()) {
+            return ToolOutcome("该附件不是可读文本：" + normalized.notes.joinToString("；"), true)
+        }
+        val (from, to) = TextNormalizer.clampRange(startLine, endLine, normalized.lineCount)
+        val segment = TextNormalizer.readSegment(normalized.text, from, to)
+        val header = buildString {
+            append("编号：").append(record.id).append("\n")
+            append("语言：").append(normalized.language).append(" · 编码：").append(normalized.charset).append("\n")
+            append("行段：").append(from).append("–").append(to).append(" / ").append(normalized.lineCount)
+            normalized.table?.let { table ->
+                append("\n表格：").append(table.columnCount).append(" 列，").append(table.rowCount)
+                append(" 行，异常行 ").append(table.oddRows)
+            }
+        }
+        return ToolOutcome(header + "\n" + segment)
     }
 
     override suspend fun attachmentImport(id: String, targetPath: String): ToolOutcome {
