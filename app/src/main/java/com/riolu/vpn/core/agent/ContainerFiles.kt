@@ -33,9 +33,6 @@ object ContainerFiles {
     /** 下载工具单个文件的字节上限 */
     const val DOWNLOAD_MAX_BYTES = 50L * 1024 * 1024
 
-    /** 导出工具单个文件的字节上限 */
-    const val EXPORT_MAX_BYTES = 4 * 1024 * 1024
-
     data class EditResult(val content: String?, val count: Int, val error: String? = null)
 
     /** 只读场景：允许读取沙箱内的系统文件，相对路径仍然限定在 /root */
@@ -191,13 +188,6 @@ object ContainerFiles {
             "printf '__RIOLU_TOTAL__%s\\n' \"\$total\"; " +
             "/bin/sed -n '${start},${end}p' -- $q 2>&1"
     }
-
-    /** 导出文件时从容器读取内容，限制大小后以 base64 输出 */
-    fun exportReadCommand(path: String): String = limitedBase64ReadCommand(
-        path = path,
-        maxBytes = EXPORT_MAX_BYTES,
-        tooLargeText = "文件过大（超过 " + EXPORT_MAX_BYTES + " 字节），export_file 单次最多导出 4MB。",
-    )
 
     /** 读取 apply_patch 需要修改的文件，限制大小并做 UTF-8 与二进制检查 */
     fun patchReadCommand(path: String): String = limitedBase64ReadCommand(

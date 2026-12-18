@@ -127,8 +127,6 @@ class FileToolsTest {
         assertTrue(chmod.contains("/bin/chmod -R -- '755' '/root/run.sh'"))
         val patchRead = ContainerFiles.patchReadCommand("/root/a.kt")
         assertTrue(patchRead.contains(ContainerFiles.PATCH_MAX_BYTES.toString()))
-        val exportRead = ContainerFiles.exportReadCommand("/root/a.bin")
-        assertTrue(exportRead.contains(ContainerFiles.EXPORT_MAX_BYTES.toString()))
     }
 
     @Test

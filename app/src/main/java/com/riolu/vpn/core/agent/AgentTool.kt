@@ -97,9 +97,6 @@ interface ToolHost {
     /** 在容器内下载 URL 到工作目录文件 */
     suspend fun downloadFile(url: String, path: String, overwrite: Boolean = false): ToolOutcome
 
-    /** 把容器工作目录里的文件导出到手机系统下载目录 */
-    suspend fun exportFile(path: String, name: String = ""): ToolOutcome
-
     /** 在容器内发一次 HTTP 请求 */
     suspend fun httpRequest(
         url: String,
@@ -203,7 +200,7 @@ interface ToolHost {
  *
  * 所有涉及容器资源的操作（文件、命令、网络请求、软件包、记忆库、网页搜索）
  * 都在本地 Linux 容器内执行，不落到应用宿主侧。
- * 跑命令、写文件、编辑/补丁修改、创建/复制/移动/删除路径、改权限、下载/导出、发请求、安装软件包和破坏性记忆操作前必须让用户点头；
+ * 跑命令、写文件、编辑/补丁修改、创建/复制/移动/删除路径、改权限、下载、发请求、安装软件包和破坏性记忆操作前必须让用户点头；
  * 查看工具列表、读取文件、列出目录、内容/文件名搜索、路径信息、搜索软件包、回忆记忆和网页搜索不改动状态，直接执行。
  */
 object AgentTools {
@@ -226,7 +223,6 @@ object AgentTools {
         statPath(host),
         chmodPath(host),
         downloadFile(host),
-        exportFile(host),
         http(host),
         apkTool(host),
         memorySearch(host),
@@ -809,26 +805,6 @@ object AgentTools {
                 overwrite = args.optBoolean("overwrite", false),
             )
         },
-    )
-
-    private fun exportFile(host: ToolHost) = AgentTool(
-        spec = AiToolSpec(
-            name = "export_file",
-            title = "导出文件到手机",
-            description = "把容器工作目录 /root 里的文件导出到手机系统「下载」目录，方便用户直接打开或保存。" +
-                "文件内容在容器内读取，单文件上限 4MB；name 可选，不填则沿用原文件名。",
-            parameters = JSONObject()
-                .put("type", "object")
-                .put(
-                    "properties",
-                    JSONObject()
-                        .put("path", JSONObject().put("type", "string").put("description", "要导出的文件路径，相对 /root 或 /root/ 下的绝对路径"))
-                        .put("name", JSONObject().put("type", "string").put("description", "可选，导出后的文件名（不含路径）")),
-                )
-                .put("required", JSONArray().put("path")),
-        ),
-        needsApproval = true,
-        run = { args -> host.exportFile(args.optString("path"), args.optString("name")) },
     )
 
     private fun http(host: ToolHost) = AgentTool(
