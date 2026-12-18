@@ -21,7 +21,7 @@ data class WebSearchCards(
 )
 
 /**
- * 解析 web_search / search_and_fetch 返回的编号结果文本。
+ * 解析 web_search 返回的编号结果文本。
  *
  * 结果格式由 AgentToolHost.formatHitsBody 统一生成，各搜索来源格式一致；
  * 这里只提取能安全打开的结果，无法解析时返回 null，由界面回退为原始文本。

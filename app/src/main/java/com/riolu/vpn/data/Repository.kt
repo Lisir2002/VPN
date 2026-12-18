@@ -434,7 +434,7 @@ class Repository(
             ""
         }
         val query = userText.trim()
-        val memories = if (query.isNotEmpty() && toolNames.any { it == "memory" || it == "workspace" }) {
+        val memories = if (query.isNotEmpty() && toolNames.any { it == "memory_search" }) {
             withTimeoutOrNull(1200L) {
                 withContext(WorkspaceContext(workspaceId, taskId.ifBlank { "default" })) {
                     runCatching { recallMemoriesForPrompt(query) }.getOrDefault(emptyList())

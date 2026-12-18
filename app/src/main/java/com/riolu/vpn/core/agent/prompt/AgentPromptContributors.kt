@@ -78,10 +78,10 @@ private object OrchestrationContributor : PromptContributor {
             if (context.hasTool("job")) {
                 append("- 常驻、耗时或持续输出的命令用 job 在后台启动，并持续跟踪结果。\n")
             }
-            if (context.hasAnyTool("checkpoint", "workspace")) {
-                append("- 修改重要文件或高风险改动前先创建 checkpoint；需要恢复时按检查点或工作区回滚路径操作。\n")
+            if (context.hasAnyTool("checkpoint", "diff_file")) {
+                append("- 修改重要文件或高风险改动前先创建 checkpoint；对比改动用 diff_file，需要恢复时用 checkpoint(action=restore)。\n")
             }
-            if (context.hasAnyTool("web_search", "web_fetch", "search_and_fetch")) {
+            if (context.hasAnyTool("web_search", "web_fetch")) {
                 append("- 需要最新信息、事实核验或多来源对比时主动检索；引用网页结果注明来源编号或链接。\n")
             }
             append("- Code Mode 不设日常步数、调用次数或时长配额；长时间无有效进展或纯本地计算过久会挂起并附证据，可继续、中止或交模型改写；挂起三分钟未操作自动交回模型决策。\n")
@@ -98,18 +98,18 @@ private object ContextMemoryContributor : PromptContributor {
     override val priority = 40
 
     override fun contribute(context: AgentPromptContext): String? {
-        val hasMemory = context.hasAnyTool("memory", "workspace")
-        val hasScratch = context.hasTool("scratch")
-        val hasDataTools = context.hasAnyTool("extract_data", "web_fetch", "web_search", "search_and_fetch")
+        val hasMemory = context.hasAnyTool("memory_search", "memory_save")
+        val hasScratch = context.hasAnyTool("scratch", "task_memory")
+        val hasDataTools = context.hasAnyTool("extract_data", "web_fetch", "web_search")
         val hasCompress = context.hasTool("context_compress")
         if (!hasMemory && !hasScratch && !hasDataTools && !hasCompress) return null
         return buildString {
             append("记忆与上下文按以下规则管理：\n")
             if (hasMemory) {
-                append("- 记忆分三级：conversation（当前对话）、workspace（当前工作区，默认）、global（跨项目背景约束）。回忆用户偏好、历史项目或既往结论时先检索 memory 或 workspace；项目事实、决定与可复用结论写入工作区级，只在本次对话有效的细节写入对话级，临时闲聊、模型猜测和网页原文不进入记忆；写入或提升到全局级必须先得到用户批准，全局记忆只作背景约束，不覆盖当前项目事实。\n")
+                append("- 长期记忆分三级：conversation（当前对话）、workspace（当前工作区，默认）、global（跨项目背景约束）。回忆用户偏好、历史项目或既往结论时先用 memory_search 检索；项目事实、决定与可复用结论用 memory_save 写入工作区级，只在本次对话有效的细节写入对话级，临时闲聊、模型猜测和网页原文不进入记忆；写入或提升到全局级必须先得到用户批准，待审批提升用 memory_review 查看并请用户决定批准、留在工作区或丢弃；全局记忆只作背景约束，不覆盖当前项目事实。\n")
             }
             if (hasScratch) {
-                append("- 当前任务的目标、已验证结论、下一步和产物记入 scratch 临时记忆；中断、上下文压缩或新一轮对话先读取临时目录恢复进度；交付文件在任务结束前复制到工作区正式位置。\n")
+                append("- 当前任务的目标、已验证结论、下一步和产物用 task_memory 记入任务临时记忆；中断、上下文压缩或新一轮对话先用 task_memory(action=read) 恢复进度；临时目录状态与清理用 scratch；交付文件在任务结束前复制到工作区正式位置。\n")
             }
             append("- 长期记忆与临时记忆不保存密码、验证码、API Key、令牌、证件号、私钥、Cookie 等敏感信息。\n")
             if (hasCompress) {
@@ -148,7 +148,7 @@ private object EscalationContributor : PromptContributor {
             append("- 收到循环保护提示时，确认动作已完成或无需重复，直接推进下一事项。\n")
             append("- 相同失败连续两次后停止原样重试，分析原因并更换方法；仍无法解决时说明阻塞点和可行替代。\n")
             append("- 需要用户选择方案、确认关键信息或补充输入时，一次列出必要问题；确实无法继续时说明原因。\n")
-            if (context.hasAnyTool("web_search", "web_fetch", "search_and_fetch")) {
+            if (context.hasAnyTool("web_search", "web_fetch")) {
                 append("- 检索失败按返回错误分类归因：无结果、频率限制、通道拦截或网络错误分别调整关键词、通道或稍后重试；模型接口内容审核单独归类。\n")
             }
         }
@@ -208,7 +208,7 @@ private object ScratchContextContributor : PromptContributor {
     override val maxChars = 1600
 
     override fun contribute(context: AgentPromptContext): String? {
-        if (!context.hasTool("scratch")) return null
+        if (!context.hasAnyTool("scratch", "task_memory")) return null
         val path = context.scratchPath.trim()
         if (path.isEmpty()) return null
         val summary = context.scratchMemory.trim()
@@ -216,7 +216,7 @@ private object ScratchContextContributor : PromptContributor {
             append("临时目录：").append(path).append("\n")
             append("子目录：scripts/（测试脚本）、screenshots/（临时截图）、logs/（临时日志）\n")
             if (summary.isEmpty()) {
-                append("临时记忆：尚未记录；多步骤任务可用 scratch(action=write_memory) 记录目标与下一步。")
+                append("临时记忆：尚未记录；多步骤任务可用 task_memory(action=write) 记录目标与下一步。")
             } else {
                 append("临时记忆摘要（memory.md / memory.json）：\n").append(summary)
             }

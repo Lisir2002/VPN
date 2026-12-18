@@ -107,11 +107,10 @@ class ContainerToolsTest {
             override suspend fun memoryStoreBatch(drafts: List<MemoryDraft>) = ToolOutcome("")
             override suspend fun webSearch(query: String, engine: String, limit: Int, site: String, fetchTop: Int) = ToolOutcome("")
             override suspend fun webFetch(url: String, query: String, offset: Int, maxChars: Int) = ToolOutcome("")
-            override suspend fun searchAndFetch(query: String, engine: String, limit: Int, site: String, fetchTop: Int) = ToolOutcome("")
             override suspend fun jobTool(action: String, command: String, id: String, offset: Long, lines: Int) = ToolOutcome("")
             override suspend fun checkpointTool(action: String, id: String, note: String) = ToolOutcome("")
             override suspend fun todoTool(action: String, items: List<TodoItem>, explanation: String) = ToolOutcome("")
-            override suspend fun workspaceTool(action: String, id: String, query: String, limit: Int) = ToolOutcome("")
+            override suspend fun workspaceStatus() = ToolOutcome("")
             override suspend fun scratchTool(action: String, memory: ScratchMemory) = ToolOutcome("")
             override suspend fun extractDataTool(path: String, action: String, key: String, script: String, offset: Int, limit: Int) = ToolOutcome("")
             override suspend fun diffFile(path: String, other: String, checkpoint: String, context: Int, offset: Int, maxLines: Int) = ToolOutcome("")
@@ -169,12 +168,6 @@ class ContainerToolsTest {
             assertTrue("web_fetch 缺少参数 $key", fetchProps.has(key))
         }
         assertFalse(fetchTool.requiresApproval(JSONObject()))
-        val searchFetch = tools["search_and_fetch"]!!
-        val searchFetchProps = searchFetch.spec.parameters.getJSONObject("properties")
-        listOf("query", "engine", "limit", "site", "fetch_top").forEach { key ->
-            assertTrue("search_and_fetch 缺少参数 $key", searchFetchProps.has(key))
-        }
-        assertFalse(searchFetch.requiresApproval(JSONObject()))
         val job = tools["job"]!!
         val jobProps = job.spec.parameters.getJSONObject("properties")
         listOf("action", "command", "id", "offset", "lines").forEach { key ->
@@ -197,19 +190,34 @@ class ContainerToolsTest {
         assertFalse("todo 不应需要审批", todo.requiresApproval(JSONObject("{\"action\":\"write\"}")))
         val scratch = tools["scratch"]!!
         val scratchProps = scratch.spec.parameters.getJSONObject("properties")
-        listOf("action", "goal", "status", "notes", "facts", "next", "artifacts").forEach { key ->
-            assertTrue("scratch 缺少参数 $key", scratchProps.has(key))
-        }
+        assertEquals(setOf("action"), scratchProps.keyNames())
         assertFalse("scratch status 不应需要审批", scratch.requiresApproval(JSONObject("{\"action\":\"status\"}")))
-        assertFalse("scratch write_memory 不应需要审批", scratch.requiresApproval(JSONObject("{\"action\":\"write_memory\"}")))
         assertTrue("scratch clear 需要审批", scratch.requiresApproval(JSONObject("{\"action\":\"clear\"}")))
-        val workspace = tools["workspace"]!!
-        val workspaceProps = workspace.spec.parameters.getJSONObject("properties")
-        listOf("action", "id", "query", "limit").forEach { key ->
-            assertTrue("workspace 缺少参数 $key", workspaceProps.has(key))
+        val taskMemory = tools["task_memory"]!!
+        val taskMemoryProps = taskMemory.spec.parameters.getJSONObject("properties")
+        listOf("action", "goal", "status", "notes", "facts", "next", "artifacts").forEach { key ->
+            assertTrue("task_memory 缺少参数 $key", taskMemoryProps.has(key))
         }
-        assertTrue("workspace rollback 需要审批", workspace.requiresApproval(JSONObject("{\"action\":\"rollback\"}")))
-        assertFalse("workspace status 不应需要审批", workspace.requiresApproval(JSONObject("{\"action\":\"status\"}")))
+        assertFalse("task_memory 不应需要审批", taskMemory.requiresApproval(JSONObject("{\"action\":\"write\"}")))
+        val workspace = tools["workspace_status"]!!
+        assertEquals(setOf("type", "properties"), workspace.spec.parameters.keyNames())
+        assertFalse("workspace_status 不应需要审批", workspace.requiresApproval(JSONObject()))
+        // 记忆工具拆成检索、保存、整理三件，各自只带相关参数
+        val memorySearch = tools["memory_search"]!!
+        val memorySearchProps = memorySearch.spec.parameters.getJSONObject("properties")
+        assertEquals(setOf("action", "query", "limit", "kind", "min_score"), memorySearchProps.keyNames())
+        assertFalse("memory_search 不应需要审批", memorySearch.requiresApproval(JSONObject("{\"action\":\"search\"}")))
+        val memorySave = tools["memory_save"]!!
+        val memorySaveProps = memorySave.spec.parameters.getJSONObject("properties")
+        assertEquals(setOf("content", "kind", "scope"), memorySaveProps.keyNames())
+        assertFalse("工作区记忆保存免审批", memorySave.requiresApproval(JSONObject("{\"content\":\"x\",\"scope\":\"workspace\"}")))
+        assertTrue("全局记忆保存需审批", memorySave.requiresApproval(JSONObject("{\"content\":\"x\",\"scope\":\"global\"}")))
+        val memoryReview = tools["memory_review"]!!
+        val memoryReviewProps = memoryReview.spec.parameters.getJSONObject("properties")
+        assertEquals(setOf("action", "id", "limit"), memoryReviewProps.keyNames())
+        assertTrue("批准全局记忆需审批", memoryReview.requiresApproval(JSONObject("{\"action\":\"approve\",\"id\":1}")))
+        assertTrue("删除记忆需审批", memoryReview.requiresApproval(JSONObject("{\"action\":\"delete\",\"id\":1}")))
+        assertFalse("查看待审批免审批", memoryReview.requiresApproval(JSONObject("{\"action\":\"pending\"}")))
         val diffFile = tools["diff_file"]!!
         val diffProps = diffFile.spec.parameters.getJSONObject("properties")
         listOf("path", "other", "checkpoint", "context", "offset", "max_lines").forEach { key ->
@@ -220,6 +228,9 @@ class ContainerToolsTest {
         val askProps = askUser.spec.parameters.getJSONObject("properties")
         assertTrue("ask_user 缺少 questions", askProps.has("questions"))
         assertFalse("ask_user 不应走审批", askUser.requiresApproval(JSONObject("{\"questions\":[]}")))
+        listOf("search_and_fetch", "memory", "workspace").forEach { removed ->
+            assertFalse("工具 $removed 应已移除或拆分", tools.containsKey(removed))
+        }
     }
 
     @Test
@@ -244,4 +255,6 @@ class ContainerToolsTest {
         assertTrue(command.contains("/bin/base64"))
         assertTrue(command.contains("EDIT_MAX_BYTES") || command.contains(ContainerFiles.EDIT_MAX_BYTES.toString()))
     }
+
+    private fun JSONObject.keyNames(): Set<String> = keys().asSequence().toSet()
 }
