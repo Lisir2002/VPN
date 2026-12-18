@@ -59,6 +59,23 @@ object MemoryRanking {
 
     val ALLOWED_KINDS = setOf("preference", "fact", "task", "conclusion", "general")
 
+    /** 各类型接受的中文别名；入口校验时与 [ALLOWED_KINDS] 一起识别合法 kind */
+    private val KIND_ALIASES: Map<String, Set<String>> = mapOf(
+        "preference" to setOf("偏好", "喜好", "习惯"),
+        "task" to setOf("任务", "待办", "目标"),
+        "conclusion" to setOf("结论", "决定", "方案"),
+        "general" to setOf("其他", "其它"),
+        "fact" to setOf("事实", "info", "information"),
+    )
+
+    /** 入口校验：空白表示由内容自动判断，非空白必须落在合法类型或其别名内 */
+    fun isAllowedKind(raw: String): Boolean {
+        val cleaned = raw.trim().lowercase(Locale.ROOT)
+        if (cleaned.isEmpty()) return true
+        if (cleaned in ALLOWED_KINDS) return true
+        return KIND_ALIASES.values.any { cleaned in it }
+    }
+
     private val preferenceCues = listOf("喜欢", "偏好", "希望", "要求", "不要", "必须", "记住", "以后", "每次", "习惯", "prefer")
     private val taskCues = listOf("待办", "下一步", "接下来", "未完成", "稍后", "继续", "还需要", "TODO", "待确认")
     private val conclusionCues = listOf("已完成", "完成了", "结论", "总结", "成功", "结果", "决定", "方案")

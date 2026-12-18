@@ -17,6 +17,7 @@ object CodeModePolicy {
         "make_dir", "copy_path", "move_path", "delete_path", "chmod_path",
         "download_file", "export_file",
         "memory_save", "memory_review", "todo", "scratch", "task_memory", "checkpoint",
+        "attachment_import",
     )
 
     fun needsApproval(tool: AgentTool, args: JSONObject, trustedTools: Set<String>): Boolean =

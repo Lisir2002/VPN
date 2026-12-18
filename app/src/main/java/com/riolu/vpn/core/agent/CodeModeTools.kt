@@ -30,10 +30,10 @@ object CodeModeTools {
         spec = AiToolSpec(
             name = SEARCH,
             title = "检索工具",
-            description = "在 Code Mode 工具注册表里按关键词检索可用工具（名称、用途、分组、关键词）。" +
+            description = "在 Code Mode 工具注册表里按关键词检索可用工具（名称、用途、分组、关键词与精简参数签名）。" +
                 "查询具体工具用简洁关键词，如「搜索网页」「读写文件」「后台任务」「临时记忆」；query 留空可按分组列出全部工具。" +
-                "找到候选后调用 code_describe 查看参数 schema，再在 code_execute 的脚本里用 tools.<name>({...}) 调用。" +
-                "返回结果只包含工具名、分组、一句话说明与是否需要审批，不包含完整参数。",
+                "结果里带必填参数标记的精简签名，简单工具可直接照签名在 code_execute 脚本里用 tools.<name>({...}) 调用；" +
+                "参数复杂、含枚举或可选字段较多时，再调用 code_describe 查看完整参数 JSON schema。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -134,7 +134,7 @@ object CodeModeTools {
             name = EXECUTE,
             title = "执行 Code Mode 脚本",
             description = "执行一段同步 JavaScript（Code Mode 沙箱），在脚本里编排和调用工作区工具，并只返回需要的摘要。" +
-                "所有具体工具都不再直接暴露：先 code_search 找到工具、code_describe 看参数，再在脚本里用 tools.<工具名>({参数对象}) 调用。" +
+                "所有具体工具都不再直接暴露：先用 code_search 找到工具，简单工具按结果里的精简签名直接传参，参数复杂时再 code_describe 查看完整 schema，再在脚本里用 tools.<工具名>({参数对象}) 调用。" +
                 "规则：\n" +
                 "1. tools.<工具名>({...}) 同步返回工具的输出字符串；工具失败会抛出 JS Error（错误文本就是原因），可用 try/catch 捕获后继续或改变参数。" +
                 "2. 也可以用 tools.call(\"工具名\", {...})；用 console.log/info/warn/error 打印，或用 return 返回结果，展示时输出过长会截断，但不会因为输出截断中止执行。" +
@@ -186,27 +186,60 @@ object CodeModeTools {
         append("」相关的工具")
         if (group.isNotEmpty()) append("（分组：").append(group).append("）")
         append("，共 ").append(registry.tools.size).append(" 个。")
-        append("先用 code_describe 查看参数，再在 code_execute 里用 tools.<工具名>({...}) 调用：\n")
+        append("简单工具按签名直接调用，参数复杂时再用 code_describe 查看完整 schema，在 code_execute 里用 tools.<工具名>({...}) 调用：\n")
         matches.forEach { match ->
             append("- ")
             append(match.meta.name)
             append(" [").append(registry.riskLabel(match.tool)).append("]（")
             append(match.meta.group).append(" · ").append(match.tool.spec.title).append("）：")
             append(match.meta.summary)
+            appendSignature(match.tool)
             append('\n')
         }
     }
 
     private fun formatGroupedList(registry: CodeModeRegistry, list: List<CodeToolMatch>): String = buildString {
         append("可用工具共 ").append(registry.tools.size).append(" 个，按分组列出；")
-        append("调用前用 code_describe 查看参数，再在 code_execute 里用 tools.<工具名>({...}) 调用：\n")
+        append("简单工具按签名直接调用，参数复杂时再用 code_describe 查看完整 schema：\n")
         list.groupBy { it.meta.group }.forEach { (group, items) ->
             append("【").append(group).append("】\n")
             items.forEach { match ->
                 append("- ").append(match.meta.name).append(" [").append(registry.riskLabel(match.tool)).append("]：")
-                append(match.meta.summary).append('\n')
+                append(match.meta.summary)
+                appendSignature(match.tool)
+                append('\n')
             }
         }
+    }
+
+    /** 追加一行精简参数签名：必填参数加 `*`，可选参数加 `?`，枚举值内联展示 */
+    private fun StringBuilder.appendSignature(tool: AgentTool) {
+        val signature = parameterSignature(tool)
+        if (signature.isNotEmpty()) {
+            append("\n  参数：").append(signature.joinToString(", "))
+        }
+    }
+
+    /** 从工具参数 schema 生成精简签名，完整 JSON schema 仍由 code_describe 提供 */
+    internal fun parameterSignature(tool: AgentTool): List<String> {
+        val parameters = tool.spec.parameters
+        val properties = parameters.optJSONObject("properties") ?: return emptyList()
+        val requiredArray = parameters.optJSONArray("required") ?: JSONArray()
+        val requiredNames = (0 until requiredArray.length())
+            .map { requiredArray.optString(it) }
+            .toSet()
+        return properties.keys().asSequence().map { name ->
+            val obj = properties.optJSONObject(name) ?: JSONObject()
+            val type = obj.optString("type").ifBlank { "any" }
+            val enumValues = obj.optJSONArray("enum")
+            val enumSuffix = if (enumValues != null && enumValues.length() > 0) {
+                " enum=" + (0 until enumValues.length()).joinToString("|") { enumValues.optString(it) }
+            } else {
+                ""
+            }
+            val mark = if (name in requiredNames) "*" else "?"
+            "$name$mark: $type$enumSuffix"
+        }.toList()
     }
 
     private fun formatDescriptions(registry: CodeModeRegistry, names: List<String>): String = buildString {

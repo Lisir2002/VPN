@@ -68,7 +68,7 @@ private object OrchestrationContributor : PromptContributor {
         if (context.toolNames.isEmpty()) return null
         return buildString {
             append("任务需要执行、查文件、联网或操作容器时，通过 Code Mode 元工具完成：\n")
-            append("- 先用 code_search 按简短关键词检索，再用 code_describe 查看参数 schema，最后把步骤写进 code_execute 的同步 JavaScript。\n")
+            append("- 先用 code_search 按简短关键词检索；简单工具按结果里的精简签名直接传参，参数复杂时再用 code_describe 查看完整 schema，最后把步骤写进 code_execute 的同步 JavaScript。\n")
             append("- 脚本内用 tools.<工具名>({参数对象}) 调用，同步返回输出字符串；工具失败会抛出 JS Error，可用 try/catch 捕获后调整参数或继续。\n")
             append("- 脚本使用同步 JavaScript：通过 tools.* 调用宿主工具完成文件与网络操作，使用同步返回、循环和 JSON 处理。\n")
             append("- 文件写入成功后保持局部修改；局部调整优先使用编辑工具；专用工具优先处理文件读写、搜索、编辑、补丁、差异和记忆检索，专用工具不足时再使用 shell。\n")
@@ -102,7 +102,8 @@ private object ContextMemoryContributor : PromptContributor {
         val hasScratch = context.hasAnyTool("scratch", "task_memory")
         val hasDataTools = context.hasAnyTool("extract_data", "web_fetch", "web_search")
         val hasCompress = context.hasTool("context_compress")
-        if (!hasMemory && !hasScratch && !hasDataTools && !hasCompress) return null
+        val hasAttachment = context.hasAnyTool("attachment_list", "attachment_inspect", "attachment_extract", "attachment_import")
+        if (!hasMemory && !hasScratch && !hasDataTools && !hasCompress && !hasAttachment) return null
         return buildString {
             append("记忆与上下文按以下规则管理：\n")
             if (hasMemory) {
@@ -117,6 +118,9 @@ private object ContextMemoryContributor : PromptContributor {
             }
             if (hasDataTools) {
                 append("- 大文件、大网页或内嵌 JSON/HTML 先用 extract_data 或对应检索工具查看结构，再按字段、偏移和数量只取需要的少量内容；普通正文用 web_fetch，动态页面使用对应检索通道。\n")
+            }
+            if (hasAttachment) {
+                append("- 用户发送的文件先进入会话私有收件箱：用 attachment_list 查看清单，attachment_inspect 看类型、大小、哈希与能力说明，attachment_extract 生成文本副本、图像尺寸或压缩包清单；只有经用户确认的 attachment_import 才把文件写进工作区，提取产物不自动进入长期记忆。\n")
             }
         }
     }
