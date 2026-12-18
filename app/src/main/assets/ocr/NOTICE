@@ -1,0 +1,21 @@
+OCR 模块第三方组件声明
+======================
+
+本模块在独立 sysroot 目录内打包以下组件，与 PostgreSQL 依赖闭包隔离：
+
+1. PaddleOCR PP-OCRv6 检测/识别模型
+   - 模型版本：PP-OCRv6-small（首选）/ PP-OCRv6-tiny（备选）
+   - 许可证：Apache-2.0
+   - 来源：https://www.paddleocr.ai/main/en/version3.x/module_usage/text_detection.html
+   - 字典：ppocr_keys_v1.txt
+
+2. ONNX Runtime（CPU 推理后端）
+   - 版本：1.20.1（arm64）
+   - 许可证：MIT
+   - 来源：https://onnxruntime.ai/
+
+说明：
+- 模型、字典与产物的 SHA-256 在 CI 真实构建后回填到 ocr-manifest.json，
+  缺少校验值时不得把 OCR 标记为就绪。
+- OCR 运行时不写入 rootfs 的 Alpine/musl 包链，不与 PostgreSQL 共用依赖。
+- 扫描 PDF 先由 PDF 能力渲染为页面图片，再送入 OCR 识别。

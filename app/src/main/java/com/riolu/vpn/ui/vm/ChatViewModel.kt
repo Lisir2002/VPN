@@ -615,11 +615,17 @@ class ChatViewModel(
                 if (scratchUpdate.isNotEmpty()) append(scratchUpdate)
                 if (progress.isNotEmpty()) append(progress)
             }
+            val mediaPlan = repo.resolveMediaPlan(history)
+            val projectedHistory = history.map { message ->
+                val note = mediaPlan.degradedNotes[message.id] ?: return@map message
+                message.copy(text = listOf(message.text, note).filter { it.isNotBlank() }.joinToString("\n"))
+            }
             val turn = AiTurn(
-                history = history,
+                history = projectedHistory,
                 tools = availableSpecs,
                 systemPrompt = systemPrompt,
                 rounds = toolRounds.toList(),
+                media = mediaPlan.keptByMessage.values.flatten(),
             )
             repo.streamAiChat(provider, model, turn).collect { event ->
                 when (event) {

@@ -1,5 +1,6 @@
 package com.riolu.vpn.core.agent
 
+import com.riolu.vpn.core.agent.text.TextNormalizer
 import com.riolu.vpn.core.model.AiToolSpec
 import com.riolu.vpn.core.model.ChatOpKind
 import org.json.JSONArray
@@ -140,6 +141,9 @@ interface ToolHost {
     /** 把收件箱附件复制导入到当前工作区；覆盖与可执行内容需用户确认 */
     suspend fun attachmentImport(id: String, targetPath: String): ToolOutcome
 
+    /** 按行段读取文本/代码附件的归一化副本；不读取二进制内容 */
+    suspend fun attachmentRead(id: String, startLine: Int, endLine: Int): ToolOutcome
+
     /** 用内置搜索引擎检索网页，支持域名限制与可选正文摘录 */
     suspend fun webSearch(
         query: String,
@@ -232,6 +236,7 @@ object AgentTools {
         attachmentList(host),
         attachmentInspect(host),
         attachmentExtract(host),
+        attachmentRead(host),
         attachmentImport(host),
         webSearch(host),
         webFetch(host),
@@ -1181,6 +1186,44 @@ object AgentTools {
                 ToolOutcome("attachment_extract 需要提供附件编号 id。", true)
             } else {
                 host.attachmentExtract(id)
+            }
+        },
+    )
+
+    private fun attachmentRead(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "attachment_read",
+            title = "分段读取文本附件",
+            description = "按行段读取单个文本/代码附件的归一化副本；超出副本范围的行被裁剪，二进制附件不提供正文。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "收件箱附件编号，来自 attachment_list 返回结果"),
+                        )
+                        .put(
+                            "start_line",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，起始行号，从 0 开始；留空从第一行读取"),
+                        )
+                        .put(
+                            "end_line",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，结束行号（不含）；留空读到副本末尾"),
+                        ),
+                )
+                .put("required", JSONArray().put("id")),
+        ),
+        run = { args ->
+            val id = args.optString("id").trim()
+            if (id.isEmpty()) {
+                ToolOutcome("attachment_read 需要提供附件编号 id。", true)
+            } else {
+                host.attachmentRead(id, args.optInt("start_line", 0), args.optInt("end_line", TextNormalizer.MAX_LINES))
             }
         },
     )

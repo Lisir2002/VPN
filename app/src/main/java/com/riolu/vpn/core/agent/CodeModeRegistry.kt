@@ -174,6 +174,7 @@ class CodeModeRegistry(val tools: List<AgentTool>) {
             CodeToolMeta("attachment_list", "附件与文件", "列出当前会话收件箱内的附件：原始名、类型、标签、大小、处理状态与已生成产物，只读不写工作区。", listOf("附件", "发送文件", "文件清单", "图片", "文档", "收件箱", "attachment", "list", "file", "upload"), true),
             CodeToolMeta("attachment_inspect", "附件与文件", "查看单个附件的 MIME、判定类型、标签、大小、SHA-256、基础元信息、产物路径与当前能力说明。", listOf("附件详情", "文件信息", "类型", "大小", "哈希", "元信息", "附件查看", "attachment", "inspect", "detail", "meta"), true),
             CodeToolMeta("attachment_extract", "附件与文件", "为附件生成模型友好产物：文本副本与语言标注、图像尺寸、压缩包安全条目清单；暂不支持的解析只说明原因。", listOf("提取附件", "文本副本", "图像尺寸", "压缩包清单", "解析文件", "可读副本", "attachment", "extract", "parse", "text"), true),
+            CodeToolMeta("attachment_read", "附件与文件", "按行段读取单个文本/代码附件的归一化副本，超出范围的行被裁剪，二进制附件不提供正文。", listOf("读取附件", "分段读取", "代码片段", "行段", "文本副本", "attachment", "read", "segment", "lines", "text"), true),
             CodeToolMeta("attachment_import", "附件与文件", "把收件箱附件复制到当前工作区，可指定相对路径；覆盖、可执行内容与安装应用需用户确认。", listOf("导入工作区", "保存附件", "复制到工作区", "覆盖文件", "attachment", "import", "workspace", "copy", "save"), false),
             CodeToolMeta("todo", "记忆与任务", "读取或写入当前任务清单，用于多步骤计划跟踪。", listOf("任务", "计划", "待办", "清单", "todo", "plan"), false),
             CodeToolMeta("scratch", "记忆与任务", "查看当前任务临时目录占用与临时记忆摘要，或清理临时目录（需审批）。", listOf("临时目录", "草稿", "清理", "scratch", "tmp"), false),

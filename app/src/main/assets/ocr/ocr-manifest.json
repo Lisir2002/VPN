@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "module": "ocr",
+  "version": "1.0.0",
+  "modelVersion": "PP-OCRv6-small",
+  "arch": "aarch64",
+  "ortVersion": "1.20.1",
+  "dataDir": "/var/lib/riolu/ocr",
+  "logDir": "/var/lib/riolu/ocr/logs",
+  "isolated": true,
+  "models": {
+    "det": "ch_PP-OCRv6_det_small.onnx",
+    "rec": "ch_PP-OCRv6_rec_small.onnx",
+    "dict": "ppocr_keys_v1.txt",
+    "sha256": "pending-build"
+  },
+  "limits": {
+    "maxThreads": 2,
+    "maxMemoryMb": 512,
+    "timeoutMs": 60000,
+    "maxPages": 20,
+    "concurrency": 1
+  },
+  "license": "Apache-2.0 (PaddleOCR models); ONNX Runtime MIT",
+  "notes": "模型、字典与产物 SHA-256 在 CI 真实构建后回填；未就绪时界面提示 OCR 模块未安装/未就绪，不伪造识别结果。"
+}
