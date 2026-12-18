@@ -128,7 +128,7 @@ dependencies {
     // 背罩折射材质：底栏实时采样正下方内容，按轮廓做折射/淡化/轮廓光
     implementation("dev.chrisbanes.haze:haze:2.2.0")
     implementation("dev.chrisbanes.haze:haze-glass:2.2.0")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
     // Code Mode 脚本沙箱：纯 Java 的 Rhino 引擎，Android 与 JVM 单测都可运行
     implementation("org.mozilla:rhino:1.7.15.1")
     // 聊天公式渲染：JLatexMath 的 Android 版，把 LaTeX 画成位图（资源与字体在 AAR 内）
