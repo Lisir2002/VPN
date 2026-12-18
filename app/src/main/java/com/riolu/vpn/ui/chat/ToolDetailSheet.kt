@@ -281,7 +281,7 @@ internal fun ToolDetailSheet(
     }
 }
 
-private val SEARCH_TOOL_NAMES = setOf("web_search", "search_and_fetch")
+private val SEARCH_TOOL_NAMES = setOf("web_search")
 
 @Composable
 private fun WebSearchResultList(

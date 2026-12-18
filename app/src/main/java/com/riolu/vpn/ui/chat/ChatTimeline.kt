@@ -1046,6 +1046,10 @@ internal fun opGeneratingLabel(op: ChatOp): String = when (op.name) {
     "apk_tool" -> "准备安装"
     "todo" -> "正在生成任务清单"
     "scratch" -> "正在生成临时目录操作"
+    "task_memory" -> "正在生成临时记忆"
+    "memory_search" -> "正在生成检索参数"
+    "memory_save" -> "正在生成记忆内容"
+    "memory_review" -> "正在整理记忆"
     "extract_data" -> "正在准备数据提取"
     else -> "正在生成参数"
 }
@@ -1063,6 +1067,11 @@ internal fun opRunningLabel(op: ChatOp): String = when (op.name) {
     "apk_tool" -> "正在安装"
     "todo" -> "正在更新任务清单"
     "scratch" -> "正在处理临时目录"
+    "task_memory" -> "正在读写临时记忆"
+    "memory_search" -> "正在检索记忆"
+    "memory_save" -> "正在保存记忆"
+    "memory_review" -> "正在整理记忆"
+    "workspace_status" -> "正在检查工作区"
     "extract_data" -> "正在提取数据"
     else -> "执行中"
 }

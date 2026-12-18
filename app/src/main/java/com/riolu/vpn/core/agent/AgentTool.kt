@@ -137,15 +137,6 @@ interface ToolHost {
     /** 抓取单个网页并提取可读正文，可按查询选片段并分段续读 */
     suspend fun webFetch(url: String, query: String, offset: Int, maxChars: Int): ToolOutcome
 
-    /** 一次完成搜索与顶部结果正文抓取，适合需要直接读细节的问题 */
-    suspend fun searchAndFetch(
-        query: String,
-        engine: String,
-        limit: Int,
-        site: String = "",
-        fetchTop: Int = 3,
-    ): ToolOutcome
-
     /** 管理容器内后台任务：启动、查看状态、增量读取日志、停止与列出 */
     suspend fun jobTool(
         action: String,
@@ -161,8 +152,8 @@ interface ToolHost {
     /** 任务清单：读取或整表写入持久化清单 */
     suspend fun todoTool(action: String, items: List<TodoItem>, explanation: String): ToolOutcome
 
-    /** 工作区：查看工作区状态与长期记忆，并回滚到历史检查点 */
-    suspend fun workspaceTool(action: String, id: String, query: String, limit: Int): ToolOutcome
+    /** 工作区：查看工作区文件概况、任务清单、最近检查点与记忆库状态 */
+    suspend fun workspaceStatus(): ToolOutcome
 
     /** 当前任务的专属临时目录：查看状态、写入临时记忆或经审批清理 */
     suspend fun scratchTool(action: String, memory: ScratchMemory = ScratchMemory()): ToolOutcome
@@ -219,15 +210,17 @@ object AgentTools {
         exportFile(host),
         http(host),
         apkTool(host),
-        memory(host),
+        memorySearch(host),
+        memorySave(host),
+        memoryReview(host),
         webSearch(host),
         webFetch(host),
-        searchAndFetch(host),
         job(host),
         checkpoint(host),
         todo(host),
         scratch(host),
-        workspace(host),
+        taskMemory(host),
+        workspaceStatus(host),
         diffFile(host),
         askUser(host),
         contextCompress(),
@@ -899,16 +892,13 @@ object AgentTools {
         },
     )
 
-    private fun memory(host: ToolHost) = AgentTool(
+    private fun memorySearch(host: ToolHost) = AgentTool(
         spec = AiToolSpec(
-            name = "memory",
-            title = "容器记忆库",
-            description = "连接容器内的 PostgreSQL 向量数据库，按 global（全局）/ workspace（工作区）/ conversation（对话）三级作用域保存和检索记忆。" +
-                "每轮对话结束后系统会自动审计并写入；用户明确要求立刻记住时也可以主动 store（同一作用域内相似内容自动去重合并）；" +
-                "写入 global 必须经用户审批，审批前可用 workspace 或 conversation；" +
-                "search 做语义 + 关键词混合检索并按作用域配额返回，带作用域标签与得分；" +
-                "recent 查看当前上下文最近的记忆，status 查看各级数量与待审批数；" +
-                "pending 查看待审批的全局提升，approve / keep_local / reject 处理一条待审批提升；delete 按 id 删除。",
+            name = "memory_search",
+            title = "检索记忆",
+            description = "检索容器内的 PostgreSQL 向量记忆库，按 global（全局）/ workspace（工作区）/ conversation（对话）三级作用域返回结果。" +
+                "action=search 做语义 + 关键词混合检索，返回带作用域标签与得分的记忆，适合回忆用户偏好、历史项目或既往结论；" +
+                "action=recent 查看当前上下文最近的记忆；action=status 查看各级记忆数量与待审批全局提升数。只读，不修改记忆。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -917,62 +907,144 @@ object AgentTools {
                         .put(
                             "action",
                             JSONObject().put("type", "string")
-                                .put("description", "store 保存、search 语义检索、recent 最近记忆、status 状态、pending 待审批全局提升、approve 批准写入全局、keep_local 留在工作区、reject 丢弃、delete 删除"),
-                        )
-                        .put(
-                            "content",
-                            JSONObject().put("type", "string")
-                                .put("description", "store 时要保存的记忆内容，一句完整的话"),
+                                .put("enum", JSONArray().put("search").put("recent").put("status"))
+                                .put("description", "search 语义检索（默认）、recent 最近记忆、status 记忆库状态"),
                         )
                         .put(
                             "query",
                             JSONObject().put("type", "string")
-                                .put("description", "search 时的检索问题或关键词，保持原查询不做宽泛改写"),
-                        )
-                        .put(
-                            "id",
-                            JSONObject().put("type", "integer")
-                                .put("description", "delete 时的记忆编号，或 approve / keep_local / reject 时的待审批提升编号"),
+                                .put("description", "action=search 时的检索问题或关键词，保持原查询不做宽泛改写"),
                         )
                         .put(
                             "limit",
                             JSONObject().put("type", "integer")
-                                .put("description", "返回条数，默认 5，范围 1-20"),
+                                .put("description", "可选，返回条数，默认 5，范围 1-20"),
                         )
                         .put(
                             "kind",
                             JSONObject().put("type", "string")
-                                .put("description", "store 时的记忆类型：preference 偏好、fact 事实、task 任务、conclusion 结论、general 其他（可选，默认自动判断）；search 时可按类型过滤"),
+                                .put("description", "可选，action=search 时按记忆类型过滤：preference、fact、task、conclusion、general"),
                         )
                         .put(
                             "min_score",
                             JSONObject().put("type", "number")
-                                .put("description", "search 时的最低综合得分，默认 0，范围 0-1"),
+                                .put("description", "可选，action=search 时的最低综合得分，默认 0，范围 0-1"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
+        run = { args ->
+            val action = args.optString("action").trim().lowercase().ifEmpty { "search" }
+            host.memoryTool(
+                action = action,
+                content = "",
+                query = args.optString("query"),
+                id = -1L,
+                limit = args.optInt("limit", 5),
+                kind = args.optString("kind"),
+                minScore = args.optDouble("min_score", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                scope = "",
+            )
+        },
+    )
+
+    private fun memorySave(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "memory_save",
+            title = "保存记忆",
+            description = "把一条内容保存到容器内的 PostgreSQL 向量记忆库，同一作用域内相似内容会自动去重合并。" +
+                "scope 默认 workspace（当前工作区，适合项目事实、决定与可复用结论），conversation 只在当前对话有效，" +
+                "global 是跨项目长期记忆且必须经用户审批。每轮对话结束后系统会自动审计并写入；" +
+                "只在用户明确要求立刻记住或需要主动记录时调用。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "content",
+                            JSONObject().put("type", "string")
+                                .put("description", "要保存的记忆内容，一句完整的话，4000 字以内"),
+                        )
+                        .put(
+                            "kind",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，记忆类型：preference 偏好、fact 事实、task 任务、conclusion 结论、general 其他，默认自动判断"),
                         )
                         .put(
                             "scope",
                             JSONObject().put("type", "string")
-                                .put("description", "store 时的目标作用域：workspace（默认，当前工作区）、conversation（仅本次对话）、global（跨项目长期记忆，需用户审批）"),
+                                .put("description", "可选，目标作用域：workspace（默认，当前工作区）、conversation（仅本次对话）、global（跨项目长期记忆，需用户审批）"),
+                        ),
+                )
+                .put("required", JSONArray().put("content")),
+        ),
+        approvalCheck = { args ->
+            MemoryScope.parseOrNull(args.optString("scope")) == MemoryScope.GLOBAL
+        },
+        run = { args ->
+            host.memoryTool(
+                action = "store",
+                content = args.optString("content"),
+                query = "",
+                id = -1L,
+                limit = 5,
+                kind = args.optString("kind"),
+                minScore = 0.0,
+                scope = args.optString("scope"),
+            )
+        },
+    )
+
+    private fun memoryReview(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "memory_review",
+            title = "整理记忆",
+            description = "管理待审批的全局记忆提升并删除不再需要的记忆。" +
+                "action=pending 查看待审批的全局提升列表；approve 批准某条写入全局；keep_local 留在工作区；reject 丢弃；" +
+                "delete 按 id 删除当前上下文里的记忆。" +
+                "处理待审批项前先把内容展示给用户，由用户选择批准、留在工作区或丢弃，再调用对应 action。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put(
+                                    "enum",
+                                    JSONArray().put("pending").put("approve").put("keep_local").put("reject").put("delete"),
+                                )
+                                .put("description", "pending 查看待审批全局提升、approve 批准写入全局、keep_local 留在工作区、reject 丢弃、delete 删除记忆"),
+                        )
+                        .put(
+                            "id",
+                            JSONObject().put("type", "integer")
+                                .put("description", "approve / keep_local / reject 时的待审批提升编号，或 delete 时的记忆编号"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，action=pending 时返回条数，默认 5，范围 1-20"),
                         ),
                 )
                 .put("required", JSONArray().put("action")),
         ),
         approvalCheck = { args ->
             val action = args.optString("action").trim().lowercase()
-            val scope = MemoryScope.parseOrNull(args.optString("scope"))
-            action == "delete" || action == "approve" ||
-                (action == "store" && scope == MemoryScope.GLOBAL)
+            action == "delete" || action == "approve"
         },
         run = { args ->
             host.memoryTool(
                 action = args.optString("action"),
-                content = args.optString("content"),
-                query = args.optString("query"),
+                content = "",
+                query = "",
                 id = args.optLong("id", -1L),
                 limit = args.optInt("limit", 5),
-                kind = args.optString("kind"),
-                minScore = args.optDouble("min_score", 0.0).takeIf { !it.isNaN() } ?: 0.0,
-                scope = args.optString("scope"),
+                kind = "",
+                minScore = 0.0,
+                scope = "",
             )
         },
     )
@@ -1077,57 +1149,6 @@ object AgentTools {
         },
     )
 
-    private fun searchAndFetch(host: ToolHost) = AgentTool(
-        spec = AiToolSpec(
-            name = "search_and_fetch",
-            title = "搜索并读正文",
-            description = "在容器内完成搜索，并抓取排名靠前结果的网页正文，只保留与问题相关的摘录。" +
-                "适合需要根据文档细节、版本说明、价格或新闻内容回答的问题，一次调用就能同时拿到来源和正文；" +
-                "只需要快速看搜索结果时用 web_search，要深入读某一个链接时用 web_fetch。",
-            parameters = JSONObject()
-                .put("type", "object")
-                .put(
-                    "properties",
-                    JSONObject()
-                        .put(
-                            "query",
-                            JSONObject().put("type", "string")
-                                .put("description", "搜索问题或关键词，尽量简洁明确，2000 字符以内"),
-                        )
-                        .put(
-                            "engine",
-                            JSONObject().put("type", "string")
-                                .put("description", "搜索引擎：auto、bing、github 或 douyin，默认 auto"),
-                        )
-                        .put(
-                            "limit",
-                            JSONObject().put("type", "integer")
-                                .put("description", "返回结果条数，默认 3，范围 1-8"),
-                        )
-                        .put(
-                            "site",
-                            JSONObject().put("type", "string")
-                                .put("description", "可选，只搜索指定域名，例如 docs.python.org"),
-                        )
-                        .put(
-                            "fetch_top",
-                            JSONObject().put("type", "integer")
-                                .put("description", "可选，抓取前几条结果网页正文，默认 3，范围 1-3"),
-                        ),
-                )
-                .put("required", JSONArray().put("query")),
-        ),
-        run = { args ->
-            host.searchAndFetch(
-                query = args.optString("query"),
-                engine = args.optString("engine").ifBlank { "auto" },
-                limit = args.optInt("limit", 3),
-                site = args.optString("site"),
-                fetchTop = args.optInt("fetch_top", 3),
-            )
-        },
-    )
-
     private fun job(host: ToolHost) = AgentTool(
         spec = AiToolSpec(
             name = "job",
@@ -1193,9 +1214,9 @@ object AgentTools {
             title = "工作区快照",
             description = "给容器工作目录 /root 做检查点和恢复。" +
                 "action=create 创建快照，可传 note 写说明；action=list 列出已有快照；" +
-                "action=diff 传 id 对比快照与当前工作目录；" +
                 "action=restore 传 id 把整个工作目录恢复到该快照，恢复前会自动把当前状态另存为一份安全检查点，" +
                 "后台任务正在运行时拒绝恢复。批量修改或运行有风险的命令前建议先 create，改坏了用 restore。" +
+                "查看与检查点的差异请用 diff_file；" +
                 "快照覆盖文件增删改和目录变化，不包含 .riolu、.riolu-checkpoints、.cache 运行数据，" +
                 "也不包含容器外或远程系统的状态；最多保留最近 20 个。",
             parameters = JSONObject()
@@ -1206,13 +1227,13 @@ object AgentTools {
                         .put(
                             "action",
                             JSONObject().put("type", "string")
-                                .put("enum", JSONArray().put("create").put("list").put("diff").put("restore"))
-                                .put("description", "要执行的操作：create、list、diff、restore"),
+                                .put("enum", JSONArray().put("create").put("list").put("restore"))
+                                .put("description", "要执行的操作：create、list、restore"),
                         )
                         .put(
                             "id",
                             JSONObject().put("type", "string")
-                                .put("description", "检查点编号，diff 和 restore 时必填，例如 cp-20261217-034501"),
+                                .put("description", "检查点编号，restore 时必填，例如 cp-20261217-034501"),
                         )
                         .put(
                             "note",
@@ -1309,10 +1330,9 @@ object AgentTools {
             title = "临时目录",
             description = "管理当前任务专属的临时目录（位于工作区 .riolu/scratch/<任务>，不进入项目文件统计和检查点）。" +
                 "临时测试脚本放 scripts/、临时截图放 screenshots/、临时日志放 logs/，避免污染项目根目录。" +
-                "action=status 查看临时目录路径、文件占用和当前临时记忆；" +
-                "action=write_memory 更新 memory.md 与 memory.json（跨多轮和上下文压缩保留目标、已验证结论、下一步和产物）；" +
+                "action=status 查看临时目录路径、文件占用和临时记忆摘要；" +
                 "action=clear 清理当前任务的临时目录，需要用户审批；清理前把需要交付的文件复制到工作区正式位置。" +
-                "不要用 shell 执行 rm -rf 清理临时目录。",
+                "读写任务临时记忆请用 task_memory；不要用 shell 执行 rm -rf 清理临时目录。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -1321,47 +1341,80 @@ object AgentTools {
                         .put(
                             "action",
                             JSONObject().put("type", "string")
-                                .put("enum", JSONArray().put("status").put("write_memory").put("clear"))
-                                .put("description", "要执行的操作：status、write_memory、clear"),
-                        )
-                        .put(
-                            "goal",
-                            JSONObject().put("type", "string")
-                                .put("description", "可选，write_memory 时填写当前任务目标，简洁一句话"),
-                        )
-                        .put(
-                            "status",
-                            JSONObject().put("type", "string")
-                                .put("enum", JSONArray().put("in_progress").put("blocked").put("done"))
-                                .put("description", "可选，write_memory 时填写任务状态：in_progress、blocked、done"),
-                        )
-                        .put(
-                            "notes",
-                            JSONObject().put("type", "string")
-                                .put("description", "可选，write_memory 时填写工作笔记：已验证的事实、关键决定或当前进度，保持简洁"),
-                        )
-                        .put(
-                            "facts",
-                            JSONObject().put("type", "array")
-                                .put("items", JSONObject().put("type", "string"))
-                                .put("description", "可选，write_memory 时填写的已验证结论列表"),
-                        )
-                        .put(
-                            "next",
-                            JSONObject().put("type", "array")
-                                .put("items", JSONObject().put("type", "string"))
-                                .put("description", "可选，write_memory 时填写的下一步列表"),
-                        )
-                        .put(
-                            "artifacts",
-                            JSONObject().put("type", "array")
-                                .put("items", JSONObject().put("type", "string"))
-                                .put("description", "可选，write_memory 时填写的产物路径列表"),
+                                .put("enum", JSONArray().put("status").put("clear"))
+                                .put("description", "要执行的操作：status 查看临时目录，clear 清理临时目录"),
                         ),
                 )
                 .put("required", JSONArray().put("action")),
         ),
         approvalCheck = { args -> args.optString("action").trim().lowercase() == "clear" },
+        run = { args ->
+            val action = args.optString("action").trim().lowercase()
+            when (action) {
+                "status" -> host.scratchTool("status", ScratchMemory())
+                "clear" -> host.scratchTool("clear", ScratchMemory())
+                else -> ToolOutcome("action 只能是 status 或 clear；读写临时记忆请用 task_memory。", true)
+            }
+        },
+    )
+
+    private fun taskMemory(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "task_memory",
+            title = "临时任务记忆",
+            description = "保存和读取当前任务专属的临时记忆（位于临时目录 .riolu/scratch/<任务>/memory.md 与 memory.json），" +
+                "跨多轮对话和上下文压缩保留目标、已验证结论、下一步和产物。" +
+                "action=read 读取当前临时记忆；action=write 合并更新，传入的字段覆盖旧值，未传的字段保留。" +
+                "中断、上下文压缩或隔了很久继续任务前先 read 恢复进度；任务目标、验证过的事实和下一步及时写入；" +
+                "交付文件在任务结束前复制到工作区正式位置。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "action",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("read").put("write"))
+                                .put("description", "要执行的操作：read 读取临时记忆，write 合并更新临时记忆"),
+                        )
+                        .put(
+                            "goal",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，write 时填写当前任务目标，简洁一句话"),
+                        )
+                        .put(
+                            "status",
+                            JSONObject().put("type", "string")
+                                .put("enum", JSONArray().put("in_progress").put("blocked").put("done"))
+                                .put("description", "可选，write 时填写任务状态：in_progress、blocked、done"),
+                        )
+                        .put(
+                            "notes",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，write 时填写工作笔记：已验证的事实、关键决定或当前进度，保持简洁"),
+                        )
+                        .put(
+                            "facts",
+                            JSONObject().put("type", "array")
+                                .put("items", JSONObject().put("type", "string"))
+                                .put("description", "可选，write 时填写的已验证结论列表"),
+                        )
+                        .put(
+                            "next",
+                            JSONObject().put("type", "array")
+                                .put("items", JSONObject().put("type", "string"))
+                                .put("description", "可选，write 时填写的下一步列表"),
+                        )
+                        .put(
+                            "artifacts",
+                            JSONObject().put("type", "array")
+                                .put("items", JSONObject().put("type", "string"))
+                                .put("description", "可选，write 时填写的产物路径列表"),
+                        ),
+                )
+                .put("required", JSONArray().put("action")),
+        ),
         run = { args ->
             val action = args.optString("action").trim().lowercase()
             fun arrayOf(key: String): List<String> {
@@ -1371,15 +1424,15 @@ object AgentTools {
                 }
             }
             when (action) {
-                "status" -> host.scratchTool("status", ScratchMemory())
-                "write_memory" -> {
+                "read" -> host.scratchTool("read_memory", ScratchMemory())
+                "write" -> {
                     val goal = args.optString("goal").trim()
                     val notes = args.optString("notes").trim()
                     val facts = arrayOf("facts")
                     val next = arrayOf("next")
                     val artifacts = arrayOf("artifacts")
                     if (goal.isEmpty() && notes.isEmpty() && facts.isEmpty() && next.isEmpty() && artifacts.isEmpty()) {
-                        ToolOutcome("write_memory 至少需要提供 goal、notes、facts、next、artifacts 中的一项。", true)
+                        ToolOutcome("write 至少需要提供 goal、notes、facts、next、artifacts 中的一项。", true)
                     } else {
                         host.scratchTool(
                             "write_memory",
@@ -1394,60 +1447,23 @@ object AgentTools {
                         )
                     }
                 }
-                "clear" -> host.scratchTool("clear", ScratchMemory())
-                else -> ToolOutcome("action 只能是 status、write_memory 或 clear。", true)
+                else -> ToolOutcome("action 只能是 read 或 write。", true)
             }
         },
     )
 
-    private fun workspace(host: ToolHost) = AgentTool(
+    private fun workspaceStatus(host: ToolHost) = AgentTool(
         spec = AiToolSpec(
-            name = "workspace",
-            title = "工作区",
-            description = "检查工作区状态、长期记忆，并回滚到历史检查点。" +
-                "action=status 查看工作区文件概况、任务清单、最近检查点和记忆库状态；" +
-                "action=memory 查看长期记忆，传 query 做语义检索，不传查看最近记忆，用 limit 控制条数；" +
-                "action=rollback 回滚到检查点，id 省略时回滚到最近一个检查点；" +
-                "回滚前会自动把当前状态另存为安全检查点，后台任务运行时拒绝回滚。" +
-                "开始任务前可用 status 了解现状，不确定以前做过什么用 memory 查，改坏了用 rollback 恢复。",
+            name = "workspace_status",
+            title = "工作区状态",
+            description = "查看当前工作区的整体概况：文件数量与占用、顶层条目、任务清单、最近检查点、任务临时目录和长期记忆库状态。" +
+                "只读操作，开始任务前可用它了解现状；查具体记忆用 memory_search，任务记忆用 task_memory，" +
+                "对比检查点差异用 diff_file，回滚恢复用 checkpoint(action=restore)。",
             parameters = JSONObject()
                 .put("type", "object")
-                .put(
-                    "properties",
-                    JSONObject()
-                        .put(
-                            "action",
-                            JSONObject().put("type", "string")
-                                .put("enum", JSONArray().put("status").put("memory").put("rollback"))
-                                .put("description", "要执行的操作：status、memory、rollback"),
-                        )
-                        .put(
-                            "id",
-                            JSONObject().put("type", "string")
-                                .put("description", "可选，action=rollback 时的检查点编号，例如 cp-20261217-034501；省略则用最近一个检查点"),
-                        )
-                        .put(
-                            "query",
-                            JSONObject().put("type", "string")
-                                .put("description", "可选，action=memory 时的检索问题或关键词；不传则列出最近记忆"),
-                        )
-                        .put(
-                            "limit",
-                            JSONObject().put("type", "integer")
-                                .put("description", "可选，action=memory 时返回条数，默认 5，范围 1-20"),
-                        ),
-                )
-                .put("required", JSONArray().put("action")),
+                .put("properties", JSONObject()),
         ),
-        approvalCheck = { args -> args.optString("action").trim().lowercase() == "rollback" },
-        run = { args ->
-            host.workspaceTool(
-                action = args.optString("action").trim().lowercase(),
-                id = args.optString("id").trim(),
-                query = args.optString("query"),
-                limit = args.optInt("limit", 5),
-            )
-        },
+        run = { host.workspaceStatus() },
     )
 
     private fun diffFile(host: ToolHost) = AgentTool(
@@ -1457,8 +1473,9 @@ object AgentTools {
             description = "查看文件改了什么，返回标准统一 diff（--- 旧版本 / +++ 新版本 / @@ 行号区段）。" +
                 "path 指定工作区文件；传 checkpoint（省略则用最近检查点）对比该文件在检查点快照与当前内容的差异；" +
                 "传 other 对比工作区内另一个当前文件；other 和 checkpoint 只能选一个。" +
+                "path 省略或传 . 且指定 checkpoint 时，对比整个工作区在检查点快照与当前状态之间的差异。" +
                 "context 控制差异前后保留的上下文行数（默认 3，范围 0-10）；内容较长时用 offset 继续读取后面的行。" +
-                "只读操作，不会修改文件；对比整个工作区可用 checkpoint 的 diff。",
+                "只读操作，不会修改文件。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -1467,7 +1484,7 @@ object AgentTools {
                         .put(
                             "path",
                             JSONObject().put("type", "string")
-                                .put("description", "要比较的工作区文件，相对 /root，例如 src/Main.kt"),
+                                .put("description", "要比较的工作区文件，相对 /root，例如 src/Main.kt；省略或传 . 时配合 checkpoint 对比整个工作区"),
                         )
                         .put(
                             "other",
@@ -1495,7 +1512,6 @@ object AgentTools {
                                 .put("description", "可选，本次最多返回多少行差异，默认 120，范围 20-400"),
                         ),
                 )
-                .put("required", JSONArray().put("path")),
         ),
         run = { args ->
             host.diffFile(

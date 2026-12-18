@@ -25,8 +25,8 @@ class AgentPromptBuilderTest {
         workspacePath = "/root",
         toolNames = setOf(
             "list_tools", "shell", "read_file", "write_file", "todo", "job", "checkpoint",
-            "workspace", "memory", "ask_user", "context_compress",
-            "web_search", "web_fetch", "search_and_fetch",
+            "workspace_status", "memory_search", "memory_save", "memory_review", "task_memory", "scratch",
+            "ask_user", "context_compress", "web_search", "web_fetch", "diff_file",
         ),
         userInstructions = "回答尽量简洁，代码注释用中文。",
         workspaceInstructions = "项目目录是 /root/site，构建后启动 8080 端口。",

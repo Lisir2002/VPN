@@ -1265,7 +1265,7 @@ class AgentToolHost(
         return when (verb) {
             "store" -> {
                 val text = MemoryRanking.normalizeContent(content)
-                if (text.isEmpty()) return ToolOutcome("store 需要提供 content（要记住的内容）", true)
+                if (text.isEmpty()) return ToolOutcome("memory_save 需要提供 content（要记住的内容）", true)
                 if (text.length > 4000) return ToolOutcome("记忆内容过长（${text.length} 字），请压缩到 4000 字以内。", true)
                 val requested = MemoryScope.parseOrNull(scope) ?: MemoryScope.WORKSPACE
                 if (requested == MemoryScope.CONVERSATION && conversationId.isEmpty()) {
@@ -1304,7 +1304,7 @@ class AgentToolHost(
 
             "search" -> {
                 val text = query.trim()
-                if (text.isEmpty()) return ToolOutcome("search 需要提供 query（要检索的问题或关键词）", true)
+                if (text.isEmpty()) return ToolOutcome("memory_search(action=search) 需要提供 query（要检索的问题或关键词）", true)
                 val kindFilter = MemoryRanking.normalizeKindFilter(kind)
                 val vec = MemoryVector.literal(text)
                 val sqlText = MemorySql.search(vec, kindFilter, workspaceId, conversationId)
@@ -1366,7 +1366,7 @@ class AgentToolHost(
                 val sqlText = MemorySql.recent(workspaceId, conversationId, count)
                 val (code, rows) = exec(sqlText)
                 if (code != 0) return fail("记忆查询失败：", code, rows)
-                if (rows.isEmpty()) return ToolOutcome("记忆库还是空的，可以先调用 memory 的 store 保存内容。")
+                if (rows.isEmpty()) return ToolOutcome("记忆库还是空的，可以先调用 memory_save 保存内容。")
                 val nowSec = System.currentTimeMillis() / 1000L
                 val text = rows.map { line ->
                     val parts = line.split('\t', limit = 6)
@@ -1382,7 +1382,7 @@ class AgentToolHost(
             }
 
             "delete" -> {
-                if (id <= 0L) return ToolOutcome("delete 需要提供有效的记忆编号 id", true)
+                if (id <= 0L) return ToolOutcome("memory_review(action=delete) 需要提供有效的记忆编号 id", true)
                 val sqlText = MemorySql.delete(id, workspaceId, conversationId)
                 val (code, rows) = exec(sqlText)
                 if (code != 0) return fail("删除记忆失败：", code, rows)
@@ -1422,12 +1422,12 @@ class AgentToolHost(
                 }.joinToString("\n")
                 ToolOutcome(
                     "待审批的全局记忆提升（请让用户选择：批准写入全局 / 留在工作区 / 丢弃）：\n" +
-                        lines + "\n处理时调用 memory 的 approve、keep_local 或 reject，并带上对应 id。",
+                        lines + "\n处理时调用 memory_review 的 approve、keep_local 或 reject，并带上对应 id。",
                 )
             }
 
             "approve", "keep_local" -> {
-                if (id <= 0L) return ToolOutcome("$verb 需要提供待审批提升的编号 id", true)
+                if (id <= 0L) return ToolOutcome("memory_review(action=$verb) 需要提供待审批提升的编号 id", true)
                 val (readCode, readRows) = exec(MemorySql.promotionRow(id), 30_000L)
                 if (readCode != 0) return fail("读取待审批提升失败：", readCode, readRows)
                 val parts = readRows.lastOrNull()?.split('\t', limit = 6) ?: emptyList()
@@ -1461,7 +1461,7 @@ class AgentToolHost(
             }
 
             "reject" -> {
-                if (id <= 0L) return ToolOutcome("reject 需要提供待审批提升的编号 id", true)
+                if (id <= 0L) return ToolOutcome("memory_review(action=reject) 需要提供待审批提升的编号 id", true)
                 val (code, rows) = exec(MemorySql.updatePromotionStatus(id, "rejected"), 30_000L)
                 if (code != 0) return fail("丢弃待审批提升失败：", code, rows)
                 if (rows.isEmpty()) ToolOutcome("没有找到编号为 $id 的待审批提升，可能已经处理。", true)
@@ -1469,7 +1469,8 @@ class AgentToolHost(
             }
 
             else -> ToolOutcome(
-                "不支持的 action：$action，可用 store / search / recent / status / pending / approve / keep_local / reject / delete",
+                "不支持的 action：$action，可用 store / search / recent / status / pending / approve / keep_local / reject / delete；" +
+                    "请按用途分别使用 memory_search、memory_save 或 memory_review",
                 true,
             )
         }
@@ -1656,26 +1657,6 @@ class AgentToolHost(
             if (remaining > 0) append("（还有 ").append(remaining).append(" 字符，继续读取请传 offset=").append(end).append("）")
         }
         return ToolOutcome(header + "\n\n" + chunk)
-    }
-
-    override suspend fun searchAndFetch(
-        query: String,
-        engine: String,
-        limit: Int,
-        site: String,
-        fetchTop: Int,
-    ): ToolOutcome {
-        val top = fetchTop.coerceIn(1, 3)
-        val count = limit.coerceIn(1, 8)
-        val outcome = webSearch(
-            query = query,
-            engine = engine,
-            limit = count,
-            site = site,
-            fetchTop = top,
-        )
-        if (outcome.isError) return outcome
-        return ToolOutcome("搜索并读取正文：\n" + outcome.output)
     }
 
     override suspend fun jobTool(
@@ -1932,38 +1913,16 @@ class AgentToolHost(
                     ToolOutcome(
                         "已创建检查点：${created.id}\n大小：${formatByteSize(created.sizeBytes)}\n" +
                             "说明：${Checkpoints.sanitizeNote(note).ifBlank { "（无）" }}$warning\n" +
-                            "需要回滚时调用 checkpoint(action=restore, id=${created.id})。",
+                            "需要对比差异用 diff_file，回滚用 checkpoint(action=restore, id=${created.id})。",
                     )
                 }
             }
 
             "list" -> listCheckpoints()
 
-            "diff" -> {
-                val key = id.trim()
-                if (!Checkpoints.validId(key)) return ToolOutcome("检查点编号不合法：$key", true)
-                val result = linux.run(Checkpoints.diffCommand(key), 60_000L)
-                val output = result.output.trim()
-                if (result.exitCode != 0 || output.contains(Checkpoints.MISSING_MARKER) || output.contains(Checkpoints.BROKEN_MARKER)) {
-                    val reason = output.lineSequence()
-                        .filterNot { it == Checkpoints.MISSING_MARKER || it == Checkpoints.BROKEN_MARKER }
-                        .joinToString("\n").trim()
-                        .ifEmpty { "退出码 " + result.exitCode }
-                    return ToolOutcome("对比检查点失败：$reason", true)
-                }
-                val diffText = output.lines()
-                    .filterNot { it == Checkpoints.MISSING_MARKER || it == Checkpoints.BROKEN_MARKER }
-                    .joinToString("\n").trim()
-                if (diffText.isEmpty()) {
-                    ToolOutcome("当前工作目录与检查点 $key 完全一致。")
-                } else {
-                    ToolOutcome("检查点 $key 与当前工作目录的差异（快照 → 当前）：\n" + diffText.take(outputLimit))
-                }
-            }
-
             "restore" -> restoreCheckpoint(id)
 
-            else -> ToolOutcome("action 只能是 create、list、diff、restore。", true)
+            else -> ToolOutcome("action 只能是 create、list、restore；对比差异请用 diff_file。", true)
         }
     }
 
@@ -2104,12 +2063,25 @@ class AgentToolHost(
                     builder.append("目录结构：scripts/ 测试脚本、screenshots/ 临时截图、logs/ 临时日志、memory.md、memory.json\n")
                     builder.append("临时记忆：\n")
                     if (saved == null) {
-                        builder.append("尚未记录。多步骤任务可用 scratch(action=write_memory) 保存目标、已验证结论、下一步和产物。\n")
+                        builder.append("尚未记录。多步骤任务可用 task_memory(action=write) 保存目标、已验证结论、下一步和产物。\n")
                     } else {
                         builder.append(ScratchWorkspace.formatSummary(saved)).append('\n')
                     }
                     builder.append("清理当前任务临时目录用 scratch(action=clear)，需要用户审批；清理前先把要交付的文件复制到工作区正式目录。")
                     ToolOutcome(builder.toString().take(outputLimit))
+                }
+
+                "read_memory" -> {
+                    val saved = ScratchWorkspace.readMemory(workDir, taskId)
+                    if (saved == null) {
+                        ToolOutcome("临时记忆尚未记录。多步骤任务可用 task_memory(action=write, goal=...) 保存目标、已验证结论、下一步和产物。")
+                    } else {
+                        ToolOutcome(
+                            "临时记忆（memory.md / memory.json）：\n" +
+                                ScratchWorkspace.formatSummary(saved) +
+                                "\n临时目录：" + path,
+                        )
+                    }
                 }
 
                 "write_memory" -> {
@@ -2145,7 +2117,7 @@ class AgentToolHost(
                     }
                 }
 
-                else -> ToolOutcome("action 只能是 status、write_memory 或 clear。", true)
+                else -> ToolOutcome("action 只能是 status、read_memory、write_memory 或 clear。", true)
             }
         } catch (error: Throwable) {
             error.rethrowIfCancellation()
@@ -2153,35 +2125,7 @@ class AgentToolHost(
         }
     }
 
-    override suspend fun workspaceTool(action: String, id: String, query: String, limit: Int): ToolOutcome {
-        return when (action.trim().lowercase(Locale.ROOT)) {
-            "status" -> workspaceStatus()
-            "memory" -> {
-                val count = limit.coerceIn(1, 20)
-                val text = query.trim()
-                if (text.isEmpty()) {
-                    memoryTool("recent", "", "", -1L, count, "", 0.0)
-                } else {
-                    memoryTool("search", "", text, -1L, count, "", 0.0)
-                }
-            }
-            "rollback" -> {
-                val requested = id.trim()
-                val key = if (requested.isEmpty()) {
-                    latestCheckpoint()?.id
-                        ?: return ToolOutcome("还没有检查点，无法回滚。需要保护现场时先调用 checkpoint(action=create)。", true)
-                } else {
-                    if (!Checkpoints.validId(requested)) return ToolOutcome("检查点编号不合法：$requested", true)
-                    requested
-                }
-                val outcome = restoreCheckpoint(key)
-                if (outcome.isError) outcome else ToolOutcome("工作区已回滚：\n" + outcome.output)
-            }
-            else -> ToolOutcome("action 只能是 status、memory、rollback。", true)
-        }
-    }
-
-    private suspend fun workspaceStatus(): ToolOutcome {
+    override suspend fun workspaceStatus(): ToolOutcome {
         val statCmd = "cd /root || exit 2; " +
             "files=\$(find . -type f ! -path './.riolu-checkpoints/*' ! -path './.riolu/*' ! -path './.cache/*' 2>/dev/null | wc -l | tr -d ' '); " +
             "size=\$(du -sk . 2>/dev/null | cut -f1 | tr -d ' '); " +
@@ -2244,7 +2188,7 @@ class AgentToolHost(
 
         val memory = memoryTool("status", "", "", -1L, 5, "", 0.0)
         builder.append("长期记忆：").append(memory.output.trim().take(400)).append('\n')
-        builder.append("查看具体记忆用 workspace(action=memory, query=...)；回滚用 workspace(action=rollback)。")
+        builder.append("查看具体记忆用 memory_search(action=search, query=...)；对比差异用 diff_file，回滚用 checkpoint(action=restore)。")
         return ToolOutcome(builder.toString().take(outputLimit))
     }
 
@@ -2263,15 +2207,52 @@ class AgentToolHost(
         maxLines: Int,
     ): ToolOutcome {
         val cleaned = path.trim()
-        if (cleaned.isEmpty()) return ToolOutcome("path 不能为空。", true)
-        val newGuest = ContainerFiles.resolveWorkPath(cleaned)
-            ?: return ToolOutcome("路径不合法：$cleaned。请传工作区内的相对路径（相对 /root）。", true)
-        if (newGuest == ContainerFiles.HOME) return ToolOutcome("diff_file 只比较单个文件，不能比较整个 /root。", true)
         val otherRaw = other.trim()
         val checkpointRaw = checkpoint.trim()
         if (otherRaw.isNotEmpty() && checkpointRaw.isNotEmpty()) {
             return ToolOutcome("other 和 checkpoint 只能选一个。", true)
         }
+        val wholeWorkspace = cleaned.isEmpty() || cleaned == "." || cleaned == "./" ||
+            cleaned == "/" || cleaned == ContainerFiles.HOME
+        if (wholeWorkspace) {
+            if (otherRaw.isNotEmpty()) return ToolOutcome("对比整个工作区时不能传 other。", true)
+            val key = checkpointRaw.ifEmpty {
+                latestCheckpoint()?.id
+                    ?: return ToolOutcome("还没有检查点，无法对比工作区差异。需要保护现场时先调用 checkpoint(action=create)。", true)
+            }
+            if (!Checkpoints.validId(key)) return ToolOutcome("检查点编号不合法：$key", true)
+            val result = linux.run(Checkpoints.diffCommand(key), 60_000L)
+            val output = result.output.trim()
+            if (result.exitCode != 0 || output.contains(Checkpoints.MISSING_MARKER) || output.contains(Checkpoints.BROKEN_MARKER)) {
+                val reason = output.lineSequence()
+                    .filterNot { it == Checkpoints.MISSING_MARKER || it == Checkpoints.BROKEN_MARKER }
+                    .joinToString("\n").trim()
+                    .ifEmpty { "退出码 " + result.exitCode }
+                return ToolOutcome("对比检查点失败：$reason", true)
+            }
+            val diffText = output.lines()
+                .filterNot { it == Checkpoints.MISSING_MARKER || it == Checkpoints.BROKEN_MARKER }
+                .joinToString("\n").trim()
+            return if (diffText.isEmpty()) {
+                ToolOutcome("当前工作目录与检查点 $key 完全一致。")
+            } else {
+                ToolOutcome("检查点 $key 与当前工作目录的差异（快照 → 当前）：\n" + diffText.take(outputLimit))
+            }
+        }
+        return diffSingleFile(cleaned, otherRaw, checkpointRaw, context, offset, maxLines)
+    }
+
+    private suspend fun diffSingleFile(
+        cleaned: String,
+        otherRaw: String,
+        checkpointRaw: String,
+        context: Int,
+        offset: Int,
+        maxLines: Int,
+    ): ToolOutcome {
+        val newGuest = ContainerFiles.resolveWorkPath(cleaned)
+            ?: return ToolOutcome("路径不合法：$cleaned。请传工作区内的相对路径（相对 /root）。", true)
+        if (newGuest == ContainerFiles.HOME) return ToolOutcome("diff_file 只比较单个文件，不能比较整个 /root。", true)
         val ctx = context.coerceIn(0, 10)
         val start = offset.coerceAtLeast(0)
         val max = maxLines.coerceIn(20, 400)

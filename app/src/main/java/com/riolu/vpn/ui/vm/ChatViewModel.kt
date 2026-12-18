@@ -1311,6 +1311,48 @@ class ChatViewModel(
                     else -> "后台任务"
                 }
             }
+            "memory_search" -> {
+                val action = args.optString("action").trim()
+                val query = args.optString("query").trim()
+                return when (action) {
+                    "search", "" -> "检索长期记忆" + if (query.isNotEmpty()) " · " + query.take(40) else ""
+                    "recent" -> "查看最近记忆"
+                    "status" -> "查看记忆库状态"
+                    else -> "检索长期记忆"
+                }
+            }
+            "memory_save" -> {
+                val scope = args.optString("scope").trim()
+                val content = args.optString("content").trim()
+                val label = when (scope) {
+                    "global" -> "保存全局记忆"
+                    "conversation" -> "保存对话记忆"
+                    else -> "保存工作区记忆"
+                }
+                return label + if (content.isNotEmpty()) " · " + content.take(36) else ""
+            }
+            "memory_review" -> {
+                val action = args.optString("action").trim()
+                val id = args.optString("id").trim()
+                return when (action) {
+                    "pending" -> "查看待审批全局记忆"
+                    "approve" -> "批准写入全局记忆" + if (id.isNotEmpty()) " · #$id" else ""
+                    "keep_local" -> "全局记忆留在工作区" + if (id.isNotEmpty()) " · #$id" else ""
+                    "reject" -> "丢弃待审批记忆" + if (id.isNotEmpty()) " · #$id" else ""
+                    "delete" -> "删除记忆" + if (id.isNotEmpty()) " · #$id" else ""
+                    else -> "整理记忆"
+                }
+            }
+            "task_memory" -> {
+                val action = args.optString("action").trim()
+                val goal = args.optString("goal").trim()
+                return if (action == "write") {
+                    "更新任务临时记忆" + if (goal.isNotEmpty()) " · " + goal.take(36) else ""
+                } else {
+                    "读取任务临时记忆"
+                }
+            }
+            "workspace_status" -> return "检查工作区状态"
             "checkpoint" -> {
                 val action = args.optString("action").trim()
                 val id = args.optString("id").trim()
@@ -1318,7 +1360,6 @@ class ChatViewModel(
                 return when (action) {
                     "create" -> "创建工作区检查点" + if (note.isNotEmpty()) " · $note" else ""
                     "list" -> "列出工作区检查点"
-                    "diff" -> "对比检查点" + if (id.isNotEmpty()) " · $id" else ""
                     "restore" -> "恢复检查点" + if (id.isNotEmpty()) " · $id" else ""
                     else -> "工作区检查点"
                 }
@@ -1330,17 +1371,6 @@ class ChatViewModel(
                     "更新任务清单" + if (explanation.isNotEmpty()) " · $explanation" else ""
                 } else {
                     "读取任务清单"
-                }
-            }
-            "workspace" -> {
-                val action = args.optString("action").trim()
-                val id = args.optString("id").trim()
-                val query = args.optString("query").trim()
-                return when (action) {
-                    "status" -> "检查工作区状态与记忆"
-                    "memory" -> "查看长期记忆" + if (query.isNotEmpty()) " · $query" else ""
-                    "rollback" -> "回滚工作区" + if (id.isNotEmpty()) " · $id" else " · 最近检查点"
-                    else -> "工作区"
                 }
             }
             "extract_data" -> {
@@ -1356,10 +1386,8 @@ class ChatViewModel(
             }
             "scratch" -> {
                 val action = args.optString("action").trim()
-                val goal = args.optString("goal").trim()
                 return when (action) {
-                    "status" -> "查看临时目录与临时记忆"
-                    "write_memory" -> "更新临时记忆" + if (goal.isNotEmpty()) " · " + goal.take(36) else ""
+                    "status" -> "查看临时目录"
                     "clear" -> "清理当前任务临时目录"
                     else -> "临时目录"
                 }

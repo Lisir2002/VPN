@@ -21,9 +21,28 @@ class CodeModeTest {
         assertEquals(CodeModeTools.VISIBLE_NAMES, visible.map { it.spec.name }.toSet())
         assertEquals(setOf("code_search", "code_describe", "code_execute"), visible.map { it.spec.name }.toSet())
         val capabilities = registry.names.toSet()
-        assertTrue(capabilities.containsAll(listOf("shell", "read_file", "write_file", "web_search", "scratch", "ask_user", "context_compress")))
+        assertTrue(
+            capabilities.containsAll(
+                listOf(
+                    "shell", "read_file", "write_file", "web_search", "scratch", "ask_user", "context_compress",
+                    "memory_search", "memory_save", "memory_review", "task_memory", "workspace_status",
+                ),
+            ),
+        )
         assertTrue(capabilities.any { it == "extract_data" })
         assertEquals(capabilities, CodeModeRegistry.METADATA.keys)
+        // 已拆分或收口的旧工具不再暴露
+        listOf("memory", "workspace", "search_and_fetch").forEach { oldName ->
+            assertNull("旧工具 $oldName 不应再注册", registry.tool(oldName))
+        }
+        assertFalse(registry.tool("memory_review")!!.spec.parameters.getJSONObject("properties")
+            .getJSONObject("action").getJSONArray("enum").let { arr ->
+                (0 until arr.length()).any { arr.optString(it) == "search" || arr.optString(it) == "store" }
+            })
+        assertFalse(registry.tool("checkpoint")!!.spec.parameters.getJSONObject("properties")
+            .getJSONObject("action").getJSONArray("enum").let { arr ->
+                (0 until arr.length()).any { arr.optString(it) == "diff" }
+            })
         assertTrue(visible.none { it.spec.name in capabilities })
         assertEquals(capabilities.size, registry.tools.size)
     }
@@ -35,14 +54,14 @@ class CodeModeTest {
         assertTrue(web.any { it.meta.name == "web_search" })
         assertTrue(registry.search("写文件").any { it.meta.name == "write_file" })
         assertTrue(registry.search("shell").first().meta.name == "shell")
-        assertTrue(registry.search("临时记忆").any { it.meta.name == "scratch" })
+        assertTrue(registry.search("临时记忆").any { it.meta.name == "task_memory" })
         assertTrue(registry.search("全部", group = "文件").all { it.meta.group == "文件" })
 
         val tools = CodeModeTools.registry(registry)
         val search = tools.first { it.spec.name == CodeModeTools.SEARCH }
         val found = runBlocking { search.run(JSONObject().put("query", "临时记忆")) }
         assertFalse(found.isError)
-        assertTrue(found.output.contains("scratch"))
+        assertTrue(found.output.contains("task_memory"))
         assertFalse(found.output.contains("\"parameters\""))
         val listed = runBlocking { search.run(JSONObject().put("query", "")) }
         assertFalse(listed.isError)
@@ -292,46 +311,24 @@ class CodeModeTest {
         assertFalse(CodeModePolicy.needsApproval(registry.tool("read_file")!!, JSONObject().put("path", "a"), emptySet()))
         assertTrue(CodeModePolicy.needsApproval(registry.tool("scratch")!!, JSONObject().put("action", "clear"), emptySet()))
         assertFalse(CodeModePolicy.needsApproval(registry.tool("scratch")!!, JSONObject().put("action", "status"), emptySet()))
-        assertTrue(CodeModePolicy.needsApproval(registry.tool("workspace")!!, JSONObject().put("action", "rollback"), emptySet()))
-        assertFalse(CodeModePolicy.needsApproval(registry.tool("workspace")!!, JSONObject().put("action", "memory"), emptySet()))
-        assertTrue(CodeModePolicy.needsApproval(registry.tool("memory")!!, JSONObject().put("action", "delete"), emptySet()))
-        assertFalse(CodeModePolicy.needsApproval(registry.tool("memory")!!, JSONObject().put("action", "search"), emptySet()))
-        // 工作区级与对话级写入免审批，全局写入与待审批提升处理必须审批
-        assertFalse(
-            CodeModePolicy.needsApproval(
-                registry.tool("memory")!!,
-                JSONObject().put("action", "store").put("scope", "workspace"),
-                emptySet(),
-            ),
-        )
-        assertFalse(
-            CodeModePolicy.needsApproval(
-                registry.tool("memory")!!,
-                JSONObject().put("action", "store").put("scope", "conversation"),
-                emptySet(),
-            ),
-        )
-        assertTrue(
-            CodeModePolicy.needsApproval(
-                registry.tool("memory")!!,
-                JSONObject().put("action", "store").put("scope", "global"),
-                emptySet(),
-            ),
-        )
-        assertTrue(
-            CodeModePolicy.needsApproval(
-                registry.tool("memory")!!,
-                JSONObject().put("action", "approve").put("id", 1),
-                emptySet(),
-            ),
-        )
-        assertFalse(
-            CodeModePolicy.needsApproval(
-                registry.tool("memory")!!,
-                JSONObject().put("action", "keep_local").put("id", 1),
-                emptySet(),
-            ),
-        )
+        assertFalse(CodeModePolicy.needsApproval(registry.tool("workspace_status")!!, JSONObject(), emptySet()))
+        assertFalse(CodeModePolicy.needsApproval(registry.tool("task_memory")!!, JSONObject().put("action", "write"), emptySet()))
+        // 记忆检索与保存分开：检索只读免审批，写入工作区与对话免审批、写入全局必须审批
+        assertFalse(CodeModePolicy.needsApproval(registry.tool("memory_search")!!, JSONObject().put("action", "search"), emptySet()))
+        assertFalse(CodeModePolicy.needsApproval(registry.tool("memory_save")!!, JSONObject().put("content", "x").put("scope", "workspace"), emptySet()))
+        assertFalse(CodeModePolicy.needsApproval(registry.tool("memory_save")!!, JSONObject().put("content", "x").put("scope", "conversation"), emptySet()))
+        assertTrue(CodeModePolicy.needsApproval(registry.tool("memory_save")!!, JSONObject().put("content", "x").put("scope", "global"), emptySet()))
+        // 待审批提升与删除：批准写入全局和删除需要审批，查看与留回工作区免审批
+        assertTrue(CodeModePolicy.needsApproval(registry.tool("memory_review")!!, JSONObject().put("action", "delete").put("id", 1), emptySet()))
+        assertTrue(CodeModePolicy.needsApproval(registry.tool("memory_review")!!, JSONObject().put("action", "approve").put("id", 1), emptySet()))
+        assertFalse(CodeModePolicy.needsApproval(registry.tool("memory_review")!!, JSONObject().put("action", "pending"), emptySet()))
+        assertFalse(CodeModePolicy.needsApproval(registry.tool("memory_review")!!, JSONObject().put("action", "keep_local").put("id", 1), emptySet()))
+        // 副作用分类按新工具粒度判定，只读检索不再算改状态
+        assertFalse(CodeModePolicy.isStateChange("memory_search"))
+        assertTrue(CodeModePolicy.isStateChange("memory_save"))
+        assertTrue(CodeModePolicy.isStateChange("memory_review"))
+        assertFalse(CodeModePolicy.isStateChange("workspace_status"))
+        assertTrue(CodeModePolicy.isStateChange("task_memory"))
 
         var approvals = 0
         val executed = mutableListOf<String>()
@@ -381,6 +378,40 @@ class CodeModeTest {
         tracker: CodeProgressTracker = CodeProgressTracker(),
         ledger: CodeStageLedger? = null,
     ): CodeExecutionResult = sandbox.execute(code, registry, tracker, ledger, invoke)
+
+    @Test
+    fun 拆分后的工具按职责转发到对应宿主操作() = runBlocking {
+        val calls = mutableListOf<String>()
+        val host = Proxy.newProxyInstance(
+            ToolHost::class.java.classLoader,
+            arrayOf(ToolHost::class.java),
+        ) { proxy, method, args ->
+            when (method.name) {
+                "toString" -> "RecordingHost"
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> false
+                else -> {
+                    calls += method.name + ":" + (args?.firstOrNull()?.toString() ?: "")
+                    ToolOutcome("ok")
+                }
+            }
+        } as ToolHost
+        val tools = CodeModeRegistry(AgentTools.registry(host))
+        tools.tool("memory_search")!!.run(JSONObject().put("action", "search").put("query", "偏好"))
+        tools.tool("memory_save")!!.run(JSONObject().put("content", "记住偏好").put("scope", "workspace"))
+        tools.tool("memory_review")!!.run(JSONObject().put("action", "pending"))
+        tools.tool("task_memory")!!.run(JSONObject().put("action", "write").put("goal", "完成审计"))
+        tools.tool("task_memory")!!.run(JSONObject().put("action", "read"))
+        tools.tool("scratch")!!.run(JSONObject().put("action", "status"))
+        tools.tool("workspace_status")!!.run(JSONObject())
+        assertTrue(calls.contains("memoryTool:search"))
+        assertTrue(calls.contains("memoryTool:store"))
+        assertTrue(calls.contains("memoryTool:pending"))
+        assertTrue(calls.contains("scratchTool:write_memory"))
+        assertTrue(calls.contains("scratchTool:read_memory"))
+        assertTrue(calls.contains("scratchTool:status"))
+        assertTrue(calls.any { it.startsWith("workspaceStatus:") })
+    }
 
     private fun fakeHost(): ToolHost = Proxy.newProxyInstance(
         ToolHost::class.java.classLoader,
