@@ -1,6 +1,10 @@
 package com.riolu.vpn.ui.screens
 
+import android.net.Uri
 import android.os.SystemClock
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
@@ -36,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -51,12 +56,14 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.riolu.vpn.core.agent.AttachmentRecord
 import com.riolu.vpn.core.model.AgentConversation
 import com.riolu.vpn.core.model.ChatBlock
 import com.riolu.vpn.core.model.ChatMessage
@@ -86,6 +93,7 @@ import com.riolu.vpn.ui.vm.ChatViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * 聊天页：风格 D 的 Agent 时间线。
@@ -107,6 +115,15 @@ fun ChatScreen(
         factory = ChatViewModel.factory(repo, conversation.id),
     )
     val state by vm.uiState.collectAsState()
+    val incoming by repo.lastIncomingAttachment.collectAsState()
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        scope.launch {
+            repo.ingestAttachment(uri, queryDisplayName(context, uri), "")
+        }
+    }
     val providers by repo.aiProviders.collectAsState()
     val active = remember(providers) { activeAiChat(providers) }
     val isDemo = conversation.builtIn || repo.isBuiltInConversation(conversation.id)
@@ -325,11 +342,15 @@ fun ChatScreen(
                         .padding(bottom = 2.dp),
                 )
             }
+            incoming?.let { record ->
+                AttachmentChip(record = record, onDismiss = { repo.dismissIncomingAttachment() })
+            }
             ChatComposer(
                 value = input,
                 onValueChange = { input = it },
                 onSend = { submit() },
                 onStop = { vm.stop() },
+                onAttach = { picker.launch("*/*") },
                 generating = state.generating,
                 canSend = active != null,
                 onFocus = { followTail = true },
@@ -467,6 +488,7 @@ private fun ChatComposer(
     onValueChange: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
+    onAttach: () -> Unit,
     generating: Boolean,
     canSend: Boolean,
     modifier: Modifier = Modifier,
@@ -485,6 +507,22 @@ private fun ChatComposer(
             .padding(horizontal = ScreenPadding, vertical = 10.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RioluShape.pill)
+                .background(t.bgFill)
+                .clickable { onAttach() },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = RioluIcons.upload,
+                contentDescription = "添加附件",
+                tint = t.textSecondary,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -541,6 +579,78 @@ private fun ChatComposer(
             )
         }
     }
+}
+
+/** 输入栏上方的最近附件提示：展示文件名、类型与处理状态，关闭只隐藏提示不删收件箱文件 */
+@Composable
+private fun AttachmentChip(record: AttachmentRecord, onDismiss: () -> Unit) {
+    val t = LocalTokens.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = ScreenPadding, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RioluShape.pill)
+                .background(t.bgFill)
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = RioluIcons.upload,
+                contentDescription = null,
+                tint = t.textSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = record.originalName + " · " + attachmentStatusLabel(record.status),
+                style = RioluType.captionLarge,
+                color = t.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(RioluShape.pill)
+                .clickable { onDismiss() },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = RioluIcons.close,
+                contentDescription = "移除提示",
+                tint = t.textTertiary,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+private fun attachmentStatusLabel(status: String): String = when (status) {
+    "receiving" -> "接收中"
+    "saved" -> "已落盘"
+    "identified" -> "识别完成"
+    "preprocessing" -> "预处理中"
+    "understandable" -> "可理解"
+    "partial" -> "部分可理解"
+    "failed" -> "失败"
+    "cancelled" -> "已取消"
+    else -> status
+}
+
+private fun queryDisplayName(context: android.content.Context, uri: Uri): String {
+    return runCatching {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
+        }
+    }.getOrNull() ?: "分享文件"
 }
 
 private val ChatHelp = HelpContent(

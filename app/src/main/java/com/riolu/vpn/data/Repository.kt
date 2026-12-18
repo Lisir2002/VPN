@@ -1,7 +1,9 @@
 package com.riolu.vpn.data
 
+import android.net.Uri
 import com.riolu.vpn.core.agent.AgentTool
 import com.riolu.vpn.core.agent.AgentTools
+import com.riolu.vpn.core.agent.AttachmentRecord
 import com.riolu.vpn.core.agent.CodeModeRegistry
 import com.riolu.vpn.core.agent.CodeModeTools
 import com.riolu.vpn.core.agent.MemoryAudit
@@ -144,6 +146,21 @@ class Repository(
 
     /** 工具宿主：工具调用与后台记忆审计共用同一个实例，数据库访问统一串行 */
     private val toolHost = AgentToolHost(linuxEnv, appContext)
+
+    /** 最近一次外部分享进入收件箱的附件，供聊天界面观察并展示附件卡片 */
+    val lastIncomingAttachment = MutableStateFlow<AttachmentRecord?>(null)
+
+    /** 把外部分享或选择器给出的文件 Uri 接收进当前会话私有收件箱 */
+    suspend fun ingestAttachment(uri: Uri, originalName: String, messageId: String): AttachmentRecord? {
+        val record = toolHost.ingestAttachment(uri, originalName, messageId)
+        if (record != null) lastIncomingAttachment.value = record
+        return record
+    }
+
+    /** 关闭输入栏上方的最近附件提示，不删除收件箱内已落盘的文件 */
+    fun dismissIncomingAttachment() {
+        lastIncomingAttachment.value = null
+    }
 
     /** 内部全部能力工具：仅供 Code Mode 沙箱 Broker 与提示词能力判断使用，不直接暴露给模型 */
     val capabilityTools: List<AgentTool> = AgentTools.registry(toolHost)

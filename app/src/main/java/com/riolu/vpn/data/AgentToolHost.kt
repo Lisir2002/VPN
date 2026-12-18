@@ -2,6 +2,7 @@ package com.riolu.vpn.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -31,6 +32,11 @@ import com.riolu.vpn.core.agent.SearchProviderConfig
 import com.riolu.vpn.core.agent.StructuredDataInspector
 import com.riolu.vpn.core.agent.ScratchMemory
 import com.riolu.vpn.core.agent.ScratchWorkspace
+import com.riolu.vpn.core.agent.AttachmentExtractor
+import com.riolu.vpn.core.agent.AttachmentInbox
+import com.riolu.vpn.core.agent.AttachmentRecord
+import com.riolu.vpn.core.agent.AttachmentStatus
+import com.riolu.vpn.core.agent.AttachmentType
 import com.riolu.vpn.core.agent.MemoryRecord
 import com.riolu.vpn.core.agent.MemorySchemaReport
 import com.riolu.vpn.core.agent.MemoryVector
@@ -1529,6 +1535,144 @@ class AgentToolHost(
             return ToolOutcome("查询成功，但没有读取到记忆表的列定义；请确认记忆库已完成初始化。", true)
         }
         return ToolOutcome(MemorySchemaReport.format(columns, indexes, extensions, vectors))
+    }
+
+    private fun inbox() = AttachmentInbox(File(appContext.filesDir, "attachments"))
+
+    private fun statusLabel(status: String): String = when (status) {
+        AttachmentStatus.RECEIVING -> "接收中"
+        AttachmentStatus.SAVED -> "已落盘"
+        AttachmentStatus.IDENTIFIED -> "识别完成"
+        AttachmentStatus.PREPROCESSING -> "预处理中"
+        AttachmentStatus.UNDERSTANDABLE -> "可理解"
+        AttachmentStatus.PARTIAL -> "部分可理解"
+        AttachmentStatus.FAILED -> "失败"
+        AttachmentStatus.CANCELLED -> "已取消"
+        else -> status
+    }
+
+    override suspend fun attachmentList(): ToolOutcome {
+        val records = inbox().list(currentTaskId())
+        if (records.isEmpty()) return ToolOutcome("当前会话收件箱还没有附件。")
+        val lines = records.map { record ->
+            val tags = if (record.tags.isEmpty()) "" else "（标签：${record.tags.joinToString("/")}）"
+            val product = if (record.products.isEmpty()) "" else "；产物：${record.products.keys.joinToString(", ")}"
+            "- [${record.id}] ${record.originalName} · ${record.mainType}${tags} · ${formatBytes(record.size)} · ${statusLabel(record.status)}${product}"
+        }
+        return ToolOutcome("当前会话附件共 ${records.size} 个：\n" + lines.joinToString("\n"))
+    }
+
+    override suspend fun attachmentInspect(id: String): ToolOutcome {
+        val record = inbox().get(currentTaskId(), id)
+            ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
+        val metaLines = record.meta.keys().asSequence().mapNotNull { key ->
+            val value = record.meta.optString(key)
+            if (value.isBlank()) null else "- $key: $value"
+        }.toList()
+        val productLines = record.products.map { (kind, path) -> "- $kind: $path" }
+        val lines = listOf(
+            "编号：${record.id}",
+            "原始名：${record.originalName}",
+            "存储名：${record.storageName}",
+            "MIME：${record.mime}",
+            "主类型：${record.mainType}",
+            "标签：${record.tags.joinToString("/").ifBlank { "无" }}",
+            "大小：${formatBytes(record.size)}",
+            "SHA-256：${record.sha256.ifBlank { "未计算" }}",
+            "状态：${statusLabel(record.status)}",
+            "关联消息：${record.messageId.ifBlank { "无" }}",
+        ) + metaLines + productLines + listOf(
+            "说明：" + AttachmentExtractor.capabilityNote(record),
+        )
+        val full = if (record.error.isNotBlank()) lines + "错误：${record.error}" else lines
+        return ToolOutcome(full.joinToString("\n"))
+    }
+
+    override suspend fun attachmentExtract(id: String): ToolOutcome {
+        val conv = currentTaskId()
+        val box = inbox()
+        val record = box.get(conv, id)
+            ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
+        if (record.status == AttachmentStatus.FAILED) {
+            return ToolOutcome("附件已处于失败状态：${record.error.ifBlank { "原因未记录" }}。", true)
+        }
+        val root = box.inboxRoot(conv)
+        val products = record.products.toMutableMap()
+        val meta = JSONObject(record.meta.toString())
+
+        AttachmentExtractor.textCopy(record, root)?.let { copy ->
+            products["text_copy"] = copy
+            meta.put("language", AttachmentExtractor.languageOf(record.originalName))
+        }
+        val imageMeta = AttachmentExtractor.imageMeta(record, root)
+        imageMeta.keys().asSequence().forEach { key ->
+            meta.put(key, imageMeta.optInt(key))
+        }
+        AttachmentExtractor.archiveListing(record, root).let { (listing, count) ->
+            if (listing != null) {
+                products["archive_listing"] = listing
+                meta.put("entry_count", count)
+            }
+        }
+
+        val understood = record.mainType in listOf(AttachmentType.IMAGE, AttachmentType.TEXT, AttachmentType.ARCHIVE)
+        val updated = record.copy(
+            status = if (understood) AttachmentStatus.UNDERSTANDABLE else AttachmentStatus.PARTIAL,
+            products = products,
+            meta = meta,
+            updatedAt = System.currentTimeMillis(),
+        )
+        box.upsert(conv, updated)
+
+        val productLines = products.map { (kind, path) -> "- $kind: $path" }
+        val summary = if (productLines.isEmpty()) "当前版本没有可生成的模型友好产物。" else "已生成产物：\n" + productLines.joinToString("\n")
+        return ToolOutcome("附件 ${record.originalName}（${statusLabel(updated.status)}）\n$summary\n说明：" + AttachmentExtractor.capabilityNote(updated))
+    }
+
+    override suspend fun attachmentImport(id: String, targetPath: String): ToolOutcome {
+        val conv = currentTaskId()
+        val box = inbox()
+        val record = box.get(conv, id)
+            ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
+        val source = box.sourceFile(conv, record)
+        if (!source.isFile) return ToolOutcome("附件原件已不存在，无法导入：${record.originalName}", true)
+
+        val workDir = linux.workDir(currentWorkspaceId())
+        val guest = ContainerFiles.resolveWorkPath(targetPath.ifBlank { record.originalName })
+            ?: return ToolOutcome("目标路径不合法：只能导入到容器工作目录 /root 下。", true)
+        if (guest == ContainerFiles.HOME) return ToolOutcome("导入目标不能是工作区根目录本身，请指定具体文件路径。", true)
+
+        val relative = guest.removePrefix("/root").trimStart('/')
+        val localTarget = runCatching { File(workDir, relative).canonicalFile }.getOrNull()
+            ?: return ToolOutcome("目标路径不合法：$relative", true)
+        val rootPath = workDir.canonicalFile.toPath()
+        if (localTarget.toPath() != rootPath && !localTarget.toPath().startsWith(rootPath)) {
+            return ToolOutcome("目标路径超出当前工作区范围：$relative", true)
+        }
+
+        val overwrite = localTarget.exists()
+        localTarget.parentFile?.mkdirs()
+        runCatching { source.copyTo(localTarget, overwrite = true) }
+            .onFailure { return ToolOutcome("导入工作区失败：" + (it.message ?: "写入出错"), true) }
+
+        val updated = record.copy(
+            products = record.products + ("workspace_import" to guest),
+            status = AttachmentStatus.UNDERSTANDABLE,
+            updatedAt = System.currentTimeMillis(),
+        )
+        box.upsert(conv, updated)
+        val action = if (overwrite) "覆盖" else "导入"
+        return ToolOutcome("已${action}到工作区：" + displayWorkPath(guest) + "（" + formatBytes(source.length()) + "）。普通提取产物保留在附件缓存，未写入长期记忆。")
+    }
+
+    /** 接收外部分享或系统选择器给出的文件 Uri，落盘到当前会话收件箱，供 ViewModel 调用 */
+    suspend fun ingestAttachment(uri: Uri, originalName: String, messageId: String): AttachmentRecord? {
+        val conv = currentTaskId()
+        val workspace = currentWorkspaceId()
+        val mime = runCatching { appContext.contentResolver.getType(uri) }.getOrNull().orEmpty()
+        val stream = runCatching { appContext.contentResolver.openInputStream(uri) }.getOrNull()
+            ?: return null
+        return inbox().ingest(conv, messageId, originalName, mime, stream, workspace)
     }
 
     override suspend fun memoryStoreBatch(drafts: List<MemoryDraft>): ToolOutcome {

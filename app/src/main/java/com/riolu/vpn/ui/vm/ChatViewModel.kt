@@ -1344,6 +1344,20 @@ class ChatViewModel(
                 }
             }
             "memory_schema" -> "查看记忆库表结构"
+            "attachment_list" -> "列出会话附件"
+            "attachment_inspect" -> {
+                val id = args.optString("id").trim()
+                return "查看附件详情" + if (id.isNotEmpty()) " · #$id" else ""
+            }
+            "attachment_extract" -> {
+                val id = args.optString("id").trim()
+                return "提取附件产物" + if (id.isNotEmpty()) " · #$id" else ""
+            }
+            "attachment_import" -> {
+                val id = args.optString("id").trim()
+                val target = args.optString("target").trim()
+                return "导入附件到工作区" + if (id.isNotEmpty()) " · #$id" else "" + if (target.isNotEmpty()) " · " + target.take(30) else ""
+            }
             "task_memory" -> {
                 val action = args.optString("action").trim()
                 val goal = args.optString("goal").trim()

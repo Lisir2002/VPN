@@ -128,6 +128,18 @@ interface ToolHost {
     /** 只读查询记忆库系统目录：表结构、字段、索引、向量维度与扩展版本，不接受任意 SQL */
     suspend fun memorySchemaTool(): ToolOutcome
 
+    /** 列出当前会话收件箱内的附件及其处理状态 */
+    suspend fun attachmentList(): ToolOutcome
+
+    /** 查看单个附件的元信息、产物路径与能力说明 */
+    suspend fun attachmentInspect(id: String): ToolOutcome
+
+    /** 为单个附件生成模型友好的产物（文本副本、图像尺寸、压缩包清单等） */
+    suspend fun attachmentExtract(id: String): ToolOutcome
+
+    /** 把收件箱附件复制导入到当前工作区；覆盖与可执行内容需用户确认 */
+    suspend fun attachmentImport(id: String, targetPath: String): ToolOutcome
+
     /** 用内置搜索引擎检索网页，支持域名限制与可选正文摘录 */
     suspend fun webSearch(
         query: String,
@@ -217,6 +229,10 @@ object AgentTools {
         memorySave(host),
         memoryReview(host),
         memorySchema(host),
+        attachmentList(host),
+        attachmentInspect(host),
+        attachmentExtract(host),
+        attachmentImport(host),
         webSearch(host),
         webFetch(host),
         job(host),
@@ -1097,6 +1113,111 @@ object AgentTools {
                 .put("properties", JSONObject()),
         ),
         run = { host.memorySchemaTool() },
+    )
+
+    private fun attachmentList(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "attachment_list",
+            title = "列出会话附件",
+            description = "列出当前会话收件箱内的附件：原始名、主类型、标签、大小、处理状态与已生成产物。" +
+                "只读查看，不把附件写入工作区；具体内容查看用 attachment_inspect，提取产物用 attachment_extract。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put("properties", JSONObject()),
+        ),
+        run = { host.attachmentList() },
+    )
+
+    private fun attachmentInspect(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "attachment_inspect",
+            title = "查看附件详情",
+            description = "按编号查看单个附件的元信息：MIME、判定类型、标签、大小、SHA-256、尺寸/时长等基础信息、产物路径与当前版本可提供的能力说明。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "收件箱附件编号，来自 attachment_list 返回结果"),
+                        ),
+                )
+                .put("required", JSONArray().put("id")),
+        ),
+        run = { args ->
+            val id = args.optString("id").trim()
+            if (id.isEmpty()) {
+                ToolOutcome("attachment_inspect 需要提供附件编号 id。", true)
+            } else {
+                host.attachmentInspect(id)
+            }
+        },
+    )
+
+    private fun attachmentExtract(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "attachment_extract",
+            title = "提取附件产物",
+            description = "为单个附件生成模型友好的产物：文本/代码生成 UTF-8 可读副本并标注语言，图像读取尺寸并保留原件路径，" +
+                "压缩包列出安全条目清单；暂不支持的解析只说明原因，不伪装已提取。产物留在附件缓存，不写入工作区。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "收件箱附件编号，来自 attachment_list 返回结果"),
+                        ),
+                )
+                .put("required", JSONArray().put("id")),
+        ),
+        run = { args ->
+            val id = args.optString("id").trim()
+            if (id.isEmpty()) {
+                ToolOutcome("attachment_extract 需要提供附件编号 id。", true)
+            } else {
+                host.attachmentExtract(id)
+            }
+        },
+    )
+
+    private fun attachmentImport(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "attachment_import",
+            title = "导入附件到工作区",
+            description = "把收件箱里的附件复制到当前工作区，可指定工作区相对路径；同名覆盖、解压可执行内容与安装应用都需要用户确认。" +
+                "普通读取与提取产物不写入长期记忆。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "收件箱附件编号，来自 attachment_list 返回结果"),
+                        )
+                        .put(
+                            "target",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，工作区内目标相对路径；留空时按原始名放到工作区根目录"),
+                        ),
+                )
+                .put("required", JSONArray().put("id")),
+        ),
+        approvalCheck = { true },
+        run = { args ->
+            val id = args.optString("id").trim()
+            if (id.isEmpty()) {
+                ToolOutcome("attachment_import 需要提供附件编号 id。", true)
+            } else {
+                host.attachmentImport(id, args.optString("target").trim())
+            }
+        },
     )
 
     private fun webSearch(host: ToolHost) = AgentTool(
