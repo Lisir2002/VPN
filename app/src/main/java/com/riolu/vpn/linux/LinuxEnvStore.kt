@@ -390,7 +390,6 @@ class LinuxEnvStore(private val context: Context) {
     suspend fun install(): Boolean = withContext(Dispatchers.IO) {
         if (isInstalled()) {
             runCatching { prepareDirs() }
-            _state.value = LinuxEnvState.Ready
             return@withContext true
         }
         val manifest = manifest()
@@ -791,7 +790,6 @@ class LinuxEnvStore(private val context: Context) {
             stagingDir.deleteRecursively()
             throw ExtractionError("无法写入环境标记")
         }
-        _state.value = LinuxEnvState.Ready
         true
     }
 

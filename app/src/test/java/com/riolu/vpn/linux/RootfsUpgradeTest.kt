@@ -134,6 +134,9 @@ class RootfsUpgradeTest {
             assertFalse(ContainerProvision.isProvisioned(rootfs, "1.0.1"))
             rootfs.write("var/lib/riolu/.provisioned", "3\n")
             assertFalse(ContainerProvision.isProvisioned(rootfs, "1.0.0"))
+            val status = ContainerProvision.provisionStatus(rootfs, "1.0.0")
+            assertTrue(status.contains("schema=3"))
+            assertTrue(status.contains("环境记录=1.0.0"))
         } finally {
             base.deleteRecursively()
         }

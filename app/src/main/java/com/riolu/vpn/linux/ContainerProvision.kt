@@ -50,6 +50,12 @@ internal object ContainerProvision {
             runtimeVersion.isNotBlank() &&
             runtimeMarker(rootfsDir) == runtimeVersion
 
+    /** 诊断用：把记忆库标记的当前状态拼成一行，便于定位未就绪原因 */
+    fun provisionStatus(rootfsDir: File, runtimeVersion: String): String =
+        "schema=" + markerSchema(rootfsDir) + "（目标 " + SCHEMA_VERSION + "）" +
+            "，环境记录=" + runtimeMarker(rootfsDir).ifBlank { "无" } +
+            "，目标环境=" + runtimeVersion.ifBlank { "无" }
+
     /**
      * 检查 rootfs 里是否已经带有 PostgreSQL 与 pgvector 运行文件。
      *

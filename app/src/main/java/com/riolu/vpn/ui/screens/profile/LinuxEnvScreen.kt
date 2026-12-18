@@ -67,10 +67,14 @@ internal fun LinuxEnvScreen(
     val pgvector = manifest?.pgvectorVersion?.takeIf { it.isNotBlank() } ?: "0.8.7"
     val size = remember { repo.linuxEnv.rootfsSizeBytes() }
     val upgradePending = repo.linuxEnv.upgradePending()
-    val provisioned = repo.linuxEnv.isProvisioned()
+    val provisioned by repo.linuxEnv.provisioned.collectAsState()
 
     LaunchedEffect(Unit) {
         repo.linuxEnv.refreshState()
+        // 环境已解包但记忆库还没完成时自动补跑初始化，界面不会再停留在待初始化快照
+        if (repo.linuxEnv.isReady() && !repo.linuxEnv.isProvisioned()) {
+            repo.linuxEnv.ensureProvisionedAsync()
+        }
     }
 
     ProfileSubPage(
