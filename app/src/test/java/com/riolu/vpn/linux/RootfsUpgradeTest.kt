@@ -176,14 +176,12 @@ class RootfsUpgradeTest {
     }
 
     @Test
-    fun 数据库初始化使用不依赖系统共享内存的配置() {
+    fun 数据库初始化依赖共享内存兼容库并还原原始postgres() {
         val script = ContainerProvision.databaseInitScript("1.0.0")
-        assertTrue(script.contains("-c shared_memory_type=mmap"))
-        assertTrue(script.contains("-c dynamic_shared_memory_type=mmap"))
-        assertTrue(script.contains("shared_memory_type = mmap"))
-        assertTrue(script.contains("dynamic_shared_memory_type = mmap"))
-        assertTrue(script.contains("postgres.real"))
-        assertTrue(script.contains("exec /usr/libexec/postgresql/postgres.real \"\$FIRST\" -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap \"\$@\""))
+        assertFalse(script.contains("postgres.wrap"))
+        assertFalse(script.contains("exec /usr/libexec/postgresql/postgres.real"))
+        assertFalse(script.contains("-c shared_memory_type=mmap"))
+        assertTrue(script.contains("mv \"\$PG_BIN/postgres.real\" \"\$PG_BIN/postgres\""))
         assertTrue(script.contains("LD_PRELOAD=\"/usr/lib/libriolu_shm.so"))
         assertTrue(ContainerProvision.queryScript("SELECT 1").contains("LD_PRELOAD=\"/usr/lib/libriolu_shm.so"))
     }
