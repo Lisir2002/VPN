@@ -27,6 +27,22 @@ import com.riolu.vpn.core.agent.SearchProviderConfig
 import com.riolu.vpn.core.agent.StructuredDataInspector
 import com.riolu.vpn.core.agent.ScratchMemory
 import com.riolu.vpn.core.agent.ScratchWorkspace
+import com.riolu.vpn.core.agent.ArchiveExtractor
+import com.riolu.vpn.core.agent.multimodal.AndroidFrameResult
+import com.riolu.vpn.core.agent.multimodal.AndroidVideoSupport
+import com.riolu.vpn.core.agent.video.FramePlanResult
+import com.riolu.vpn.core.agent.video.SubtitleExtraction
+import com.riolu.vpn.core.agent.video.VideoFramePlan
+import com.riolu.vpn.core.agent.video.VideoFrameRecord
+import com.riolu.vpn.core.agent.video.VideoFrameStore
+import com.riolu.vpn.core.agent.video.VideoMetadata
+import com.riolu.vpn.core.agent.video.VideoProbe
+import com.riolu.vpn.core.agent.video.VideoView
+import com.riolu.vpn.core.agent.AttachmentCompleteness
+import com.riolu.vpn.core.agent.ConversationFiles
+import com.riolu.vpn.core.agent.DocumentBodyExtractor
+import com.riolu.vpn.core.agent.DocumentExtractResult
+import com.riolu.vpn.core.agent.DocumentExtractView
 import com.riolu.vpn.core.agent.AttachmentExtractor
 import com.riolu.vpn.core.agent.AttachmentFiles
 import com.riolu.vpn.core.agent.grounding.FetchError
@@ -51,7 +67,6 @@ import com.riolu.vpn.linux.ocr.OcrStatus
 import com.riolu.vpn.core.agent.MemoryRecord
 import com.riolu.vpn.core.agent.multimodal.AndroidImageEncoder
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
-import com.riolu.vpn.core.agent.multimodal.ImageBudget
 import com.riolu.vpn.core.agent.multimodal.ImageEncodingPolicy
 import com.riolu.vpn.core.agent.multimodal.ImageSourceInfo
 import com.riolu.vpn.core.agent.multimodal.MediaKind
@@ -1635,6 +1650,8 @@ class AgentToolHost(
 
     private val imageEncoder = AndroidImageEncoder()
 
+    private val videoSupport = AndroidVideoSupport()
+
     /** 取当前会话收件箱里的指定附件；找不到返回 null */
     suspend fun attachmentRecord(id: String): AttachmentRecord? = inbox().get(currentTaskId(), id)
 
@@ -1718,12 +1735,13 @@ class AgentToolHost(
         products: MutableMap<String, String>,
         meta: JSONObject,
     ) {
-        val adapter = OcrAdapterFactory.create()
+        val adapter = OcrAdapterFactory.create(linux, linux.ocrArtifact())
         val source = File(root, record.relativePath)
         if (!adapter.ready()) {
+            val reason = adapter.unavailableReason().ifBlank { "OCR 为可选组件，当前运行时与模型产物未就绪" }
             meta.put("ocr.status", OcrStatus.Failed.name)
-            meta.put("ocr.failures", JSONArray(listOf("OCR 为可选组件，当前运行时与模型产物未就绪；读图不依赖 OCR，可直接查看多模态图像")))
-            meta.put("ocr.note", "OCR 是可选文字通道；原图与切片已作为多模态图像直接发送，长图看不清时用 image_slice 切分或 ROI 裁剪后直接查看切片图像。")
+            meta.put("ocr.failures", JSONArray(listOf(reason + "；读图不依赖 OCR，可直接查看多模态图像")))
+            meta.put("ocr.note", "OCR 是可选文字通道；原图与切片已作为多模态图像直接发送，长图看不清时用 image_slice 切分或 ROI 裁剪后直接查看切片图像。可在「我的 → Linux 环境 → 可选组件」安装 OCR 模块。")
             return
         }
         if (!source.isFile) {
@@ -1793,6 +1811,99 @@ class AgentToolHost(
         return RectPlanResult.Ok(out, check.warning)
     }
 
+    /** 视频/音频元数据探测：先应用内解析 MP4/MKV，失败时用 Android 媒体探测兜底；都失败保留原因 */
+    private fun probeMedia(source: File): VideoMetadata {
+        val pure = VideoProbe.inspect(source)
+        if (pure.parsed) return pure
+        val platform = runCatching { videoSupport.probe(source) }.getOrNull()
+        if (platform != null && platform.parsed) {
+            val reason = pure.error.ifBlank { "应用内解析未识别该容器" }.replace("\n", " ").take(160)
+            return platform.copy(
+                note = "应用内解析未成功（" + reason + "），已改用 Android 媒体探测兜底。",
+                errorCode = "",
+                error = "",
+            )
+        }
+        return if (pure.errorCode.isNotBlank() || pure.error.isNotBlank()) {
+            pure
+        } else {
+            VideoMetadata(
+                errorCode = "ERR_CORRUPT",
+                error = "未读取到时长、分辨率或轨道信息（文件可能损坏或格式不受支持）",
+            )
+        }
+    }
+
+    /** 音频元数据与 ASR 状态说明；未解析时明确标注，不声称已转写 */
+    private fun audioMetadataLines(meta: VideoMetadata): List<String> {
+        if (!meta.parsed) {
+            return listOf(
+                "音频元数据：未解析（" + meta.error.ifBlank { "未读取到时长或编码信息" } + "）",
+                "音频转写（ASR）：依赖未就绪，当前未提供；不会生成虚假转写。",
+            )
+        }
+        val parser = when (meta.source) {
+            "pure" -> "应用内解析"
+            "android" -> "Android 媒体探测"
+            else -> meta.source.ifBlank { "未知" }
+        }
+        val codec = meta.audioTracks.firstOrNull()?.codec?.ifBlank { null } ?: meta.videoCodec.ifBlank { "未知" }
+        val lines = mutableListOf<String>()
+        lines += "音频元数据：容器 " + meta.container.ifBlank { "未知" } +
+            " · 时长 " + VideoView.formatDurationWithSeconds(meta.durationMs) +
+            " · 编码 " + codec +
+            " · 音轨 " + meta.audioTracks.size + " 条" +
+            " · 解析方式 " + parser
+        if (meta.note.isNotBlank()) lines += "元数据说明：" + meta.note
+        lines += "音频转写（ASR）：依赖未就绪，当前未提供；不会生成虚假转写。"
+        return lines
+    }
+
+    /** 字幕状态说明；只有真正提取到文本才说已提取，图形字幕/无字幕明确标注 */
+    private fun subtitleStatusLine(meta: VideoMetadata, extraction: SubtitleExtraction?, persisted: Boolean): String {
+        if (extraction == null) {
+            return if (meta.subtitleTracks.isEmpty()) {
+                "软字幕：无软字幕轨（外挂 srt 请作为文本附件发送；音频转写依赖 ASR，未就绪）"
+            } else {
+                "软字幕：检测到 " + meta.subtitleTracks.size + " 条字幕轨，尚未提取；可用 attachment_extract 提取文本。"
+            }
+        }
+        if (!extraction.text.isNullOrBlank()) {
+            val where = if (persisted) "已保存为 subtitle_text 产物" else "尚未保存为 subtitle_text 产物，可用 attachment_extract 生成"
+            return "软字幕文本：已提取 " + extraction.lineCount + " 行（轨道 " + extraction.trackCodec +
+                "，共 " + extraction.tracksFound + " 条字幕轨）；" + where + "。"
+        }
+        return "软字幕：" + extraction.note.ifBlank { "未提取到字幕文本" }
+    }
+
+    private fun subtitleChannelState(meta: VideoMetadata, extraction: SubtitleExtraction?): String = when {
+        !extraction?.text.isNullOrBlank() -> "✔（已提取 " + extraction.lineCount + " 行文字）"
+        meta.subtitleTracks.isEmpty() -> "✘（无软字幕轨）"
+        extraction != null && !extraction.supported -> "✘（图形或不支持格式）"
+        else -> "✘（尚未提取，用 attachment_extract）"
+    }
+
+    private fun subtitleAvailable(extraction: SubtitleExtraction?): Boolean = !extraction?.text.isNullOrBlank()
+
+    /** 抽帧台账：单位为帧数，缺口提示按 cursor 重取；冻结不依赖固定视频时长 */
+    private fun frameLedgerLines(store: VideoFrameStore, sourceId: String): List<String> {
+        val frames = store.bySource(sourceId)
+        if (frames.isEmpty()) {
+            return listOf("抽帧台账：尚未抽帧（用 video_frames 按时间间隔抽取画面帧；此处单位为帧数）。")
+        }
+        return frames.groupBy { it.planTag to it.totalFrames }.map { (key, items) ->
+            val (tag, total) = key
+            val coverage = SliceLedger.coverage(total, items.map { it.index })
+            val gap = if (!coverage.complete) "（缺口把 cursor 设为起始帧序号-1 用 video_frames 重取）" else ""
+            "抽帧台账（计划 " + tag.ifBlank { "旧记录" } + "）：共 " + total + " 帧 · 已返回 " +
+                coverage.deliveredRanges + "（" + coverage.delivered.size + "/" + total + " 帧）· 尚未返回 " +
+                coverage.missingRanges + gap
+        }
+    }
+
+    private fun deliveredFrameCount(store: VideoFrameStore, sourceId: String): Int =
+        store.bySource(sourceId).map { it.id }.distinct().size
+
     override suspend fun imageSlice(
         id: String,
         region: PixelRect?,
@@ -1851,8 +1962,8 @@ class AgentToolHost(
             }
         } else {
             if (cursor < 0) return ToolOutcome("cursor 不能为负数：当前 cursor=$cursor。", true)
-            if (limit < 1 || limit > ImageBudget.MAX_IMAGES_PER_TURN) {
-                return ToolOutcome("limit 必须在 1..${ImageBudget.MAX_IMAGES_PER_TURN} 之间：当前 limit=$limit。", true)
+            if (limit < 0) {
+                return ToolOutcome("limit 不能为负数：当前 limit=$limit；不传或传 0 表示返回全部剩余切片。", true)
             }
             val resolvedBlockHeight = if (blockHeight <= SlicePlan.AUTO_BLOCK_HEIGHT) {
                 SlicePlan.recommendedBlockHeight(sourceWidth, sourceHeight, overlapY)
@@ -1890,13 +2001,14 @@ class AgentToolHost(
                 return ToolOutcome(
                     "切片已到末尾：原图 ${sourceWidth}x${sourceHeight}，块高 $resolvedBlockHeight，重叠 $overlapY，" +
                         "共 $totalBlocks 块；cursor=$cursor 已到达或越过末尾。\n" + ledger + tail +
-                        "\n注意：已返回记录不等于这些块的图像仍在当前上下文（单次请求最多附带 " +
-                        "${ImageBudget.MAX_IMAGES_PER_TURN} 张图像，旧轮次图像会滑出上下文）；如需复核已读内容，" +
+                        "\n注意：已返回记录不等于这些块的图像仍在当前上下文（上下文压缩或截断后旧轮次图像可能滑出）；如需复核已读内容，" +
                         "请按 cursor 重新取回对应块后再核对。",
                     false,
                 )
             }
-            val end = minOf(cursor + limit, totalBlocks)
+            val remainingForPage = totalBlocks - cursor
+            val pageSize = if (limit <= 0) remainingForPage else limit
+            val end = if (pageSize >= remainingForPage) totalBlocks else cursor + pageSize
             nextCursor = end
             for (globalIndex in cursor until end) {
                 val rect = rects[globalIndex]
@@ -2021,7 +2133,7 @@ class AgentToolHost(
                     true,
                 )
             }
-            if (mediaForTurn.size < ImageBudget.MAX_IMAGES_PER_TURN) mediaForTurn += media
+            mediaForTurn += media
             val warningNote = spec.warning?.let { " · 注意：$it" } ?: ""
             lines += "- [${spec.sliceId}] 第 ${spec.index} 块 · 原图坐标 (${spec.rect.x}, ${spec.rect.y}) " +
                 "${spec.rect.width}x${spec.rect.height} → 输出 ${media.width}x${media.height} · " +
@@ -2060,8 +2172,8 @@ class AgentToolHost(
             val lastIndex = pageSpecs.last().index
             notes += "切片台账（计划 $planTag，共 $totalBlocks 块）：累计已返回 ${coverage.deliveredRanges}" +
                 "（${coverage.delivered.size}/$totalBlocks 块）；尚未返回 ${coverage.missingRanges}。"
-            notes += "本次请求实际附带的切片图像：第 $firstIndex-$lastIndex 块（${mediaForTurn.size} 张）；单次请求最多附带 " +
-                "${ImageBudget.MAX_IMAGES_PER_TURN} 张图像，此前轮次返回的切片图像会滑出当前上下文。台账记录的是“工具" +
+            notes += "本次请求实际附带的切片图像：第 $firstIndex-$lastIndex 块（${mediaForTurn.size} 张）；已取消单轮图片张数限制，" +
+                "上下文压缩或截断前这些图像都会随请求发送。台账记录的是“工具" +
                 "已返回过哪些块”，不等于“你当前可见或已读”；请以实际附带的图像为准，有缺口的块按 cursor=起始块序号-1 " +
                 "重新取回后再阅读，回答前可用 attachment_inspect 核对缺口。"
             if (coverage.complete) {
@@ -2082,6 +2194,219 @@ class AgentToolHost(
                 else "tile block=$blockHeightUsed overlap=$overlapUsed cursor=$cursor limit=$limit total=$totalBlocks") +
                 " 返回 ${mediaForTurn.size} 张：${mediaForTurn.joinToString(";") { "${it.id}/${it.width}x${it.height}/${it.base64.length}b" }} " +
                 (if (region != null) "" else "累计已返回 ${store.bySource(record.id).filter { it.planTag == planTag }.map { it.index }.distinct().sorted()}"),
+        )
+        return ToolOutcome(
+            header + "\n" + lines.joinToString("\n") + "\n" + notes.joinToString("\n"),
+            false,
+            mediaForTurn,
+        )
+    }
+
+    override suspend fun videoFrames(
+        id: String,
+        intervalSeconds: Int,
+        startSeconds: Int,
+        endSeconds: Int,
+        cursor: Int,
+        limit: Int,
+    ): ToolOutcome {
+        val conv = currentTaskId()
+        val record = resolveRecord(id)
+            ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
+        if (record.missing) {
+            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法抽帧：${record.missingReason}。$missingActionHint", true)
+        }
+        if (record.mainType != AttachmentType.VIDEO) {
+            return ToolOutcome("编号 $id 不是视频附件，video_frames 仅支持视频；图片请用 image_slice。", true)
+        }
+        val root = inbox().inboxRoot(conv)
+        val source = File(root, record.relativePath)
+        if (!source.isFile) return ToolOutcome("视频原件不存在，无法抽帧：${record.originalName}。", true)
+        val mediaMeta = probeMedia(source)
+        if (!mediaMeta.parsed) {
+            return ToolOutcome(
+                "视频元数据未解析成功（" + mediaMeta.errorCode.ifBlank { "ERR_CORRUPT" } + "）：" +
+                    mediaMeta.error.ifBlank { "未读取到时长或分辨率" } + "\n" +
+                    "建议：先用 attachment_inspect 查看元数据与失败原因；若为应用内不支持的容器，确认 Android 媒体探测是否可用；仍失败请转为 MP4 后重试。",
+                true,
+            )
+        }
+        if (cursor < 0) return ToolOutcome("cursor 不能为负数：当前 cursor=$cursor。", true)
+        if (limit < 0) {
+            return ToolOutcome("limit 不能为负数：当前 limit=$limit；不传或传 0 表示返回全部剩余帧。", true)
+        }
+        val planned = when (val result = VideoFramePlan.plan(mediaMeta.durationMs, intervalSeconds, startSeconds, endSeconds)) {
+            is FramePlanResult.Error -> return ToolOutcome(result.message, true)
+            is FramePlanResult.Ok -> result.plan
+        }
+        val totalFrames = planned.totalFrames
+        val store = VideoFrameStore(root)
+        if (cursor >= totalFrames) {
+            val delivered = store.bySource(record.id).filter { it.planTag == planned.planTag }.map { it.index }
+            val coverage = SliceLedger.coverage(totalFrames, delivered)
+            val tail = if (coverage.complete) {
+                ""
+            } else {
+                "\n尚有 ${coverage.missing.size} 帧未返回：第 ${coverage.missingRanges} 帧；请把 cursor 设为起始帧序号-1 继续取回。"
+            }
+            return ToolOutcome(
+                "抽帧已到末尾：视频时长 " + VideoView.formatDuration(mediaMeta.durationMs) + "，计划 " + planned.label() +
+                    "（" + planned.planTag + "），共 $totalFrames 帧；cursor=$cursor 已到达或越过末尾。\n" +
+                    "帧台账（计划 " + planned.planTag + "，共 $totalFrames 帧）：累计已返回 " + coverage.deliveredRanges +
+                    "（" + coverage.delivered.size + "/$totalFrames 帧）；尚未返回 " + coverage.missingRanges + "。" + tail +
+                    "\n注意：已返回记录不等于这些帧仍在当前上下文；需要复核时按 cursor 重新取回。",
+                false,
+            )
+        }
+        val remainingForPage = totalFrames - cursor
+        val pageSize = if (limit <= 0) remainingForPage else limit
+        val requestedEnd = if (pageSize >= remainingForPage) totalFrames else cursor + pageSize
+        val frameDir = File(root, "frames/${record.id}")
+        val mediaForTurn = mutableListOf<EncodedMedia>()
+        val recordsToStore = mutableListOf<VideoFrameRecord>()
+        val pendingFiles = mutableListOf<Pair<File, ByteArray>>()
+        val lines = mutableListOf<String>()
+        var totalBytes = 0L
+        var nextCursor = cursor
+        for (slot in planned.slots) {
+            if (slot.index <= cursor || slot.index > requestedEnd) continue
+            val frameId = record.id + "-vf-" + planned.planTag + "-f" + slot.index
+            val frameFile = File(frameDir, frameId + ".jpg")
+            val existing = store.get(frameId)
+            val cached = existing != null && frameFile.isFile &&
+                existing.timestampMs == slot.timestampMs &&
+                existing.totalFrames == totalFrames &&
+                existing.planTag == planned.planTag
+            val bytes: ByteArray
+            val width: Int
+            val height: Int
+            val media: EncodedMedia
+            if (cached && existing != null) {
+                bytes = frameFile.readBytes()
+                if (totalBytes + bytes.size > SlicePlan.MAX_TOTAL_BYTES && mediaForTurn.isNotEmpty()) break
+                width = existing.width
+                height = existing.height
+                media = EncodedMedia(
+                    id = frameId,
+                    originalName = record.originalName,
+                    mimeType = existing.mime.ifBlank { "image/jpeg" },
+                    base64 = Base64.getEncoder().encodeToString(bytes),
+                    kind = MediaKind.IMAGE,
+                    width = width,
+                    height = height,
+                    tier = MediaTier.SLICE,
+                    sourceAttachmentId = record.id,
+                    planTag = planned.planTag,
+                    frameIndex = slot.index,
+                    totalFrames = totalFrames,
+                    videoTimestampMs = slot.timestampMs,
+                )
+                recordsToStore += existing.copy(width = width, height = height)
+            } else {
+                when (val result = videoSupport.extractFrame(source, slot.timestampMs, ImageEncodingPolicy.MAX_LONG_EDGE)) {
+                    is AndroidFrameResult.Failure -> {
+                        val done = mediaForTurn.size
+                        return ToolOutcome(
+                            "第 " + slot.index + "/$totalFrames 帧（时间戳 " + VideoView.formatTimestamp(slot.timestampMs) +
+                                "）抽帧失败：" + result.reason + "。" +
+                                (if (done > 0) {
+                                    "本页已成功抽取的 " + done + " 帧不会落盘，请调整范围或转换编码后重试。"
+                                } else {
+                                    "请确认视频编码受 Android 平台支持，或转为 H.264 MP4 后重试。"
+                                }),
+                            true,
+                        )
+                    }
+                    is AndroidFrameResult.Success -> {
+                        bytes = result.bytes
+                        if (totalBytes + bytes.size > SlicePlan.MAX_TOTAL_BYTES && mediaForTurn.isNotEmpty()) break
+                        width = result.width
+                        height = result.height
+                        media = EncodedMedia(
+                            id = frameId,
+                            originalName = record.originalName,
+                            mimeType = "image/jpeg",
+                            base64 = Base64.getEncoder().encodeToString(bytes),
+                            kind = MediaKind.IMAGE,
+                            width = width,
+                            height = height,
+                            tier = MediaTier.SLICE,
+                            sourceAttachmentId = record.id,
+                            planTag = planned.planTag,
+                            frameIndex = slot.index,
+                            totalFrames = totalFrames,
+                            videoTimestampMs = slot.timestampMs,
+                        )
+                        pendingFiles += frameFile to bytes
+                        recordsToStore += VideoFrameRecord(
+                            id = frameId,
+                            sourceAttachmentId = record.id,
+                            sourceMessageId = record.messageId,
+                            sourceOriginalName = record.originalName,
+                            index = slot.index,
+                            timestampMs = slot.timestampMs,
+                            totalFrames = totalFrames,
+                            intervalMs = planned.intervalMs,
+                            planTag = planned.planTag,
+                            width = width,
+                            height = height,
+                            mime = "image/jpeg",
+                            size = bytes.size.toLong(),
+                            relativePath = frameFile.relativeTo(root).path,
+                            createdAt = System.currentTimeMillis(),
+                        )
+                    }
+                }
+            }
+            totalBytes += bytes.size
+            mediaForTurn += media
+            nextCursor = slot.index
+            lines += "- [" + frameId + "] 第 " + slot.index + "/$totalFrames 帧 · 时间戳 " +
+                VideoView.formatTimestamp(slot.timestampMs) + "（第 " + String.format(Locale.ROOT, "%.1f", slot.timestampMs / 1000.0) +
+                " 秒） · 输出 " + width + "x" + height + " · " + formatBytes(bytes.size.toLong()) + " · image/jpeg"
+        }
+        if (mediaForTurn.isEmpty()) {
+            return ToolOutcome("计划范围内没有可抽取的帧（cursor=$cursor，计划总帧数 $totalFrames）。", true)
+        }
+        if (pendingFiles.isNotEmpty()) frameDir.mkdirs()
+        pendingFiles.forEach { (file, bytes) -> file.writeBytes(bytes) }
+        store.upsertAll(recordsToStore)
+        val firstIndex = mediaForTurn.first().frameIndex
+        val lastIndex = mediaForTurn.last().frameIndex
+        val remaining = totalFrames - nextCursor
+        val header = "视频抽帧完成：视频「" + record.originalName + "」，容器 " + mediaMeta.container.ifBlank { "未知" } +
+            "，时长 " + VideoView.formatDuration(mediaMeta.durationMs) + "；计划 " + planned.label() +
+            "（" + planned.planTag + "），共 $totalFrames 帧；本次取回第 $firstIndex-$lastIndex 帧" +
+            "（cursor=$cursor，next_cursor=$nextCursor，剩余 $remaining 帧），随本次请求附带 " + mediaForTurn.size + " 张图像。"
+        val deliveredIndices = store.bySource(record.id).filter { it.planTag == planned.planTag }.map { it.index }
+        val coverage = SliceLedger.coverage(totalFrames, deliveredIndices)
+        val notes = mutableListOf<String>()
+        notes += "帧时间戳均为源视频时间轴（毫秒精度）；抽帧图像已按长边上限缩放编码为 JPEG，不包含字幕烧录。"
+        notes += "帧台账（计划 " + planned.planTag + "，共 $totalFrames 帧）：累计已返回 " + coverage.deliveredRanges +
+            "（" + coverage.delivered.size + "/$totalFrames 帧）；尚未返回 " + coverage.missingRanges + "。" +
+            "此处的“帧”是时间采样帧数，不是图片张数或文本行数。"
+        notes += "本次请求实际附带的抽帧图像：第 $firstIndex-$lastIndex 帧（" + mediaForTurn.size + " 张）；已取消单轮图片张数限制，" +
+            "上下文压缩或截断前这些图像都会随请求发送。台账只表示“工具已返回过哪些帧”，不等于“当前可见或已读”；" +
+            "若旧帧滑出或存在缺口，按 cursor=起始帧序号-1 重新取回后再阅读。"
+        if (nextCursor < totalFrames) {
+            notes += "还有 " + (totalFrames - nextCursor) + " 帧未返回；继续读取请再次调用 video_frames：id=\"" + id + "\"，" +
+                "interval_seconds=" + intervalSeconds + "，start_seconds=" + startSeconds +
+                "，end_seconds=" + endSeconds + "，cursor=$nextCursor。"
+        }
+        val subtitleState = if (mediaMeta.subtitleTracks.isEmpty()) {
+            "✘（无软字幕轨）"
+        } else if (mediaMeta.subtitleTracks.any { VideoProbe.isSubtitleTrackSupported(mediaMeta.container, it.codec) }) {
+            "✘（尚未提取，用 attachment_extract 提取软字幕）"
+        } else {
+            "✘（图形或不支持格式，需 OCR/ASR 未就绪）"
+        }
+        notes += VideoView.contentChannels(mediaMeta, deliveredIndices.distinct().size, subtitleState, subtitleAvailable = false)
+        notes += "音频转写（ASR）：依赖未就绪，当前未提供；本工具只抽取画面帧，不声称已理解音频内容。"
+        notes += "以上 " + mediaForTurn.size + " 张视频帧图像已直接随本次工具结果发送给你，请结合时间戳查看画面内容。"
+        RioluLogger.d(
+            "VideoFrames",
+            "会话 …" + sessionTag(conv) + " 附件 " + record.id + " 计划 " + planned.planTag +
+                " cursor=$cursor limit=$limit 返回 " + mediaForTurn.size + " 帧，累计已返回 " + deliveredIndices.distinct().sorted(),
         )
         return ToolOutcome(
             header + "\n" + lines.joinToString("\n") + "\n" + notes.joinToString("\n"),
@@ -2178,14 +2503,9 @@ class AgentToolHost(
                     val overlap = SlicePlan.DEFAULT_OVERLAP
                     val blockHeight = SlicePlan.recommendedBlockHeight(sourceWidth, sourceHeight, overlap)
                     val blocks = SlicePlan.tileRects(sourceWidth, sourceHeight, blockHeight, overlap).size
-                    val pages = if (blocks > 0) {
-                        (blocks + ImageBudget.MAX_IMAGES_PER_TURN - 1) / ImageBudget.MAX_IMAGES_PER_TURN
-                    } else {
-                        0
-                    }
-                    imageLines += "推荐切片：block_height=$blockHeight，overlap=$overlap，总块数=$blocks，" +
-                        "每轮最多 ${ImageBudget.MAX_IMAGES_PER_TURN} 张（约 $pages 轮）；首轮 cursor=0，后续把返回的 next_cursor 原样传入。" +
-                        "每次返回会附切片台账（累计已返回/尚未返回区间）；旧轮次切片图像会滑出上下文，回答前用台账核对缺口并重取。"
+                    imageLines += "推荐切片：block_height=$blockHeight，overlap=$overlap，总块数=$blocks；" +
+                        "首轮 cursor=0（默认返回全部剩余块，不设张数上限；也可用 limit 分段），后续把返回的 next_cursor 原样传入。" +
+                        "每次返回会附切片台账（累计已返回/尚未返回区间）；若上下文压缩或截断导致图像滑出，按台账缺口重取。"
                 } else {
                     imageLines += "读图建议：图片较短，初始概览可直接阅读；需要局部细节时用 image_slice 的 region 按原图像素坐标裁剪。"
                 }
@@ -2195,11 +2515,58 @@ class AgentToolHost(
             } else {
                 imageLines += "图像尺寸：无法读取原图边界（原件缺失或解码失败）。"
             }
-            val ocrReady = runCatching { OcrAdapterFactory.create().ready() }.getOrDefault(false)
+            val ocrAdapter = runCatching { OcrAdapterFactory.create(linux, linux.ocrArtifact()) }.getOrNull()
+            val ocrReady = ocrAdapter?.ready() == true
             if (ocrReady) {
                 imageLines += "OCR 文字兜底：已就绪；可用 attachment_extract 生成文字产物。"
             } else {
-                imageLines += "OCR 文字兜底：未就绪；当前图片通道是唯一读图路径，不要到容器里寻找或安装 OCR。"
+                val reason = ocrAdapter?.unavailableReason().orEmpty().ifBlank { "运行时与模型产物未就绪" }
+                imageLines += "OCR 文字兜底：未就绪（" + reason + "）；当前图片通道是唯一读图路径，不要到容器里寻找或安装 OCR。"
+            }
+        }
+
+        val mediaLines = mutableListOf<String>()
+        if ((record.mainType == AttachmentType.VIDEO || record.mainType == AttachmentType.AUDIO) &&
+            !record.missing && item.fileExists
+        ) {
+            val mediaSource = File(root, record.relativePath)
+            val mediaMeta = probeMedia(mediaSource)
+            if (record.mainType == AttachmentType.VIDEO) {
+                mediaLines += VideoView.metadataLines(mediaMeta, "视频元数据")
+                if (mediaMeta.parsed) {
+                    val extraction = if (mediaMeta.subtitleTracks.isNotEmpty()) {
+                        runCatching { VideoProbe.extractSubtitles(mediaSource, mediaMeta) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val persisted = File(root, record.id + "-subtitle.txt").isFile
+                    mediaLines += subtitleStatusLine(mediaMeta, extraction, persisted)
+                    val frameStore = VideoFrameStore(root)
+                    mediaLines += frameLedgerLines(frameStore, record.id)
+                    mediaLines += VideoView.contentChannels(
+                        meta = mediaMeta,
+                        framesDelivered = deliveredFrameCount(frameStore, record.id),
+                        subtitleState = subtitleChannelState(mediaMeta, extraction),
+                        subtitleAvailable = subtitleAvailable(extraction),
+                    )
+                    mediaLines += "抽帧提示：用 video_frames(id=\"" + record.id + "\") 按默认 30 秒间隔均匀抽帧" +
+                        "（可用 interval_seconds/start_seconds/end_seconds/cursor/limit 调整）；帧图像直接随请求发送（不限制张数）；" +
+                        "音频转写（ASR）依赖未就绪，不会生成转写文本。"
+                } else {
+                    mediaLines += "视频元数据未解析成功（" + mediaMeta.errorCode.ifBlank { "ERR_CORRUPT" } + "）：" +
+                        mediaMeta.error.ifBlank { "未读取到时长或分辨率" }
+                    mediaLines += VideoView.contentChannels(mediaMeta, 0, "✘（元数据未解析，无法定位字幕轨）", false)
+                }
+            } else {
+                mediaLines += audioMetadataLines(mediaMeta)
+            }
+        } else if ((record.mainType == AttachmentType.VIDEO || record.mainType == AttachmentType.AUDIO) &&
+            (record.missing || !item.fileExists)
+        ) {
+            mediaLines += if (record.mainType == AttachmentType.VIDEO) {
+                "视频元数据：原件缺失，未解析；内容可读性：0%（未提供画面帧、音频转写或字幕文本）。"
+            } else {
+                "音频元数据：原件缺失，未解析；音频转写（ASR）：依赖未就绪，当前未提供。"
             }
         }
 
@@ -2217,9 +2584,78 @@ class AgentToolHost(
                     (if (!coverage.complete) "（缺口把 cursor 设为起始块序号-1 重取）" else "")
             }
             if (planSlices.isNotEmpty()) {
-                imageLines += "上下文说明：单次请求最多附带 ${ImageBudget.MAX_IMAGES_PER_TURN} 张图像，旧轮次已返回的切片图像会滑出当前上下文；" +
+                imageLines += "上下文说明：已取消单轮图片张数限制，所有已返回切片都会随请求发送；若上下文压缩或截断导致图像滑出，" +
                     "台账只表示工具返回过哪些块，不代表当前可见或已读。请以本次请求实际附带的切片图像清单为准，" +
                     "缺口或已滑出的块按 cursor 重新取回后再阅读。"
+            }
+        }
+
+        val completenessLines = mutableListOf<String>()
+        if (record.mainType == AttachmentType.TEXT && record.meta.has("lineCount")) {
+            val lineCount = record.meta.optInt("lineCount", 0)
+            val totalLines = record.meta.optInt("totalLines", 0)
+            val truncated = record.meta.optBoolean("truncated", false)
+            completenessLines += "文本完整性：" + AttachmentCompleteness.text(lineCount, totalLines, truncated)
+        }
+        val docFormatName = DocumentBodyExtractor.documentFormat(record.originalName)
+        val supportedDoc = docFormatName in setOf("docx", "xlsx", "pptx", "odt", "ods", "odp", "pdf")
+        if (record.mainType == AttachmentType.DOCUMENT || record.products.containsKey("doc_copy") ||
+            (record.mainType == AttachmentType.ARCHIVE && DocumentBodyExtractor.isKnownDocument(record.originalName))
+        ) {
+            val copyRel = record.products["doc_copy"]
+            val copyLines = record.meta.optInt("docLines", 0).takeIf { it > 0 } ?: copyRel?.let { rel ->
+                val copyFile = File(root, rel)
+                if (copyFile.isFile) runCatching { copyFile.readText().lineSequence().toList().size }.getOrDefault(0) else 0
+            } ?: 0
+            if (copyRel != null && copyLines > 0) {
+                completenessLines += "文档正文完整性：" +
+                    AttachmentCompleteness.document(
+                        copyLines,
+                        record.meta.optInt("docTotalLines", 0),
+                        record.meta.optBoolean("truncated", false),
+                    )
+            }
+        }
+        if (supportedDoc) {
+            completenessLines += "文档类型：office." + docFormatName +
+                "（正文用 document_extract(id=" + record.id + ") 直接读取，支持 offset/limit 分页；也可用 attachment_extract 生成正文副本）"
+        }
+        if (record.meta.has("structureNote")) {
+            completenessLines += "文档结构：" + record.meta.optString("structureNote")
+        }
+
+        val archiveLines = mutableListOf<String>()
+        if (record.mainType == AttachmentType.ARCHIVE && !supportedDoc && item.fileExists) {
+            val manifest = AttachmentExtractor.archiveManifest(record, root)
+            if (manifest != null) {
+                if (manifest.errorCode.isNotBlank()) {
+                    archiveLines += "压缩包清单：" + manifest.error.replace("\n", " ")
+                } else {
+                    val textLines = manifest.entries.filter { it.kind == "text" }.sumOf { it.lines }
+                    archiveLines += "压缩包清单：共 " + manifest.totalCount + " 个条目（文本 " + manifest.textCount +
+                        "（合计 " + textLines + " 行）· 二进制 " + manifest.binaryCount + " · 目录 " + manifest.dirCount +
+                        (if (manifest.otherCount > 0) " · 未判定 " + manifest.otherCount else "") +
+                        "）；解压总大小约 " + formatBytes(manifest.totalUncompressed)
+                    archiveLines += "压缩包完整性：" + AttachmentCompleteness.archive(
+                        manifest.entries.size, manifest.totalCount, manifest.textCount, manifest.binaryCount,
+                        manifest.dirCount, manifest.otherCount,
+                    )
+                    if (manifest.officeFormat.isNotBlank()) {
+                        archiveLines += "提示：检测到这是 Office 包（office." + manifest.officeFormat +
+                            "），用 document_extract(id=" + record.id + ") 按文档读取。"
+                    }
+                    val preview = manifest.entries.take(60)
+                    archiveLines += "逐文件清单（前 " + preview.size + " 个）："
+                    preview.forEach { archiveLines += "  " + ArchiveExtractor.entryLine(it) }
+                    if (manifest.entries.size > preview.size) {
+                        archiveLines += "  …其余 " + (manifest.entries.size - preview.size) + " 个条目用 document_extract(id=" +
+                            record.id + ", offset=" + (preview.size + 1) + ") 分页查看；单文件用 document_extract(id=" +
+                            record.id + ", file=\"相对路径\") 读取。"
+                    } else {
+                        archiveLines += "单文件用 document_extract(id=" + record.id +
+                            ", file=\"相对路径\", offset=1, limit=200) 分页读取；二进制条目传 file= 只返回元信息。"
+                    }
+                }
             }
         }
 
@@ -2237,7 +2673,7 @@ class AgentToolHost(
             "来源：${item.source}",
             "原件：$fileState",
             "会话：…${sessionTag(conv)}",
-        ) + metaLines + productLines + imageLines + listOf(
+        ) + metaLines + productLines + imageLines + mediaLines + completenessLines + archiveLines + listOf(
             "说明：" + AttachmentExtractor.capabilityNote(record),
         )
         val full = when {
@@ -2263,8 +2699,10 @@ class AgentToolHost(
             return ToolOutcome("附件已处于失败状态：${record.error.ifBlank { "原因未记录" }}。", true)
         }
         val root = box.inboxRoot(conv)
+        val workDir = linux.workDir(currentWorkspaceId())
         val products = record.products.toMutableMap()
         val meta = JSONObject(record.meta.toString())
+        val completenessLines = mutableListOf<String>()
 
         val source = File(root, record.relativePath)
         if (record.mainType == AttachmentType.TEXT && source.isFile) {
@@ -2273,10 +2711,24 @@ class AgentToolHost(
                 val sidecar = File(root, record.id + "-text.txt")
                 sidecar.writeText(normalized.text)
                 products["text_copy"] = sidecar.relativeTo(root).path
+                runCatching {
+                    val chatDir = ConversationFiles.ensure(workDir, conv)
+                    val chatFile = File(chatDir, ConversationFiles.textCopyName(record.originalName))
+                    chatFile.writeText(normalized.text)
+                    val chatGuest = ConversationFiles.containerDir(conv) + "/" + chatFile.name
+                    products["chat_copy"] = chatGuest
+                    meta.put("chatCopy", chatGuest)
+                }
                 meta.put("language", normalized.language)
                 meta.put("charset", normalized.charset)
                 meta.put("lineCount", normalized.lineCount)
+                meta.put("totalLines", normalized.totalLines)
                 meta.put("truncated", normalized.truncated)
+                completenessLines += AttachmentCompleteness.text(
+                    normalized.lineCount,
+                    normalized.totalLines,
+                    normalized.truncated,
+                )
                 normalized.table?.let { table ->
                     meta.put("tableColumns", table.columnCount)
                     meta.put("tableRows", table.rowCount)
@@ -2294,36 +2746,192 @@ class AgentToolHost(
         if (record.mainType == AttachmentType.IMAGE) {
             attachOcrProduct(record, root, products, meta)
         }
-        AttachmentExtractor.archiveListing(record, root).let { (listing, count) ->
-            if (listing != null) {
-                products["archive_listing"] = listing
-                meta.put("entry_count", count)
+        var archiveBlock: String? = null
+        var archiveError = ""
+        val archiveManifest = AttachmentExtractor.archiveManifest(record, root)
+        if (archiveManifest != null) {
+            if (archiveManifest.errorCode.isNotBlank()) {
+                archiveError = archiveManifest.error
+                meta.put("documentNote", archiveManifest.error)
+            } else {
+                val sidecar = File(root, record.id + "-listing.txt")
+                sidecar.parentFile?.mkdirs()
+                sidecar.writeText(ArchiveExtractor.renderFullManifest(archiveManifest, record.originalName, record.size))
+                products["archive_listing"] = sidecar.relativeTo(root).path
+                meta.put("entry_count", archiveManifest.totalCount)
+                meta.put("archiveTextCount", archiveManifest.textCount)
+                meta.put("archiveBinaryCount", archiveManifest.binaryCount)
+                meta.put("archiveDirCount", archiveManifest.dirCount)
+                if (archiveManifest.officeFormat.isNotBlank()) meta.put("officeFormat", archiveManifest.officeFormat)
+                archiveBlock = ArchiveExtractor.renderManifestPage(archiveManifest, record.originalName, record.size)
             }
         }
 
         var docStatus: String? = null
         var docError = ""
-        AttachmentExtractor.documentCopy(record, root).let { (result, copy) ->
+        var docBodyBlock: String? = null
+        AttachmentExtractor.documentCopy(record, root, archiveManifest?.officeFormat.orEmpty()).let { (result, copy) ->
             if (copy != null) {
                 products["doc_copy"] = copy
                 meta.put("docFormat", result.format)
                 meta.put("structureCount", result.structureCount)
                 meta.put("truncated", result.truncated)
+                meta.put("docTotalLines", result.totalLines)
+                if (result.structureNote.isNotBlank()) meta.put("structureNote", result.structureNote)
+                if (result.format == "xlsx") {
+                    meta.put("formulaCells", result.formulaCells)
+                    meta.put("formulaCached", result.formulaCached)
+                    meta.put("formulaUncached", result.formulaUncached)
+                }
+                val copyFile = File(root, copy)
+                val copyLines = if (copyFile.isFile) {
+                    runCatching { copyFile.readText().lineSequence().toList().size }.getOrDefault(0)
+                } else {
+                    0
+                }
+                meta.put("docLines", copyLines)
+                completenessLines += AttachmentCompleteness.document(copyLines, result.totalLines, result.truncated)
+                var chatGuest: String? = null
+                if (copyFile.isFile) {
+                    runCatching {
+                        val chatDir = ConversationFiles.ensure(workDir, conv)
+                        val chatFile = File(chatDir, ConversationFiles.documentCopyName(record.originalName))
+                        copyFile.copyTo(chatFile, overwrite = true)
+                        val guest = ConversationFiles.containerDir(conv) + "/" + chatFile.name
+                        chatGuest = guest
+                        products["chat_copy"] = guest
+                        meta.put("chatCopy", guest)
+                    }
+                }
+                val fullText = result.text
+                if (!fullText.isNullOrEmpty()) {
+                    val page = DocumentExtractView.page(
+                        text = fullText,
+                        totalLines = result.totalLines,
+                        offset = 1,
+                        limit = DocumentExtractView.DEFAULT_LINE_LIMIT,
+                    )
+                    docBodyBlock = DocumentExtractView.render(
+                        page = page,
+                        sourceLabel = "附件 " + record.originalName + "（id " + record.id + "）",
+                        format = result.format,
+                        sizeBytes = record.size,
+                        detail = result.detail,
+                        copyGuestPath = chatGuest,
+                        truncated = result.truncated,
+                        limit = DocumentExtractView.DEFAULT_LINE_LIMIT,
+                        structureNote = result.structureNote,
+                        profileNote = result.profileNote,
+                    )
+                }
             }
-            if (result.error.isNotBlank()) {
+            if (result.error.isNotBlank() && result.format != "unknown") {
                 meta.put("documentNote", result.error)
                 docError = result.error
             }
             docStatus = result.status
         }
 
+        var mediaBlock: String? = null
+        if (record.mainType == AttachmentType.VIDEO) {
+            val probe = if (source.isFile) probeMedia(source) else {
+                VideoMetadata(errorCode = "ERR_NOT_FOUND", error = "视频原件不存在")
+            }
+            meta.put("videoParsed", probe.parsed)
+            meta.put("videoSource", probe.source)
+            if (probe.errorCode.isNotBlank()) {
+                meta.put("videoError", probe.error.ifBlank { probe.errorCode })
+            } else {
+                meta.put("videoContainer", probe.container)
+                meta.put("videoDurationMs", probe.durationMs)
+                meta.put("videoWidth", probe.width)
+                meta.put("videoHeight", probe.height)
+                meta.put("videoFrameRate", probe.frameRate)
+                meta.put("videoCodec", probe.videoCodec)
+                meta.put("videoAudioTracks", probe.audioTracks.size)
+                meta.put("videoSubtitleTracks", probe.subtitleTracks.size)
+            }
+            var extraction: SubtitleExtraction? = null
+            if (probe.parsed && probe.subtitleTracks.isNotEmpty() && source.isFile) {
+                extraction = runCatching { VideoProbe.extractSubtitles(source, probe) }.getOrElse { error ->
+                    SubtitleExtraction(
+                        tracksFound = probe.subtitleTracks.size,
+                        supported = true,
+                        note = "字幕提取失败：" + (error.message ?: "解析异常"),
+                    )
+                }
+                val subtitleText = extraction.text
+                if (!subtitleText.isNullOrEmpty()) {
+                    val sidecar = File(root, record.id + "-subtitle.txt")
+                    sidecar.parentFile?.mkdirs()
+                    sidecar.writeText(subtitleText)
+                    products["subtitle_text"] = sidecar.relativeTo(root).path
+                    meta.put("videoSubtitleLines", extraction.lineCount)
+                    meta.put("videoSubtitleCodec", extraction.trackCodec)
+                }
+            } else if (probe.parsed && probe.subtitleTracks.isEmpty()) {
+                extraction = SubtitleExtraction(
+                    tracksFound = 0,
+                    supported = false,
+                    note = "无软字幕轨（外挂 srt 请作为文本附件发送；音频转写依赖 ASR，当前未就绪）",
+                )
+            }
+            if (extraction != null) meta.put("videoSubtitleNote", extraction.note)
+            val frameStore = VideoFrameStore(root)
+            val framesDelivered = deliveredFrameCount(frameStore, record.id)
+            val blockLines = mutableListOf<String>()
+            blockLines += VideoView.metadataLines(probe, "视频元数据")
+            if (probe.parsed) {
+                blockLines += subtitleStatusLine(probe, extraction, persisted = !extraction?.text.isNullOrBlank())
+                blockLines += frameLedgerLines(frameStore, record.id)
+                blockLines += VideoView.contentChannels(
+                    meta = probe,
+                    framesDelivered = framesDelivered,
+                    subtitleState = subtitleChannelState(probe, extraction),
+                    subtitleAvailable = subtitleAvailable(extraction),
+                )
+                blockLines += "内容说明：本条提取的是容器与轨道元数据" +
+                    (if (!extraction?.text.isNullOrBlank()) "及软字幕文本" else "") +
+                    "；画面内容请用 video_frames 抽帧查看；音频转写（ASR）依赖未就绪，当前不提供。"
+            } else {
+                blockLines += "视频元数据未解析成功（" + probe.errorCode.ifBlank { "ERR_CORRUPT" } + "）：" +
+                    probe.error.ifBlank { "未读取到时长或分辨率" }
+                blockLines += VideoView.contentChannels(probe, 0, "✘（元数据未解析，无法定位字幕轨）", false)
+            }
+            mediaBlock = blockLines.joinToString("\n")
+        } else if (record.mainType == AttachmentType.AUDIO) {
+            val probe = if (source.isFile) probeMedia(source) else {
+                VideoMetadata(errorCode = "ERR_NOT_FOUND", error = "音频原件不存在")
+            }
+            meta.put("audioParsed", probe.parsed)
+            meta.put("audioSource", probe.source)
+            if (probe.errorCode.isNotBlank()) {
+                meta.put("audioError", probe.error.ifBlank { probe.errorCode })
+            } else {
+                meta.put("audioContainer", probe.container)
+                meta.put("audioDurationMs", probe.durationMs)
+                meta.put("audioCodec", probe.audioTracks.firstOrNull()?.codec ?: probe.videoCodec)
+                meta.put("audioTracks", probe.audioTracks.size)
+            }
+            mediaBlock = audioMetadataLines(probe).joinToString("\n")
+        }
+
         val understood = when {
             record.mainType == AttachmentType.DOCUMENT -> docStatus == AttachmentStatus.UNDERSTANDABLE
-            record.mainType in listOf(AttachmentType.IMAGE, AttachmentType.TEXT, AttachmentType.ARCHIVE) -> true
+            record.mainType == AttachmentType.ARCHIVE ->
+                archiveError.isBlank() &&
+                    (archiveManifest?.officeFormat.isNullOrBlank() || docStatus == AttachmentStatus.UNDERSTANDABLE)
+            record.mainType == AttachmentType.VIDEO -> meta.optBoolean("videoParsed", false)
+            record.mainType == AttachmentType.AUDIO -> meta.optBoolean("audioParsed", false)
+            record.mainType in listOf(AttachmentType.IMAGE, AttachmentType.TEXT) -> true
             else -> false
         }
         val status = when {
             record.mainType == AttachmentType.DOCUMENT -> docStatus ?: AttachmentStatus.PARTIAL
+            record.mainType == AttachmentType.VIDEO ->
+                if (meta.optBoolean("videoParsed", false)) AttachmentStatus.UNDERSTANDABLE else AttachmentStatus.PARTIAL
+            record.mainType == AttachmentType.AUDIO ->
+                if (meta.optBoolean("audioParsed", false)) AttachmentStatus.UNDERSTANDABLE else AttachmentStatus.PARTIAL
             understood -> AttachmentStatus.UNDERSTANDABLE
             else -> AttachmentStatus.PARTIAL
         }
@@ -2331,14 +2939,42 @@ class AgentToolHost(
             status = status,
             products = products,
             meta = meta,
-            error = if (status == AttachmentStatus.FAILED) docError else "",
+            error = when {
+                status == AttachmentStatus.FAILED -> docError
+                archiveError.isNotBlank() -> archiveError
+                else -> ""
+            },
             updatedAt = System.currentTimeMillis(),
         )
         box.upsert(conv, updated)
 
         val productLines = products.map { (kind, path) -> "- $kind: $path" }
-        val summary = if (productLines.isEmpty()) "当前版本没有可生成的模型友好产物。" else "已生成产物：\n" + productLines.joinToString("\n")
-        return ToolOutcome("附件 ${record.originalName}（${statusLabel(updated.status)}）\n$summary\n说明：" + AttachmentExtractor.capabilityNote(updated))
+        val summary = when {
+            productLines.isNotEmpty() -> "已生成产物：\n" + productLines.joinToString("\n")
+            mediaBlock != null -> "本次未生成文件产物；元数据与通道状态见上方说明。"
+            else -> "当前版本没有可生成的模型友好产物。"
+        }
+        val completeness = if (completenessLines.isEmpty()) "" else completenessLines.joinToString("\n")
+        val leadingBlock = docBodyBlock ?: archiveBlock ?: mediaBlock
+        val output = buildString {
+            leadingBlock?.let { block ->
+                append(block)
+                append("\n\n")
+            }
+            append("附件 ${record.originalName}（${statusLabel(updated.status)}）\n")
+            append(summary)
+            if (archiveError.isNotBlank()) {
+                append("\n")
+                append(archiveError)
+            }
+            append("\n说明：")
+            append(AttachmentExtractor.capabilityNote(updated))
+            if (completeness.isNotEmpty()) {
+                append("\n")
+                append(completeness)
+            }
+        }
+        return ToolOutcome(output)
     }
 
     override suspend fun attachmentRead(id: String, startLine: Int, endLine: Int): ToolOutcome {
@@ -2368,6 +3004,381 @@ class AgentToolHost(
         return ToolOutcome(header + "\n" + segment)
     }
 
+    override suspend fun documentExtract(
+        path: String,
+        id: String,
+        file: String,
+        format: String,
+        offset: Int,
+        limit: Int,
+    ): ToolOutcome {
+        val conv = currentTaskId()
+        val workDir = linux.workDir(currentWorkspaceId())
+        val formatHint = format.trim().ifEmpty { "auto" }
+        val entryPath = file.trim()
+        val lineLimit = limit.coerceIn(1, DocumentExtractView.MAX_LINE_LIMIT)
+        if (id.isNotEmpty()) {
+            val record = resolveRecord(id)
+                ?: return ToolOutcome(
+                    "错误码：ERR_NOT_FOUND\n检测到：当前会话收件箱中没有附件编号 " + id + "。\n" +
+                        "建议：先用 attachment_list 查看当前会话的附件编号，再用返回的 id 重试。",
+                    true,
+                )
+            if (record.missing) {
+                return ToolOutcome(
+                    "错误码：ERR_NOT_FOUND\n检测到：附件 " + id + " 是历史引用，收件箱记录缺失（" + record.missingReason + "）。\n" +
+                        "建议：" + missingActionHint + "，或重新发送该文件。",
+                    true,
+                )
+            }
+            val source = inbox().sourceFile(conv, record)
+            if (!source.isFile) {
+                return ToolOutcome(
+                    "错误码：ERR_NOT_FOUND\n检测到：附件 " + record.originalName + "（id " + id + "）的原件不在收件箱缓存中。\n" +
+                        "建议：重新发送该附件后再提取。",
+                    true,
+                )
+            }
+            val docFormat = DocumentBodyExtractor.documentFormat(record.originalName)
+            val isDocumentExt = docFormat in setOf("docx", "xlsx", "pptx", "odt", "ods", "odp", "pdf", "legacy")
+            val isText = record.mainType == AttachmentType.TEXT && !isDocumentExt
+            if (!isText && !isDocumentExt) {
+                if (record.mainType == AttachmentType.ARCHIVE || archiveCandidate(source, record.originalName)) {
+                    return archiveResponse(
+                        source = source,
+                        originalName = record.originalName,
+                        sourceLabel = "附件 " + record.originalName + "（id " + record.id + "）",
+                        file = entryPath,
+                        formatHint = formatHint,
+                        offset = offset,
+                        limit = lineLimit,
+                        conv = conv,
+                        workDir = workDir,
+                    )
+                }
+                return ToolOutcome(
+                    "错误码：ERR_UNSUPPORTED\n检测到：附件 " + record.originalName + " 的类型是 " + record.mainType + "，不是文档、文本或压缩包。\n" +
+                        "建议：图片用 image_slice，文本用 attachment_read，压缩包用 document_extract 查看清单。",
+                    true,
+                )
+            }
+            if (entryPath.isNotEmpty()) {
+                return ToolOutcome(
+                    "错误码：ERR_UNSUPPORTED\n检测到：file 参数只适用于压缩包，当前附件是 " + docFormat + "。\n" +
+                        "建议：去掉 file 参数，直接用 offset/limit 分页读取。",
+                    true,
+                )
+            }
+            return extractDocumentResponse(
+                source = source,
+                originalName = record.originalName,
+                sourceLabel = "附件 " + record.originalName + "（id " + record.id + "）",
+                formatHint = formatHint,
+                offset = offset,
+                limit = lineLimit,
+                conv = conv,
+                workDir = workDir,
+                textInput = isText,
+            )
+        }
+
+        val guest = ContainerFiles.resolveWorkPath(path)
+            ?: return ToolOutcome(
+                "错误码：ERR_INVALID_PATH\n检测到：路径 " + path + " 不合法，或位于当前工作区之外。\n" +
+                    "建议：传相对 /root 的路径或 /root/... 绝对路径（例如 /root/蓝图副本.docx）；可先用 list_dir 或 find_files 查找。",
+                true,
+            )
+        if (guest == ContainerFiles.HOME) {
+            return ToolOutcome(
+                "错误码：ERR_INVALID_PATH\n检测到：path 指向工作区根目录 /root。\n建议：请指定具体文档文件路径。",
+                true,
+            )
+        }
+        val relative = guest.removePrefix("/root").trimStart('/')
+        val base = workDir.canonicalFile
+        val local = runCatching { File(base, relative).canonicalFile }.getOrNull()
+            ?: return ToolOutcome("错误码：ERR_INVALID_PATH\n检测到：路径 " + path + " 无法解析。\n建议：确认路径写法（相对 /root 或 /root/...）。", true)
+        val basePath = base.toPath()
+        if (local.toPath() != basePath && !local.toPath().startsWith(basePath)) {
+            return ToolOutcome(
+                "错误码：ERR_INVALID_PATH\n检测到：路径 " + path + " 解析后超出当前工作区（可能是符号链接指向工作区外）。\n" +
+                    "建议：改用工作区内文件的真实路径。",
+                true,
+            )
+        }
+        if (!local.isFile) {
+            return ToolOutcome(
+                "错误码：ERR_NOT_FOUND\n检测到：工作区内不存在文件 " + path + "（或不是普通文件）。\n" +
+                    "建议：确认路径相对 /root，可先用 list_dir 或 find_files 查找；已导入的附件也可能在本对话目录 /root/.riolu/chats/ 下。",
+                true,
+            )
+        }
+        if (archiveCandidate(local, local.name)) {
+            return archiveResponse(
+                source = local,
+                originalName = local.name,
+                sourceLabel = guest,
+                file = entryPath,
+                formatHint = formatHint,
+                offset = offset,
+                limit = lineLimit,
+                conv = conv,
+                workDir = workDir,
+            )
+        }
+        if (entryPath.isNotEmpty()) {
+            return ToolOutcome(
+                "错误码：ERR_UNSUPPORTED\n检测到：file 参数只适用于压缩包，当前文件不是压缩包。\n" +
+                    "建议：去掉 file 参数，直接用 offset/limit 分页读取。",
+                true,
+            )
+        }
+        return extractDocumentResponse(
+            source = local,
+            originalName = local.name,
+            sourceLabel = guest,
+            formatHint = formatHint,
+            offset = offset,
+            limit = lineLimit,
+            conv = conv,
+            workDir = workDir,
+            textInput = false,
+        )
+    }
+
+    /** 判断文件是否应按压缩包处理：已接入的文档格式不进入此路径，避免 OOXML 退回条目清单 */
+    private fun archiveCandidate(source: File, originalName: String): Boolean {
+        if (DocumentBodyExtractor.documentFormat(originalName) in setOf("docx", "xlsx", "pptx", "odt", "ods", "odp", "pdf", "legacy")) {
+            return false
+        }
+        val header = ByteArray(8)
+        val read = runCatching { source.inputStream().use { it.read(header) } }.getOrDefault(0)
+        if (read >= 2 && header[0] == 'P'.code.toByte() && header[1] == 'K'.code.toByte()) return true
+        val ext = originalName.substringAfterLast('.', "").lowercase()
+        return ext in setOf("zip", "apk", "jar", "war", "aab", "apks", "xapk", "epub", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar")
+    }
+
+    /** 压缩包统一入口：file 非空按单文件分页取件；否则清单先行；改名 Office 包自动转交文档解析 */
+    private fun archiveResponse(
+        source: File,
+        originalName: String,
+        sourceLabel: String,
+        file: String,
+        formatHint: String,
+        offset: Int,
+        limit: Int,
+        conv: String,
+        workDir: File,
+    ): ToolOutcome {
+        if (file.isNotEmpty()) {
+            return extractArchiveEntry(source, sourceLabel, file, offset, limit, conv, workDir)
+        }
+        val manifest = ArchiveExtractor.inspect(source)
+        if (manifest.errorCode.isNotBlank()) return ToolOutcome(manifest.error, true)
+        if (manifest.officeFormat.isNotBlank()) {
+            if (formatHint == "auto" || formatHint == manifest.officeFormat) {
+                return extractDocumentResponse(
+                    source = source,
+                    originalName = originalName,
+                    sourceLabel = sourceLabel,
+                    formatHint = manifest.officeFormat,
+                    offset = offset,
+                    limit = limit,
+                    conv = conv,
+                    workDir = workDir,
+                    textInput = false,
+                )
+            }
+            return ToolOutcome(
+                "错误码：ERR_TYPE_MISMATCH\n检测到：压缩包内实际是 Office 包（office." + manifest.officeFormat +
+                    "），但 format 指定为 " + formatHint + "。\n" +
+                    "建议：改用 format=" + manifest.officeFormat + " 或去掉 format 重试；查看条目清单请去掉 format 并传 file 参数。",
+                true,
+            )
+        }
+        if (formatHint != "auto") {
+            return ToolOutcome(
+                "错误码：ERR_TYPE_MISMATCH\n检测到：这是普通压缩包（共 " + manifest.totalCount +
+                    " 个条目），不是 " + formatHint + " 文档。\n" +
+                    "建议：去掉 format 查看压缩包清单；单文件用 document_extract(file=\"相对路径\", offset=1, limit=200) 读取。",
+                true,
+            )
+        }
+        return ToolOutcome(ArchiveExtractor.renderManifestPage(manifest, originalName, source.length(), offset, limit))
+    }
+
+    /** 读取压缩包内单个条目：文本按行分页并写正文副本，二进制只返回元信息 */
+    private fun extractArchiveEntry(
+        source: File,
+        sourceLabel: String,
+        file: String,
+        offset: Int,
+        limit: Int,
+        conv: String,
+        workDir: File,
+    ): ToolOutcome {
+        val entry = ArchiveExtractor.readEntry(source, file)
+        if (entry.errorCode.isNotBlank()) return ToolOutcome(entry.error, true)
+        if (entry.kind == "binary") return ToolOutcome(ArchiveExtractor.renderBinaryInfo(entry))
+        val text = entry.text.orEmpty()
+        val label = sourceLabel + " :: " + entry.path
+        if (text.isEmpty()) {
+            val emptyPage = DocumentExtractView.Page(
+                body = "",
+                startLine = offset.coerceAtLeast(1),
+                endLine = 0,
+                totalLines = 0,
+                copyLines = 0,
+                stoppedByChars = false,
+                partialLine = false,
+                nextOffset = null,
+            )
+            val rendered = DocumentExtractView.render(
+                page = emptyPage,
+                sourceLabel = label,
+                format = "zip 条目",
+                sizeBytes = entry.size,
+                detail = "条目 " + entry.path + " · 编码 " + entry.charset,
+                copyGuestPath = null,
+                truncated = entry.truncated,
+                limit = limit,
+                emptyNote = entry.notes.joinToString("；").ifBlank { "（该条目为空文件）" },
+                structureNote = "压缩包内条目：" + entry.path,
+            )
+            return ToolOutcome(rendered)
+        }
+        val chatCopyGuest = runCatching {
+            val chatDir = ConversationFiles.ensure(workDir, conv)
+            val prefix = source.name.substringBeforeLast('.', source.name).ifBlank { "archive" }
+            val copyName = ConversationFiles.safeFileName(prefix + "-" + entry.path)
+            val chatFile = File(chatDir, copyName)
+            chatFile.writeText(text)
+            ConversationFiles.containerDir(conv) + "/" + chatFile.name
+        }.getOrNull()
+        val page = DocumentExtractView.page(text = text, totalLines = entry.totalLines, offset = offset, limit = limit)
+        val start = offset.coerceAtLeast(1)
+        if (page.copyLines > 0 && start > page.copyLines) {
+            return ToolOutcome("offset=" + start + " 超出条目正文行数（共 " + page.copyLines + " 行），请把 offset 调到 1-" + page.copyLines + "。")
+        }
+        val detailParts = mutableListOf("条目 " + entry.path, "编码 " + entry.charset)
+        entry.notes.filter { it.isNotBlank() }.forEach { detailParts += it }
+        val rendered = DocumentExtractView.render(
+            page = page,
+            sourceLabel = label,
+            format = "zip 条目",
+            sizeBytes = entry.size,
+            detail = detailParts.joinToString(" · "),
+            copyGuestPath = chatCopyGuest,
+            truncated = entry.truncated,
+            limit = limit,
+            structureNote = "压缩包内条目：" + entry.path,
+        )
+        return ToolOutcome(rendered)
+    }
+
+    /** document_extract 的统一执行与输出：文档走同一解析管线，文本走归一化，正文副本写入本对话目录 */
+    private fun extractDocumentResponse(
+        source: File,
+        originalName: String,
+        sourceLabel: String,
+        formatHint: String,
+        offset: Int,
+        limit: Int,
+        conv: String,
+        workDir: File,
+        textInput: Boolean,
+    ): ToolOutcome {
+        val result: DocumentExtractResult = if (textInput) {
+            val normalized = TextNormalizer.normalize(source.readBytes(), originalName)
+            if (normalized.text.isEmpty()) {
+                val note = normalized.notes.joinToString("；").ifBlank { "文件为空或不是可读文本" }
+                return ToolOutcome(
+                    "错误码：ERR_NO_TEXT_PART\n检测到：附件 " + originalName + " 归一化后没有可读文本（" + note + "）。\n" +
+                        "建议：该附件可能不是文本文件，请用 attachment_read 或 attachment_inspect 查看说明。",
+                    true,
+                )
+            }
+            DocumentExtractResult(
+                format = "text",
+                text = normalized.text,
+                structureCount = normalized.lineCount,
+                status = AttachmentStatus.UNDERSTANDABLE,
+                error = "",
+                truncated = normalized.truncated,
+                totalLines = normalized.totalLines,
+                errorCode = "",
+                detail = "文本归一化",
+                structureNote = "已按文本归一化，共 " + normalized.totalLines + " 行",
+            )
+        } else {
+            DocumentBodyExtractor.extract(source, originalName, formatHint)
+        }
+        if (result.status == AttachmentStatus.FAILED || (result.text == null && result.errorCode.isNotEmpty())) {
+            val message = result.error.ifBlank { "错误码：" + result.errorCode + "\n文档提取失败。" }
+            return ToolOutcome(message, true)
+        }
+        if (result.text == null) {
+            val emptyPage = DocumentExtractView.Page(
+                body = "",
+                startLine = offset.coerceAtLeast(1),
+                endLine = 0,
+                totalLines = 0,
+                copyLines = 0,
+                stoppedByChars = false,
+                partialLine = false,
+                nextOffset = null,
+            )
+            val rendered = DocumentExtractView.render(
+                page = emptyPage,
+                sourceLabel = sourceLabel,
+                format = result.format,
+                sizeBytes = source.length(),
+                detail = result.detail,
+                copyGuestPath = null,
+                truncated = false,
+                limit = limit,
+                emptyNote = result.error.ifBlank { "（未发现文本部件）" },
+                structureNote = result.structureNote,
+                profileNote = result.profileNote,
+            )
+            return ToolOutcome(rendered)
+        }
+        val chatCopyGuest = runCatching {
+            val chatDir = ConversationFiles.ensure(workDir, conv)
+            val fileName = if (result.format == "text") {
+                ConversationFiles.textCopyName(originalName)
+            } else {
+                ConversationFiles.documentCopyName(originalName)
+            }
+            val chatFile = File(chatDir, fileName)
+            chatFile.writeText(result.text)
+            ConversationFiles.containerDir(conv) + "/" + chatFile.name
+        }.getOrNull()
+        val page = DocumentExtractView.page(
+            text = result.text,
+            totalLines = result.totalLines,
+            offset = offset,
+            limit = limit,
+        )
+        val start = offset.coerceAtLeast(1)
+        if (page.copyLines > 0 && start > page.copyLines) {
+            return ToolOutcome("offset=" + start + " 超出正文行数（共 " + page.copyLines + " 行），请把 offset 调到 1-" + page.copyLines + "。")
+        }
+        val rendered = DocumentExtractView.render(
+            page = page,
+            sourceLabel = sourceLabel,
+            format = result.format,
+            sizeBytes = source.length(),
+            detail = result.detail,
+            copyGuestPath = chatCopyGuest,
+            truncated = result.truncated,
+            limit = limit,
+            structureNote = result.structureNote,
+            profileNote = result.profileNote,
+        )
+        return ToolOutcome(rendered)
+    }
+
     override suspend fun attachmentImport(id: String, targetPath: String): ToolOutcome {
         val conv = currentTaskId()
         val box = inbox()
@@ -2380,8 +3391,15 @@ class AgentToolHost(
         if (!source.isFile) return ToolOutcome("附件原件已不存在，无法导入：${record.originalName}", true)
 
         val workDir = linux.workDir(currentWorkspaceId())
-        val guest = ContainerFiles.resolveWorkPath(targetPath.ifBlank { record.originalName })
-            ?: return ToolOutcome("目标路径不合法：只能导入到容器工作目录 /root 下。", true)
+        val explicitTarget = targetPath.trim()
+        val defaulted = explicitTarget.isEmpty()
+        val guest = if (defaulted) {
+            ConversationFiles.ensure(workDir, conv)
+            ConversationFiles.defaultImportGuestPath(conv, record.originalName)
+        } else {
+            ContainerFiles.resolveWorkPath(explicitTarget)
+                ?: return ToolOutcome("目标路径不合法：只能导入到容器工作目录 /root 下。", true)
+        }
         if (guest == ContainerFiles.HOME) return ToolOutcome("导入目标不能是工作区根目录本身，请指定具体文件路径。", true)
 
         val relative = guest.removePrefix("/root").trimStart('/')
@@ -2395,7 +3413,7 @@ class AgentToolHost(
         val overwrite = localTarget.exists()
         localTarget.parentFile?.mkdirs()
         runCatching { source.copyTo(localTarget, overwrite = true) }
-            .onFailure { return ToolOutcome("导入工作区失败：" + (it.message ?: "写入出错"), true) }
+            .onFailure { return ToolOutcome("导入文件失败：" + (it.message ?: "写入出错"), true) }
 
         val updated = record.copy(
             products = record.products + ("workspace_import" to guest),
@@ -2404,7 +3422,9 @@ class AgentToolHost(
         )
         box.upsert(conv, updated)
         val action = if (overwrite) "覆盖" else "导入"
-        return ToolOutcome("已${action}到工作区：" + displayWorkPath(guest) + "（" + formatBytes(source.length()) + "）。普通提取产物保留在附件缓存，未写入长期记忆。")
+        val targetLabel = if (defaulted) "本对话文件目录" else "工作区"
+        val hint = if (defaulted) "该文件只跟随本对话，不进入项目根目录；用户未指定去留时可在收尾汇总询问。" else ""
+        return ToolOutcome("已${action}到${targetLabel}：" + displayWorkPath(guest) + "（" + formatBytes(source.length()) + "）。${hint}普通提取产物保留在附件缓存，未写入长期记忆。")
     }
 
     /**

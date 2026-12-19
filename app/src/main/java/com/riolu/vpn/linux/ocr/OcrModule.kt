@@ -5,6 +5,7 @@ import com.riolu.vpn.linux.module.ModuleLifecycle
 import com.riolu.vpn.linux.module.ModuleManifest
 import com.riolu.vpn.linux.module.ModuleResourceLimits
 import com.riolu.vpn.linux.module.ModuleState
+import java.io.File
 
 /**
  * OCR 独立模块外壳。
@@ -19,7 +20,7 @@ class OcrModule(
 ) : ModuleLifecycle {
 
     /** 模块独立数据与日志目录，不与 PG 数据目录混用 */
-    val dataDir: String get() = "/var/lib/riolu/ocr"
+    val dataDir: String get() = OcrRuntimeProbe.CONTAINER_DATA_DIR
 
     override fun manifest(): ModuleManifest = ModuleManifest(
         id = "ocr",
@@ -40,10 +41,14 @@ class OcrModule(
 
     override fun startCommand(): List<String> = listOf(
         "$dataDir/bin/ocr-runtime",
+        "--check",
         "--workdir", dataDir,
         "--model", artifact.recModel,
         "--dict", artifact.dict,
     )
+
+    /** 识别单个受控任务的命令行：任务内容写 JSON 文件，参数走独立数组 */
+    fun recognizeCommand(taskFile: String): List<String> = OcrRuntimeProbe.recognizeArgv(taskFile, dataDir)
 
     override fun stopCommand(): List<String> = listOf(
         "$dataDir/bin/ocr-runtime",
@@ -55,6 +60,12 @@ class OcrModule(
             ModuleHealth(false, "OCR 模型产物尚未就绪，缺少固定版本与 SHA-256")
         readySignal -> ModuleHealth(true, reason.ifBlank { "OCR 运行时已响应" })
         else -> ModuleHealth(false, reason.ifBlank { "OCR 运行时尚未就绪" })
+    }
+
+    /** 按磁盘上的模块文件与安装标记核验健康状态；未安装或产物缺失都如实返回未就绪 */
+    fun probeHealth(rootfsDir: File): ModuleHealth {
+        val status = OcrRuntimeProbe.probe(rootfsDir, artifact)
+        return healthCheck(status.ready, status.reason)
     }
 
     override fun backupCommand(): List<String> = listOf(

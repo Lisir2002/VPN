@@ -72,6 +72,22 @@ class AgentPromptBuilderTest {
     }
 
     @Test
+    fun 对话文件目录与提问规则进入动态上下文() {
+        val context = fullContext().copy(
+            conversationPath = "/root/.riolu/chats/conv-1",
+            toolNames = fullContext().toolNames + setOf("attachment_import", "attachment_extract"),
+        )
+        val prompt = AgentPromptBuilder().build(context)
+        assertTrue(prompt.dynamicText.contains("本对话文件目录：/root/.riolu/chats/conv-1"))
+        assertTrue(prompt.dynamicText.contains("根目录只放用户明确要求保存的项目文件"))
+        assertTrue(prompt.text.contains("不传 target 时默认放进本对话文件目录"))
+        assertTrue(prompt.dynamicText.contains("保留在会话目录"))
+        assertTrue(prompt.dynamicText.contains("移到项目工作区"))
+        assertTrue(prompt.dynamicText.contains("删除副本"))
+        assertTrue(prompt.dynamicText.contains("未回答按保留处理"))
+    }
+
+    @Test
     fun 纯聊天不注入工具相关区块() {
         val context = AgentPromptContext(
             nowMillis = fixedTime(),

@@ -1,5 +1,7 @@
 package com.riolu.vpn.linux.module
 
+import com.riolu.vpn.linux.ocr.OcrModule
+
 /**
  * 模块注册表与统一生命周期入口。
  *
@@ -36,14 +38,22 @@ class ModuleManager(private val modules: List<ModuleLifecycle> = emptyList()) {
     /** 启动指定模块并返回更新后的状态；模块不存在返回 null */
     fun start(id: String): ModuleStatus? {
         val module = module(id) ?: return null
-        if (module is PgsqlModule) module.mark(ModuleState.Starting)
+        when (module) {
+            is PgsqlModule -> module.mark(ModuleState.Starting)
+            is OcrModule -> module.mark(ModuleState.Starting)
+            else -> Unit
+        }
         return statuses().firstOrNull { it.id == id }
     }
 
     /** 停止指定模块并返回更新后的状态；模块不存在返回 null */
     fun stop(id: String): ModuleStatus? {
         val module = module(id) ?: return null
-        if (module is PgsqlModule) module.mark(ModuleState.Stopping)
+        when (module) {
+            is PgsqlModule -> module.mark(ModuleState.Stopping)
+            is OcrModule -> module.mark(ModuleState.Stopping)
+            else -> Unit
+        }
         return statuses().firstOrNull { it.id == id }
     }
 }

@@ -1,13 +1,17 @@
 package com.riolu.vpn.linux.ocr
 
+import org.json.JSONObject
+
 /**
  * OCR 运行时与模型产物声明。
  *
  * 选型按“轻量档效果优先”：检测/识别优先 PP-OCRv6 small 级，后端使用可移植的 ONNX Runtime；
  * tiny 档作为备选，Tesseract 在中文截图、代码与表格上偏弱，仅作对照不入选。
  *
- * 真实 arm64 产物尚未在本环境构建，[sha256] 标记为 pending-build；产物构建完成后必须回填
- * 模型、字典、SHA-256 与许可证，不在缺少产物时编造校验值。
+ * [sha256] 是运行时、模型与字典整包归档的 SHA-256，与可选组件清单 linux-modules.json 中
+ * 的包校验值保持一致。真实 arm64 产物尚未在本环境构建，默认值标记为 pending-build；
+ * 产物构建完成后由 scripts/ocr/build-ocr-runtime.sh --update-assets 回填到
+ * assets/ocr/ocr-manifest.json，运行期再通过 OcrModels.fromManifestJson 读取。
  */
 data class OcrArtifact(
     val engine: String,
@@ -55,4 +59,35 @@ object OcrModels {
     /** 真实产物 SHA-256 是否已回填；未回填时界面必须提示 OCR 模块未就绪 */
     fun sha256Resolved(artifact: OcrArtifact): Boolean =
         artifact.sha256.isNotBlank() && artifact.sha256 != "pending-build"
+
+    /**
+     * 从 assets/ocr/ocr-manifest.json 的文本解析强度更高优先级的产物声明。
+     * 缺少模型名或字典时返回 null，由调用方回退到默认声明而不是编造字段。
+     */
+    fun fromManifestJson(text: String): OcrArtifact? {
+        val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        val models = root.optJSONObject("models")
+        val modelVersion = root.optString("modelVersion").trim()
+        val det = root.optString("detModel").trim()
+            .ifBlank { models?.optString("det").orEmpty().trim() }
+        val rec = root.optString("recModel").trim()
+            .ifBlank { models?.optString("rec").orEmpty().trim() }
+        val dict = root.optString("dict").trim()
+            .ifBlank { models?.optString("dict").orEmpty().trim() }
+        if (modelVersion.isEmpty() || det.isEmpty() || rec.isEmpty() || dict.isEmpty()) return null
+        val sha = root.optString("sha256").trim()
+            .ifBlank { models?.optString("sha256").orEmpty().trim() }
+        val engine = root.optString("engine").trim().ifBlank { "onnxruntime" }
+        return OcrArtifact(
+            engine = engine,
+            modelVersion = modelVersion,
+            detModel = det,
+            recModel = rec,
+            dict = dict,
+            sha256 = sha,
+            license = root.optString("license").trim(),
+            sourceUrl = root.optString("sourceUrl").trim(),
+            arm64 = root.optBoolean("arm64", true),
+        )
+    }
 }

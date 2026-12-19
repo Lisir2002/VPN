@@ -6,7 +6,7 @@
 
 本批在既有会话附件链路之上落地：
 
-1. 多模态协议适配与图片预算：OpenAI Chat Completions、OpenAI Responses、Anthropic、Gemini 四类请求的图片内容块；历史图片保留与退化。
+1. 多模态协议适配与图片预算：OpenAI Chat Completions、OpenAI Responses、Anthropic、Gemini 四类请求的图片内容块；历史图片与工具图片全部保留（不限制单轮张数）；视频元数据/抽帧/软字幕链路。
 2. 文本/代码归一化：编码探测、二进制识别、语言标注、表格结构、分段截断与按需行段读取。
 3. 模块外壳：`ModuleManager` 与 `PgsqlModule` 统一生命周期、目录、健康检查、备份回滚与升级边界；物理数据不搬迁。
 4. OCR 独立模块骨架：受控任务契约、错误分类、资源限制、独立 sysroot 清单与构建/冒烟脚本。
@@ -51,13 +51,15 @@
 
 纯函数 `ImageBudget.plan`：
 
-- 单轮最多 8 张图片；最近 2 个用户轮保留原图，更早用户轮退化为附件引用占位说明。
+- 不限制单轮图片张数，也不按历史轮次裁剪：所有能编码的历史图片与工具结果图片都随请求发送；仅保留单张图片编码前的原始字节上限，编码失败或原件不可编码时写退化说明（保留附件编号）。
 - 编码结果不写入消息存储；发请求时按附件 id 从会话 inbox 现读并编码。消息库只持久化附件引用。
-- 工具调用轮与历史压缩路径不丢当前用户图片；历史图片在退化占位中保留附件编号，可经 `attachment_inspect` / `attachment_read` 读取。工具结果图片占满单轮预算时，原图概览让位给同一附件的切片，切片图像仍保留来源信息。
-- 工具结果图片预算 `ToolMediaBudget.plan` 与请求级 `planTurnImages`：工具切片和历史附件共用单轮 8 张上限，按最新工具结果优先保留；被挤出的图片在对应工具结果文本里说明省略张数。
+- 历史用户轮图片全部保留；仅当某条消息的图片无法编码时退化为附件引用占位说明，仍保留附件编号供 `attachment_inspect` / `attachment_read` 读取。
+- 工具结果图片预算 `ToolMediaBudget.plan` 与请求级 `planTurnImages`：保留全部可发送图像，不再按张数省略；请求构建仍生成“切片上下文清单”，标明当前请求可见/已返回但已滑出上下文/尚未返回块，供上下文压缩或外部截断后按台账缺口重取。
+- rc85 起取消单轮图片张数限制（`ImageBudget.MAX_IMAGES_PER_TURN` 与 `KEEP_IMAGE_TURNS` 已删除），`image_slice` 与 `video_frames` 默认返回全部剩余切片/帧，也可用 `limit` 分段。
 - `image_slice` 返回的切片图像进入 `ToolOutcome.media` → Code Mode `CodeExecutionResult.media` → `AiToolResult.media`；协议适配：OpenAI Chat / Responses 在工具结果之后追加带 `image_url` / `input_image` 的用户消息，Anthropic 写入 `tool_result` 图文内容数组，Gemini 把 `inlineData` 追加到同一 user 轮的全部 `functionResponse` 之后。
 - rc83 坐标与预览策略：长图历史附件改为 `MediaTier.COVER` 首屏部分预览（1080×1536，`MediaMapping.partial=true`），`historyText` 在图注里明确“长图首屏预览说明（部分预览，不是完整原图）”并指引 `image_slice` 分页续取；工具图片图注 `toolMediaCaption` 附上源图坐标、输出尺寸、scale、原图尺寸与换算公式。
-- rc84 切片可观测性：`EncodedMedia` 携带切片来源/块号/总块数/计划标识；请求构建时按实际预算生成“切片上下文清单”，标明当前请求可见块、已返回但已滑出上下文的块与尚未返回块，被省略的工具结果文本列出缺失块区间并给出 `cursor=首块序号-1` 重取指引；`image_slice` 回执与 `attachment_inspect` 展示按 `planTag` 汇总的切片台账（已返回/尚未返回区间），块数与区间均按当前图片尺寸动态计算。切片分页参数 `cursor/limit/block_height/overlap` 与 `SliceRecord` 的 `outputWidth/outputHeight/scale/planTag/totalBlocks` 字段在请求构建与存储层均有单测覆盖。
+- rc84 切片可观测性：`EncodedMedia` 携带切片来源/块号/总块数/计划标识；请求构建时按实际预算生成“切片上下文清单”，标明当前请求可见块、已返回但已滑出上下文的块与尚未返回块，若外部截断导致旧图滑出可按缺口用 `cursor=首块序号-1` 重取；`image_slice` 回执与 `attachment_inspect` 展示按 `planTag` 汇总的切片台账（已返回/尚未返回区间），块数与区间均按当前图片尺寸动态计算。切片分页参数 `cursor/limit/block_height/overlap` 与 `SliceRecord` 的 `outputWidth/outputHeight/scale/planTag/totalBlocks` 字段在请求构建与存储层均有单测覆盖。
+- rc85 视频附件链路：纯 JDK 的 `VideoProbe` 解析 MP4/MOV（ISO BMFF）与 MKV/WebM（EBML）元数据（时长、分辨率、旋转、帧率、编码、音轨/字幕轨摘要），并按样本提取文本型软字幕（MP4 tx3g/mov_text/wvtt、MKV SRT/ASS/SSA/WebVTT）；应用内解析失败时由 `AndroidVideoSupport` 的 MediaMetadataRetriever/MediaExtractor 兜底并标注来源，仍失败明确返回未解析与原因。`video_frames` 用 `VideoFramePlan` 按固定间隔均匀抽帧（默认 30 秒、间隔 1–600 秒、单计划上限 600 帧、采样时间点严格小于结束时间），`AndroidVideoSupport.extractFrame` 解码并按图片编码策略缩放为 JPEG，经 `ToolOutcome.media` 复用图片多模态通道；返回帧台账（单位为帧数）与内容通道状态（元数据/画面/音频/字幕以及内容可读性 0% 或部分）。`attachment_inspect`/`attachment_extract` 输出视频/音频真实元数据与软字幕文本产物（`subtitle_text`），未解析时明确写未解析；音频转写（ASR）声明依赖未就绪，不生成虚假转写。
 
 ### 2.4 图片解码实现位置
 
@@ -81,6 +83,11 @@ Android 侧解码、EXIF 方向校正、缩放与转码在 `AndroidImageEncoder.
 
 - 归一化副本写在附件缓存 sidecar（`<attachmentId>-text.txt`），不写入工作区。
 - 既有 `attachment_extract` 生成文本副本并标注语言；新增 `attachment_read` 职责单一的行段读取工具（`start_line` / `end_line`），不做万能 action。
+- rc85 压缩包清单与单文件取件：`ArchiveExtractor` 纯 JDK 实现压缩包清单检查与单文件读取，`attachment_inspect`/`attachment_extract` 输出逐文件清单（目录/文本/二进制/未判定、大小、文本行数、编码；二进制按魔数识别并只回元信息），`document_extract` 增加 `file` 参数按条目分页取件（1 起始，正文副本写对话目录），清单 footer 以条目数计并注明“不是文本行数”，单文件 footer 用该条目文本行数；改名成 .zip 的 Office 包识别为 `office.*` 并自动转交文档解析；越界路径条目拒绝解析，单条 2 MB/总扫描 32 MB 限额。
+- rc85 document_extract 正文读取：新增 `document_extract(path | id, file, format, offset, limit)`，复用 `DocumentBodyExtractor` 与 `DocumentExtractView`：OOXML/ODF 按扩展名归 DOCUMENT（历史记录按扩展名兜底，archiveListing 不再覆盖）；pptx 按 `presentation.xml` 的 `sldIdLst` 顺序解析并报告空页，xlsx 按 `workbook.xml` 保留表名与顺序并报告空表，docx 保留 tab/换行，PDF 逐页检测无文本页；输出三段式（`[正文] + --- + 行段：X–Y / 总行数 · truncated（行号从 1 起）+ 源 + 结构 + 正文副本 + 续读`），正文副本写入本对话目录供 `read_file` 续读；失败统一 `错误码 + 检测到的事实 + 建议`（ERR_ENCRYPTED / ERR_TYPE_MISMATCH / ERR_UNSUPPORTED / ERR_CORRUPT / ERR_NO_TEXT_PART，其中空文本部件附检测到的部件列表）。
+- rc85 xlsx 表格读取增强：公式单元格与字面量显式区分（有缓存输出计算值；无缓存输出 `=公式` 或 `=[公式无缓存]`；结构行给 `值类型：全部字面量 / 含 N 个公式（M 个已取缓存计算值，K 个无缓存结果）`，`attachment_inspect` 记录 `formulaCells/formulaCached/formulaUncached` 与文档结构）；按单元格列引用对齐空列，单元格内换行/制表符转义避免行列错位；多工作表结构行给各表起始行号；附轻量分析摘要（表头、列类型、空值、去重上限 1000、可识别日期范围、首尾样本；最多 3 表 × 前 10 列）。
+- rc85 对话文件目录与文件去留询问：工作区内新增隐藏目录 `/root/.riolu/chats/<会话id>/`，`attachment_import` 不传 `target` 时默认复制到这里（显式路径仍落项目工作区），`attachment_extract` 的文本/文档正文副本同步写入该目录并返回 `chat_copy` 路径；提示词注入本对话文件目录与规则，收尾时若目录里有用户尚未决定去留的文件，用 `ask_user` 一次性汇总询问（保留在会话目录 / 移到项目工作区 / 删除副本），未回答或取消按保留处理、不自动删除。
+- rc85 完备性可当场断言：`attachment_extract` 返回尾部附加完整性标记（统一为 1 起始：`行段：1–137 / 137（行号从 1 起） · truncated: false`，截断时给出副本保留行数与原文总行数）；文档类附件内联正文首页，`attachment_inspect` 把 Office 类型细化为 `office.docx` 等并提示正文用 `document_extract`；`attachment_inspect` 同步展示文本/文档正文完整性行，能力说明按实际 `truncated` 状态条件化显示，未截断时明确写“本次未截断（truncated: false），副本即全文”，不再无条件提示“超长内容已截断”。附件工具缺 `id` 时的错误信息明确提示参数名必须是 `id`。
 - 工具清单、CodeMode 分组与关键词、提示词说明同步更新。
 
 ## 四、模块外壳与隔离边界
@@ -118,19 +125,23 @@ proot 不是强安全沙箱。模块隔离目标是生命周期、依赖、数�
 - PaddleOCR 检测模型尺寸/Hmean：https://www.paddleocr.ai/main/en/version3.x/module_usage/text_detection.html
 - PP-OCRv6 论文：https://arxiv.org/pdf/2606.13108v1.pdf
 
-### 5.2 运行时契约
+### 5.2 运行时契约与适配链路
 
-- 输入：任务目录、图片或渲染页；参数走 argv 数组或受控任务文件，禁止拼接 shell 字符串。
-- 输出 JSON：全文、行块（文本、置信度、坐标、页码）、引擎/模型版本、耗时、失败项。
-- 错误分类：引擎缺失、文件损坏、文档加密、无文本层、页数超限、已取消、未知。
-- 限制：线程/内存上限、超时、临时目录隔离与清理、并发上限、取消信号。
-- 扫描 PDF 先由 PDF 能力渲染页面图片，再送入 OCR。
+- 宿主接口：`OcrHost` 提供 rootfs 是否安装、宿主 rootfs 路径、容器可读的共享临时目录（对应容器 `/tmp`）与容器命令执行；`LinuxEnv` 实现该接口，`AgentToolHost` 通过 `OcrAdapterFactory.create(linux, linux.ocrArtifact())` 取得真实适配器。
+- 输入：`LinuxOcrAdapter` 把图片原件复制到共享临时目录 `/tmp/ocr/ocr-<任务id>/input.<扩展名>`，写入受控任务 JSON（`inputs`、`limits`、`tempDir`、`cancelled`），再以 shell 安全转义后的 argv 调用 `/var/lib/riolu/ocr/bin/ocr-runtime --task /tmp/ocr/<任务id>/task.json --workdir /var/lib/riolu/ocr`；任务结束无论成功失败都清理宿主临时目录。禁止把外部输入拼进未转义的 shell 字符串。
+- 输出 JSON：引擎与模型版本、语言、耗时、状态（Ready/Partial/Failed）、全文行块（文本、置信度、坐标、页码）与失败项；适配器解析 stdout 中的 JSON 对象，输出非 JSON、退出码非零、超时（退出码 -1）与输出被截断分别给出明确失败或 Partial 状态与原因，不编造识别文本或空块。
+- 模块核验：`OcrRuntimeProbe` 核对 `assets/ocr/ocr-manifest.json` 回填的整包 SHA-256、`/var/lib/riolu/ocr/.riolu-module.json` 安装标记的 id 与 sha256、必需文件（`bin/ocr-runtime`、检测/识别模型、字典）是否存在可读且运行时是否可执行；`OcrModule.startCommand` 以 `ocr-runtime --check` 形式声明健康探针，`OcrModule.probeHealth(rootfsDir)` 复用同一核验。
+- 错误分类：引擎缺失（模块未安装/产物未发布/校验不一致）、文件损坏、文档加密、无文本层、页数超限、已取消、未知；调用失败时 `attachment_extract` 写入 `ocr.status=Failed`、`ocr.failures` 与安装入口提示，不生成 `ocr_text`/`ocr_blocks` 产物。
+- 限制：线程/内存上限、超时、临时目录隔离与清理、并发上限、取消信号，默认值见 `OcrLimits.Default`（maxThreads=2、maxMemoryMb=512、timeoutMs=60000、maxPages=20、concurrency=1）。
+- 当前仅对图片附件调用 OCR；扫描 PDF 页面渲染后送入 OCR 尚未接入，PDF 正文走 `document_extract` 文本层解析，无文本页按空页报告。
 
-### 5.3 打包与校验
+### 5.3 可选组件安装、打包与校验
 
-- 独立 sysroot 目录 `/var/lib/riolu/ocr`，模型、字典、ONNX Runtime 库与可执行文件不进 rootfs 的 Alpine/musl 包链，不污染 PostgreSQL 依赖闭包。
-- 固定 arm64 产物版本、模型版本、字典、SHA-256、许可证与第三方声明（NOTICE）。当前模型/字典 SHA-256 标记 `pending-build`，真实 CI 构建后回填；未回填时健康检查为未就绪，不伪造识别结果。
-- 构建脚本 `scripts/ocr/build-ocr-runtime.sh`，冒烟脚本 `scripts/ocr/smoke-ocr.sh`；本环境仅做 `bash -n` 结构校验与 JVM 单测，未做 arm64 镜像/真机验证。
+- 独立安装目录 `/var/lib/riolu/ocr`，模型、字典、ONNX Runtime 库与可执行文件不进 rootfs 的 Alpine/musl 包链，不污染 PostgreSQL 依赖闭包；环境升级时 `RootfsUpgrade.preserveData` 会保留 `/var/lib/riolu`，已安装组件随数据目录保留。
+- 可选组件清单 `assets/linux-modules.json` 声明组件 id、显示名、说明、版本、体积、下载源/镜像、SHA-256 与 `requiredFiles`；OCR 产物声明 `assets/ocr/ocr-manifest.json` 与清单 SHA-256 保持一致。当前两者均标记 `pending-build`，`LinuxModuleStore` 对未回填 SHA-256 的组件直接标记 `Unavailable`（界面“产物待发布”），不发下载请求、不伪造安装结果。
+- 下载与安装：`LinuxModuleStore` 支持多镜像轮换、`.part` 断点续传（Range）、SHA-256 校验（不通过删除重下）、暂存目录解包、核对 `requiredFiles` 后原子替换目标目录并写入 `.riolu-module.json` 标记；取消保留已下载部分为 `Paused`，失败保留原因可重试；卸载只删除该组件安装目录与缓存，不影响环境与 `PGDATA`。安装状态通过 `LinuxEnv.moduleStates`（StateFlow）实时提供给 Linux 环境页，页面逐个展示未安装/下载中/暂停/已安装/失败/产物待发布，支持按需安装、继续、取消、重试与卸载。
+- 构建脚本 `scripts/ocr/build-ocr-runtime.sh` 生成运行时目录并打包为 `riolu-ocr-<版本>-aarch64.tar.gz`（含 `bin/ocr-runtime`、`models/`、`dict/`、`libs/`、`module.json`、`third-party-versions.env`），计算归档 SHA-256 与体积并写入 `ocr-manifest.json`；加 `--update-assets` 可同时回填 `assets/ocr/ocr-manifest.json` 与 `assets/linux-modules.json`。当前 `bin/ocr-runtime` 为结构占位，真实 arm64 ONNX Runtime 推理二进制与模型/字典由 CI 替换后重新打包回填。
+- 冒烟脚本 `scripts/ocr/smoke-ocr.sh` 以 `--task` 契约执行一次受控任务并校验输出 JSON 字段。本环境已完成脚本 `bash -n` 与打包试跑、JVM 单测（组件下载/断点续传/校验失败/必需文件缺失/卸载，OCR 核验/适配解析/失败分支），未做 arm64 镜像/真机验证。
 
 ### 5.4 基准脚本与样本规范
 
@@ -148,9 +159,10 @@ proot 不是强安全沙箱。模块隔离目标是生命周期、依赖、数�
 | 工具 | 职责 | 状态 |
 | --- | --- | --- |
 | `attachment_list` | 列出会话附件与产物 | 既有，接入新归一化产物 |
-| `attachment_inspect` | 查看元信息与能力说明 | 既有 |
-| `attachment_extract` | 生成文本/文档/清单产物 | 既有，文本副本改走归一化 |
-| `attachment_read` | 按行段读取文本/代码副本 | 新增 |
+| `attachment_inspect` | 查看元信息与能力说明，压缩包附逐文件清单与条目完整性 | 既有 |
+| `attachment_extract` | 生成文本/文档/压缩包清单产物，文档类内联正文首页 | 既有，文本副本改走归一化 |
+| `attachment_read` | 按行段读取文本/代码副本（0 起始） | 新增 |
+| `document_extract` | 按路径或附件编号分页读取文档正文；压缩包清单先行并用 `file` 单文件分页取件（1 起始，含结构报告与三段式错误） | rc85 新增 |
 | `attachment_import` | 复制到工作区，需审批 | 既有 |
 
 UI 侧：图片发送、压缩/降级审批弹窗、OCR 进度/失败/重试展示对齐现有 Compose 风格；本批以链路与工具契约为主，弹窗交互待真机联调。
@@ -161,11 +173,13 @@ UI 侧：图片发送、压缩/降级审批弹窗、OCR 进度/失败/重试展�
 
 - 真实图片解码、EXIF 方向校正、压缩体积与多轮历史图片往返的真机/CI 验证。
 - OCR 引擎二进制、模型/字典产物与 SHA-256 回填；arm64 镜像构建与准确率/内存/耗时基准。
-- 降级审批弹窗与 OCR 进度/重试的界面联调。
+- 降级审批弹窗与 OCR 进度/重试的界面联调；Linux 环境页可选组件卡片的真机布局与长文本滚动验证。
+- 扫描 PDF 页面渲染后送入 OCR 的链路尚未接入。
 
 真机验证建议：
 
 1. 发送单张/多张图片，确认模型可见图片、历史第二轮图片仍在、更早轮退化为引用占位。
 2. 构造损坏图片、加密 PDF、超页数文档，确认错误分类与提示正确，附件保留不丢失。
-3. 接入真实 OCR 运行时后，跑 `scripts/ocr/smoke-ocr.sh` 与基准脚本，回填 SHA-256 与实测数据。
+3. 在 Linux 环境页验证可选组件：产物未发布时显示“产物待发布”；回填 SHA-256 并发布测试包后验证下载、取消/继续、校验失败重试、安装完成、卸载与升级环境后组件保留、状态实时刷新。
+4. 接入真实 OCR 运行时后，跑 `scripts/ocr/smoke-ocr.sh` 与基准脚本，回填 SHA-256 与实测数据。
 4. 验证供应商维度降级授权的持久化、清除与审计字段不含内容/密钥。

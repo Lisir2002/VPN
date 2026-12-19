@@ -48,6 +48,8 @@ data class AgentPromptContext(
     val model: String = "",
     val workspacePath: String = "/root",
     val workspaceName: String = "",
+    /** 当前对话专属文件目录的容器路径；为空时不注入对话文件规则 */
+    val conversationPath: String = "",
     val toolNames: Set<String> = emptySet(),
     val userInstructions: String = "",
     val workspaceInstructions: String = "",

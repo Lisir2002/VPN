@@ -2,9 +2,9 @@ package com.riolu.vpn.core.agent
 
 import com.riolu.vpn.core.agent.text.TextNormalizer
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
-import com.riolu.vpn.core.agent.multimodal.ImageBudget
 import com.riolu.vpn.core.agent.multimodal.PixelRect
 import com.riolu.vpn.core.agent.multimodal.SlicePlan
+import com.riolu.vpn.core.agent.video.VideoFramePlan
 import com.riolu.vpn.core.model.AiToolSpec
 import com.riolu.vpn.core.model.ChatOpKind
 import org.json.JSONArray
@@ -54,6 +54,9 @@ interface ToolHost {
 
     /** 在容器内读取文件：相对路径限定在 /root，也允许读取沙箱系统绝对路径；按行分页 */
     suspend fun readFile(path: String, offset: Int = 1, limit: Int = 200): ToolOutcome
+
+    /** 读取 Office/OpenDocument/PDF 的归一化正文并按行分页；path 与 id 二选一，行号 1 起始 */
+    suspend fun documentExtract(path: String, id: String, file: String, format: String, offset: Int, limit: Int): ToolOutcome
 
     /** 在容器内写入工作目录里的文件；append 为真时追加而不是覆盖 */
     suspend fun writeFile(path: String, content: String, append: Boolean = false): ToolOutcome
@@ -160,7 +163,17 @@ interface ToolHost {
         blockHeight: Int,
         overlapY: Int,
         cursor: Int = 0,
-        limit: Int = ImageBudget.MAX_IMAGES_PER_TURN,
+        limit: Int = 0,
+    ): ToolOutcome
+
+    /** 视频抽帧：按固定时间间隔均匀抽帧并缩放为 JPEG，帧图像通过 [ToolOutcome.media] 进入下一轮多模态请求 */
+    suspend fun videoFrames(
+        id: String,
+        intervalSeconds: Int,
+        startSeconds: Int,
+        endSeconds: Int,
+        cursor: Int = 0,
+        limit: Int = 0,
     ): ToolOutcome
 
     /** 用内置搜索引擎检索网页，支持域名限制、时间范围与可选正文摘录 */
@@ -256,8 +269,10 @@ object AgentTools {
         attachmentInspect(host),
         attachmentExtract(host),
         attachmentRead(host),
+        documentExtract(host),
         attachmentImport(host),
         imageSliceTool(host),
+        videoFramesTool(host),
         webSearch(host),
         webFetch(host),
         job(host),
@@ -1137,8 +1152,9 @@ object AgentTools {
         spec = AiToolSpec(
             name = "attachment_inspect",
             title = "查看附件详情",
-            description = "按编号查看单个附件的元信息：MIME、判定类型、标签、大小、SHA-256、尺寸/时长等基础信息、产物路径、能力说明；" +
-                "图像附件还会给出原图尺寸与推荐切分参数，以及切片台账（各切分计划已返回/尚未返回的块区间）。",
+            description = "按编号（参数名必须是 id）查看单个附件的元信息：MIME、判定类型、标签、大小、SHA-256、尺寸/时长等基础信息、产物路径、能力说明；" +
+                "图像附件还会给出原图尺寸与推荐切分参数，以及切片台账（各切分计划已返回/尚未返回的块区间）；" +
+                "压缩包会给出逐文件清单（路径、大小、目录/文本/二进制、文本行数）与条目完整性，便于决定用 document_extract(file=...) 取哪些文件。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -1155,7 +1171,7 @@ object AgentTools {
         run = { args ->
             val id = args.optString("id").trim()
             if (id.isEmpty()) {
-                ToolOutcome("attachment_inspect 需要提供附件编号 id。", true)
+                ToolOutcome("attachment_inspect 需要提供附件编号，参数名必须是 id（不是 attachment_id 等其他名称）；可先用 attachment_list 查看附件编号。", true)
             } else {
                 host.attachmentInspect(id)
             }
@@ -1166,8 +1182,12 @@ object AgentTools {
         spec = AiToolSpec(
             name = "attachment_extract",
             title = "提取附件产物",
-            description = "为单个附件生成模型友好的产物：文本/代码生成 UTF-8 可读副本并标注语言，PDF 与 docx/xlsx/pptx 提取正文与结构计数，" +
-                "图像读取尺寸并保留原件路径，压缩包列出安全条目清单；暂不支持的解析只说明原因，不伪装已提取。产物留在附件缓存，不写入工作区。",
+            description = "为单个附件生成模型友好的产物：文本/代码生成 UTF-8 可读副本并标注语言，PDF 与 docx/xlsx/pptx/odt/ods/odp 提取正文与结构计数，" +
+                "图像读取尺寸并保留原件路径，压缩包生成逐文件清单（目录/文本/二进制/未判定、大小、行数与编码，footer 按条目数计并注明不是文本行数）；旧版 .doc/.xls/.ppt 与 RTF 不支持时只说明原因，不伪装已提取。产物留在附件缓存，不写入工作区。" +
+                "文档类附件会直接附带正文首页（[正文] + 行段：X–Y / 总行数 · truncated，行号从 1 起），长文档分页用 document_extract(id=...)；" +
+                "压缩包单文件用 document_extract(id=..., file=\"相对路径\", offset=1, limit=200) 分页取件，二进制条目只回元信息；" +
+                "文本与文档提取结果尾部附带完整性标记，可直接确认是否读全；文本/文档正文副本会同步写入本对话文件目录 /root/.riolu/chats/<会话id>/，返回 chat_copy 路径供容器内直接使用。" +
+                "参数名必须是 id。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -1184,9 +1204,81 @@ object AgentTools {
         run = { args ->
             val id = args.optString("id").trim()
             if (id.isEmpty()) {
-                ToolOutcome("attachment_extract 需要提供附件编号 id。", true)
+                ToolOutcome("attachment_extract 需要提供附件编号，参数名必须是 id（不是 attachment_id 等其他名称）；可先用 attachment_list 查看附件编号。", true)
             } else {
                 host.attachmentExtract(id)
+            }
+        },
+    )
+
+    private fun documentExtract(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "document_extract",
+            title = "读取文档正文",
+            description = "一条调用直达归一化正文：提取 docx/xlsx/pptx/odt/ods/odp/pdf 正文并按行分页返回；对 zip 等压缩包先返回逐文件清单，再用 file 按单文件分页取件。" +
+                "path 为工作区内路径（相对 /root 或 /root/...），id 为附件编号，二者必须二选一；" +
+                "format 默认 auto（按扩展名与文件头判定，冲突时报 ERR_TYPE_MISMATCH），也可显式指定 docx/xlsx/pptx/odt/ods/odp/pdf。" +
+                "压缩包不传 file 时返回清单（目录/文本/二进制/未判定、大小、行数、编码；footer 按条目数计并注明不是文本行数，可用 offset/limit 按条目分页）；" +
+                "传 file=\"相对路径\" 时只取该条目：文本按 offset/limit 行分页（行号从 1 起，footer 明确口径），二进制只返回魔数与尺寸元信息不输出正文；" +
+                "若识别到压缩包实际是改名 Office 包，会自动转交 Office 文档解析。" +
+                "offset/limit 与 read_file 同语义：offset 从 1 开始（默认 1），limit 为行数（默认 200，范围 1-2000），单次另受约 12000 字符上限。" +
+                "成功输出三段式：[正文] + --- + 行段：X–Y / 总行数 · truncated（行号从 1 起）+ 源 + 正文副本，并给出下一段 offset；" +
+                "正文副本已写入本对话文件目录，可用 read_file 按相同行号续读。" +
+                "失败显式返回错误码：ERR_ENCRYPTED（加密文档）、ERR_TYPE_MISMATCH（文件头与扩展名不符）、ERR_UNSUPPORTED（旧版 .doc/.xls/.ppt 与 RTF、超大条目）、ERR_CORRUPT（损坏或越界压缩包）、ERR_INVALID_PATH（条目路径越界或为目录）、ERR_NOT_FOUND（条目不存在）；" +
+                "绝不返回压缩包条目清单冒充正文，空文本部件会明确说明已扫描的部件。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "path",
+                            JSONObject().put("type", "string")
+                                .put("description", "工作区内文档路径（相对 /root 或 /root/...），与 id 二选一"),
+                        )
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "收件箱附件编号（来自 attachment_list），与 path 二选一"),
+                        )
+                        .put(
+                            "file",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，仅压缩包：压缩包内条目的相对路径（来自清单）；传了只取该条目，文本按 offset/limit 分页，二进制只回元信息"),
+                        )
+                        .put(
+                            "format",
+                            JSONObject().put("type", "string")
+                                .put("description", "可选，auto（默认）| docx | xlsx | pptx | odt | ods | odp | pdf；与文件头冲突时报 ERR_TYPE_MISMATCH"),
+                        )
+                        .put(
+                            "offset",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，从第几行开始读取（从 1 开始计数），默认 1，与 read_file 同语义"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，本次最多返回多少行，默认 200，范围 1-2000；另受约 12000 字符上限"),
+                        ),
+                ),
+        ),
+        run = { args ->
+            val path = args.optString("path").trim()
+            val id = args.optString("id").trim()
+            when {
+                path.isEmpty() && id.isEmpty() ->
+                    ToolOutcome("document_extract 需要提供 path 或 id（二选一）；参数名必须是 path 或 id，不是 attachment_id 或 file_path。", true)
+                path.isNotEmpty() && id.isNotEmpty() ->
+                    ToolOutcome("document_extract 的 path 与 id 只能二选一：path 用于工作区文件，id 用于收件箱附件。", true)
+                else -> host.documentExtract(
+                    path = path,
+                    id = id,
+                    file = args.optString("file").trim(),
+                    format = args.optString("format", "auto").trim().ifEmpty { "auto" },
+                    offset = args.optInt("offset", 1),
+                    limit = args.optInt("limit", DocumentExtractView.DEFAULT_LINE_LIMIT),
+                )
             }
         },
     )
@@ -1195,7 +1287,7 @@ object AgentTools {
         spec = AiToolSpec(
             name = "attachment_read",
             title = "分段读取文本附件",
-            description = "按行段读取单个文本/代码附件的归一化副本；超出副本范围的行被裁剪，二进制附件不提供正文。",
+            description = "按行段读取单个文本/代码附件的归一化副本；start_line 从 0 开始、end_line 不含，返回头部标明行段 X–Y / 总行数；超出副本范围的行被裁剪，二进制附件不提供正文。文档正文请用 document_extract。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -1222,7 +1314,7 @@ object AgentTools {
         run = { args ->
             val id = args.optString("id").trim()
             if (id.isEmpty()) {
-                ToolOutcome("attachment_read 需要提供附件编号 id。", true)
+                ToolOutcome("attachment_read 需要提供附件编号，参数名必须是 id（不是 attachment_id 等其他名称）；可先用 attachment_list 查看附件编号。", true)
             } else {
                 host.attachmentRead(id, args.optInt("start_line", 0), args.optInt("end_line", TextNormalizer.MAX_LINES))
             }
@@ -1233,7 +1325,8 @@ object AgentTools {
         spec = AiToolSpec(
             name = "attachment_import",
             title = "导入附件到工作区",
-            description = "把收件箱里的附件复制到当前工作区，可指定工作区相对路径；同名覆盖、解压可执行内容与安装应用都需要用户确认。" +
+            description = "把收件箱里的附件复制到工作区；不传 target 时默认放进本对话文件目录 /root/.riolu/chats/<会话id>/<原始名>，" +
+                "不污染项目根目录 /root；显式传 /root/... 或相对路径才按项目工作区路径落盘。同名覆盖、解压可执行内容与安装应用都需要用户确认。" +
                 "普通读取与提取产物不写入长期记忆。",
             parameters = JSONObject()
                 .put("type", "object")
@@ -1248,7 +1341,7 @@ object AgentTools {
                         .put(
                             "target",
                             JSONObject().put("type", "string")
-                                .put("description", "可选，工作区内目标相对路径；留空时按原始名放到工作区根目录"),
+                                .put("description", "可选，工作区内目标相对路径或 /root/...；留空时默认放到本对话文件目录（不写入项目根目录）"),
                         ),
                 )
                 .put("required", JSONArray().put("id")),
@@ -1257,7 +1350,7 @@ object AgentTools {
         run = { args ->
             val id = args.optString("id").trim()
             if (id.isEmpty()) {
-                ToolOutcome("attachment_import 需要提供附件编号 id。", true)
+                ToolOutcome("attachment_import 需要提供附件编号，参数名必须是 id（不是 attachment_id 等其他名称）；可先用 attachment_list 查看附件编号。", true)
             } else {
                 host.attachmentImport(id, args.optString("target").trim())
             }
@@ -1269,12 +1362,11 @@ object AgentTools {
             name = "image_slice",
             title = "图片切片与裁剪",
             description = "把长截图按块高分页切分，或按 ROI 矩形裁剪局部；所有坐标均为 EXIF 校正后的原图像素坐标，ROI 越界会报错并返回原图范围，" +
-                "不再静默裁剪。产物留在附件缓存，返回本页每块的切片 id、源坐标、输出尺寸、scale 与坐标映射公式，并把本页最多 8 张切片图像" +
-                "直接随工具结果返回给多模态模型查看。长图用 block_height/overlap 切分时返回 total_blocks、next_cursor 与剩余块数，" +
+                "不再静默裁剪。产物留在附件缓存，返回本页每块的切片 id、源坐标、输出尺寸、scale 与坐标映射公式，并把本页全部切片图像" +
+                "直接随工具结果返回给多模态模型查看（不设张数上限；默认返回全部剩余块，也可用 limit 分段）。长图用 block_height/overlap 切分时返回 total_blocks、next_cursor 与剩余块数，" +
                 "续取下一页把 next_cursor 原样传给 cursor；block_height 留空时自动采用可读块高（输出长边不超过 1536）。" +
                 "请求区域会被压到低于可读阈值时直接拒绝并给出拆分建议，不会以成功状态返回必然读不了的图。" +
-                "每次返回附切片台账（累计已返回/尚未返回区间）；单次请求最多附带 8 张图像，旧轮次切片图像会滑出上下文，" +
-                "台账只代表工具返回过，不等于已读；回答前用 attachment_inspect 核对缺口并按 cursor 重取。不写公共 Download，读图不需要寻找 OCR。",
+                "每次返回附切片台账（累计已返回/尚未返回区间）；台账只代表工具返回过，不等于已读；回答前用 attachment_inspect 核对缺口并按 cursor 重取。不写公共 Download，读图不需要寻找 OCR。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -1317,7 +1409,7 @@ object AgentTools {
                         .put(
                             "limit",
                             JSONObject().put("type", "integer")
-                                .put("description", "可选，本页最多返回切片数，默认 8，范围 1-8"),
+                                .put("description", "可选，本页返回切片数；不传或传 0 表示返回全部剩余切片（不设张数上限），传正整数可分段返回"),
                         ),
                 )
                 .put("required", JSONArray().put("id")),
@@ -1325,7 +1417,7 @@ object AgentTools {
         run = { args ->
             val id = args.optString("id").trim()
             if (id.isEmpty()) {
-                ToolOutcome("image_slice 需要提供附件编号 id。", true)
+                ToolOutcome("image_slice 需要提供附件编号，参数名必须是 id（不是 attachment_id 等其他名称）；可先用 attachment_list 查看附件编号。", true)
             } else {
                 val regionObj = args.optJSONObject("region")
                 val region = regionObj?.let {
@@ -1342,7 +1434,72 @@ object AgentTools {
                     blockHeight = args.optInt("block_height", SlicePlan.AUTO_BLOCK_HEIGHT),
                     overlapY = args.optInt("overlap", SlicePlan.DEFAULT_OVERLAP),
                     cursor = args.optInt("cursor", 0),
-                    limit = args.optInt("limit", ImageBudget.MAX_IMAGES_PER_TURN),
+                    limit = args.optInt("limit", 0),
+                )
+            }
+        },
+    )
+
+    private fun videoFramesTool(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "video_frames",
+            title = "视频抽帧",
+            description = "按固定时间间隔从视频均匀抽取画面帧并编码为 JPEG，把本页全部帧图像直接随工具结果返回给多模态模型查看" +
+                "（不设张数上限；默认返回全部剩余帧，也可用 limit 分段）。帧时间戳来自源视频时间轴；" +
+                "每次返回帧台账（累计已返回/尚未返回区间，单位为帧数，不是图片张数或文本行数）与内容通道说明。" +
+                "interval_seconds 默认 30（范围 1-600）；start_seconds/end_seconds 为时间范围（秒，end_seconds 留空或 0 表示到视频结尾）；" +
+                "单计划最多 600 帧，超出会报错并给出调大间隔或缩小范围的建议。只抽取画面帧；" +
+                "音频转写依赖 ASR 当前未就绪，不会生成转写文本；软字幕请用 attachment_extract 提取文本。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "收件箱视频附件编号，来自 attachment_list 返回结果"),
+                        )
+                        .put(
+                            "interval_seconds",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，抽帧间隔秒数，默认 30，范围 1-600"),
+                        )
+                        .put(
+                            "start_seconds",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，起始时间（秒），默认 0"),
+                        )
+                        .put(
+                            "end_seconds",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，结束时间（秒），留空或 0 表示到视频结尾"),
+                        )
+                        .put(
+                            "cursor",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，分页游标（帧序号从 1 开始），默认 0；把上一页返回的 next_cursor 原样传入可继续取帧"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，本页返回帧数；不传或传 0 表示返回全部剩余帧（不设张数上限），传正整数可分段返回"),
+                        ),
+                )
+                .put("required", JSONArray().put("id")),
+        ),
+        run = { args ->
+            val id = args.optString("id").trim()
+            if (id.isEmpty()) {
+                ToolOutcome("video_frames 需要提供附件编号，参数名必须是 id（不是 attachment_id 等其他名称）；可先用 attachment_list 查看附件编号。", true)
+            } else {
+                host.videoFrames(
+                    id = id,
+                    intervalSeconds = args.optInt("interval_seconds", VideoFramePlan.DEFAULT_INTERVAL_SECONDS),
+                    startSeconds = args.optInt("start_seconds", 0),
+                    endSeconds = args.optInt("end_seconds", 0),
+                    cursor = args.optInt("cursor", 0),
+                    limit = args.optInt("limit", 0),
                 )
             }
         },
@@ -1837,7 +1994,8 @@ object AgentTools {
             description = "当任务存在无法从文件或环境确认、且答案会明显影响下一步的选择时，暂停流程向用户展示结构化问题并等待回答。" +
                 "一次最多 4 个问题；每个问题建议给 2-4 个互斥选项，label 简短、description 写清取舍，有推荐选项时放在第一个；" +
                 "也可以不传 options 让用户自由填写，用户始终可以填写自定义回答。" +
-                "只问真正需要用户决定的事，不要问能从工作区直接查到的事实，也不要用它代替工具审批；收到回答后按回答继续，不要重复确认。",
+                "只问真正需要用户决定的事，不要问能从工作区直接查到的事实，也不要用它代替工具审批；收到回答后按回答继续，不要重复确认。" +
+                "本对话文件目录里的派生文件需要用户决定保留、移到项目工作区还是删除时，也用本工具一次性汇总询问（选项给保留在会话目录/移到项目工作区/删除副本）。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(

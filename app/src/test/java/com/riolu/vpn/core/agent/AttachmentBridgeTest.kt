@@ -155,8 +155,12 @@ class AttachmentBridgeTest {
     @Test
     fun `查看与提取缺少附件编号返回错误`() {
         val host = okHost()
-        assertTrue(runTool(host, "attachment_inspect", JSONObject()).isError)
-        assertTrue(runTool(host, "attachment_extract", JSONObject()).isError)
+        val inspectErr = runTool(host, "attachment_inspect", JSONObject())
+        assertTrue(inspectErr.isError)
+        assertTrue(inspectErr.output.contains("参数名必须是 id"))
+        val extractErr = runTool(host, "attachment_extract", JSONObject())
+        assertTrue(extractErr.isError)
+        assertTrue(extractErr.output.contains("参数名必须是 id"))
         assertTrue(runTool(host, "attachment_import", JSONObject()).isError)
     }
 

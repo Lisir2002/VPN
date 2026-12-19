@@ -5,6 +5,38 @@
 
 ### 未发布
 
+## v0.0.1-rc85
+
+发布日期：2026-12-20
+
+**一句话**：新增 document_extract 一条调用直达 Office/OpenDocument/PDF 归一化正文，补上页数一致性与三段式错误诊断；提取完整性标记统一为 1 起始并补齐总行数；新增对话专属文件目录并用 ask_user 询问文件去留；OCR 作为可选组件接入 Linux 环境，支持按需下载、校验与实时状态监听。
+
+### 新增
+- **document_extract 文档正文读取**：按工作区路径或附件编号（二选一）提取 docx/xlsx/pptx/odt/ods/odp/pdf 正文并按行分页，`offset/limit` 与 `read_file` 同为 1 起始；输出固定为 `[正文] + --- + 行段：X–Y / 总行数 · truncated（行号从 1 起）+ 源 + 结构 + 正文副本 + 续读参数`，单次同时受行数与约 12,000 字符上限约束，正文副本写入本对话文件目录供 `read_file` 按相同行号续读。
+- **页数一致性与结构报告**：pptx 按 `presentation.xml` 的 `sldIdLst` 演示顺序解析并标出无文本页（如“检测到 6 页幻灯片，其中 5 页有文本；第 6 页无文本（空版面）”）；xlsx 按 `workbook.xml` 关系保留工作表名与顺序并标出空表；PDF 逐页报告无文本页（扫描页）；docx/odt 报告段落与提取行数。
+- **三段式错误诊断**：document_extract 失败返回统一为 `错误码 + 检测到的事实 + 建议`，覆盖 `ERR_ENCRYPTED`（识别 OLE2 加密包 EncryptionInfo/EncryptedPackage）、`ERR_TYPE_MISMATCH`（文件头与扩展名冲突）、`ERR_UNSUPPORTED`（旧版 .doc/.xls/.ppt 与 RTF 及替代路径）、`ERR_CORRUPT`（损坏/越界压缩包/超限）、`ERR_NO_TEXT_PART`（附实际检测到的部件列表），绝不返回压缩包条目清单冒充正文。
+- **提取结果完整性标记**：`attachment_extract` 在返回尾部附加完整性行段标记（统一为 1 起始，如 `行段：1–137 / 137（行号从 1 起） · truncated: false（未截断：副本即全文）`）；发生截断时给出副本保留行数与原文总行数。文档类附件会直接附带正文首页（同一三段式，长文档分页转 `document_extract(id=...)`）；`attachment_inspect` 同步展示文本与文档正文完整性行，并把 Office 类型细化为 `office.docx` 等并提示正文用 `document_extract`。
+- **对话专属文件目录**：工作区内新增 `/root/.riolu/chats/<会话id>/`，`attachment_import` 不传 `target` 时默认导入到这里，`attachment_extract` 的文本/文档正文副本同步写入并返回 `chat_copy` 路径，项目根目录 `/root` 不再混入会话派生文件。
+- **压缩包清单先行与单文件分页取件**：`attachment_inspect`/`attachment_extract` 对 zip 类压缩包输出逐文件清单（每个条目的路径、大小、目录/文本/二进制/未判定、文本总行数或二进制类型与魔数），二进制条目不再混入正文流；`document_extract` 对压缩包不传 `file` 时返回清单（可用 `offset/limit` 按条目分页），传 `file="相对路径"` 时只读该条目，文本按 1 起始行分页并写正文副本供 `read_file` 续读，二进制只回魔数、尺寸等元信息；rename 成 `.zip` 的 Office 包会被识别并自动转交 Office 文档解析。
+- **文件去留结构化询问**：提示词注入本对话文件目录与规则，收尾时对用户尚未决定去留的会话文件用 `ask_user` 一次性给出「保留在会话目录（推荐）/ 移到项目工作区 / 删除副本」选项；一次对话最多问一次，用户取消或未回答按保留处理，绝不自动删除，删除只清会话副本不动附件原件与项目文件。
+- **OCR 可选组件与真实适配链路**：新增可选组件清单 `assets/linux-modules.json` 与 `LinuxModuleStore`，OCR 运行时/模型独立下载、断点续传、SHA-256 校验、解包到 `/var/lib/riolu/ocr`、原子替换、卸载只删组件目录；组件状态通过 StateFlow 实时推送（未安装/下载中/暂停/已安装/失败/产物待发布）。`LinuxOcrAdapter` 通过宿主在隔离环境内以受控任务 JSON 调用 `ocr-runtime --task`，把图片复制到容器 `/tmp`、解析 stdout JSON 并清理临时文件，运行时缺失/校验不一致/输出非法/超时均如实返回失败原因与空块；`OcrModels` 支持从 `assets/ocr/ocr-manifest.json` 读取产物 SHA-256 与模型声明；`attachment_extract` 与 `attachment_inspect` 展示 OCR 未就绪原因与安装入口。
+- **Linux 环境页选择性安装与状态监听**：环境状态卡新增可选组件安装数量；环境安装操作上移到状态卡下方；新增「可选组件」区，逐个组件展示版本、体积、实时下载阶段/进度/速度/换源、暂停继续、失败重试、已安装卸载与“产物待发布”说明；环境就绪时自动刷新组件状态，组件可以独立安装或卸载，不影响环境与记忆库数据。
+- **视频附件元数据、抽帧与软字幕**：`attachment_inspect`/`attachment_extract` 用应用内 MP4/MOV 与 MKV/WebM 解析（失败时用 Android 媒体探测兜底并标注来源）返回真实时长、分辨率、帧率、编码、音轨/字幕轨与内容通道状态，未解析时明确写未解析；新增 `video_frames` 按固定时间间隔均匀抽帧并编码为 JPEG，帧图像直接随工具结果进入多模态上下文（默认返回全部剩余帧、不设张数上限，附帧台账与缺口声明）；文本型软字幕提取为 `subtitle_text` 产物，无字幕/图形字幕/音频转写（ASR 未就绪）均明确说明，不编造字段或转写。
+
+### 改进
+- **取消单轮图片张数限制**：历史用户轮图片与工具结果图片全部随请求发送（不再按 8 张或最近 2 轮裁剪），`image_slice` 与 `video_frames` 默认返回全部剩余切片/帧（仍可用 `limit` 分段）；保留单张图片编码前的字节上限与编码质量降级，工具结果与提示词明确写出不限制张数。
+- **文档类型判定与历史记录兜底**：OOXML/OpenDocument 扩展名按文档归类（同时保留压缩包交叉标签），不再因 PK 魔数只走压缩包清单；旧记录中仍记为压缩包的 docx/xlsx/pptx 也按扩展名走正文提取，`archiveListing` 不再覆盖文档。解析在应用内完成，不依赖容器里的 unzip/python3。
+- **解析器补强**：docx 保留 `w:tab` 制表与 `w:br/w:cr` 换行；pptx 段落按 `a:p` 分行；新增 OpenDocument（odt/ods/odp）读取 `content.xml`；文档结果保留截断前的原文总行数 `totalLines`；解析错误信息附检测事实与建议。
+- **xlsx 表格读取增强**：按单元格 `r` 列引用对齐空列；公式单元格与字面量显式区分（有缓存值输出计算值，无缓存输出 `=公式` 或 `=[公式无缓存]`，结构行给出“值类型：全部字面量 / 含 N 个公式（M 个已取缓存计算值，K 个无缓存结果）”，`attachment_inspect` 记录公式计数与文档结构）；单元格内换行与制表符转义为 `⏎` 与空格，避免一格被拆成多行/多列；多工作表结构行给各表起始行号；并附轻量“分析摘要”（表头、每列类型/空值/去重（上限 1000）、可识别日期范围（ISO 文本日期与按日期表头推断的 Excel 序列号）、首尾最多各 3 行样本，最多展开前 3 个工作表与前 10 列）。
+- **压缩包 footer 度量对齐**：压缩包清单与 `attachment_inspect` 的完整性行统一以「条目」为度量单位并明确标注“此处为条目数，不是文本行数”，避免把文件数误读成正文行数、用整体 `truncated: false` 掩盖大文件截断；单文件取件时 footer 的行段口径切换为该条目自身文本行数。
+- **能力说明条件化**：文本与 Word/表格/幻灯片的能力说明按实际 `truncated` 状态显示，未截断时明确写“本次未截断（truncated: false），副本即全文”，不再无条件提示“超长内容已截断到副本上限”。
+- **参数名错误提示**：附件工具缺少 `id` 参数时明确告知参数名必须是 `id`（不是 `attachment_id` 等），并提示先用 `attachment_list` 查看编号。
+
+### 已知问题
+- **OCR 产物待构建**：OCR 适配器、可选组件下载/校验/安装与模块核验已接入，但 arm64 ONNX Runtime 推理二进制与 PP-OCRv6 模型/字典尚未构建，`assets/linux-modules.json` 与 `assets/ocr/ocr-manifest.json` 的 SHA-256 仍为 `pending-build`；在产物发布并用 `scripts/ocr/build-ocr-runtime.sh --update-assets` 回填前，界面显示“产物待发布”，OCR 不会产出识别文本，识别效果与真机耗时/内存待验证。
+- **切片行边界**：当前按块高加重叠切分，未接入文字行边界检测，切片边界可能落在行附近。
+- **视频与 ASR**：视频抽帧依赖 Android 平台解码能力（H.264/H.265 等常见编码），非 MP4/MKV 容器与图形字幕依赖平台/OCR；音频转写（ASR）依赖未就绪，当前不提供转写文本。
+
 ## v0.0.1-rc84
 
 发布日期：2026-12-19

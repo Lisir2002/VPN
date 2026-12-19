@@ -9,7 +9,6 @@ import com.riolu.vpn.core.model.AiToolRound
 import com.riolu.vpn.core.model.AiToolSpec
 import com.riolu.vpn.core.model.AiTurn
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
-import com.riolu.vpn.core.agent.multimodal.ImageBudget
 import com.riolu.vpn.core.agent.multimodal.ImageEncodingPolicy
 import com.riolu.vpn.core.agent.multimodal.ProtocolBlocks
 import com.riolu.vpn.core.agent.multimodal.SliceLedger
@@ -227,7 +226,7 @@ object AiChatClient {
         return turn.media.filter { it.id in ids }
     }
 
-    /** 一次请求里的图片计划：历史附件与工具结果共用单轮上限，工具新切片优先占用预算 */
+    /** 一次请求里的图片计划：历史附件与工具结果全部保留，不再按张数上限裁剪 */
     private data class TurnImagePlan(
         val historyByMessage: Map<String, List<EncodedMedia>>,
         val tool: ToolMediaPlan,
@@ -241,17 +240,10 @@ object AiChatClient {
 
     private fun planTurnImages(turn: AiTurn): TurnImagePlan {
         val tool = ToolMediaBudget.plan(turn.toolRounds())
-        var room = (ImageBudget.MAX_IMAGES_PER_TURN - tool.keptByResult.values.sumOf { it.size }).coerceAtLeast(0)
         val history = linkedMapOf<String, List<EncodedMedia>>()
-        for (message in turn.history.asReversed()) {
-            if (room <= 0) break
+        for (message in turn.history) {
             val messageImages = imagesFor(turn, message)
-            if (messageImages.isEmpty()) continue
-            val accepted = messageImages.take(room)
-            if (accepted.isNotEmpty()) {
-                history[message.id] = accepted
-                room -= accepted.size
-            }
+            if (messageImages.isNotEmpty()) history[message.id] = messageImages
         }
         return TurnImagePlan(history, tool)
     }
@@ -267,9 +259,8 @@ object AiChatClient {
         if (dropped.isEmpty()) return base
         val labels = droppedLabel(dropped)
         return base +
-            "\n（本次请求图片上限 " + ImageBudget.MAX_IMAGES_PER_TURN + " 张（含历史附件），此结果另有 " + dropped.size +
-            " 张图像未附带在当前上下文：" + labels + "；未附图片当前不可见，请重新调用 image_slice 按对应块重取" +
-            "（cursor=起始块序号-1，limit≤" + ImageBudget.MAX_IMAGES_PER_TURN + "）后再阅读。）"
+            "\n（此结果另有 " + dropped.size +
+            " 张图像未附带在当前上下文：" + labels + "；未附图片当前不可见，请重新调用 image_slice 或 video_frames 按对应块/帧重取后再阅读。）"
     }
 
     /** 切片在回执与图注中的简短标签，例如“第 3/23 块”；非切片退回 id */
@@ -337,6 +328,14 @@ object AiChatClient {
                 append('/')
                 append(image.totalBlocks)
                 append(" 块")
+            }
+            if (image.frameIndex > 0 && image.totalFrames > 0) {
+                append(" · 第 ")
+                append(image.frameIndex)
+                append('/')
+                append(image.totalFrames)
+                append(" 帧 · 时间戳 ")
+                append(com.riolu.vpn.core.agent.video.VideoView.formatTimestamp(image.videoTimestampMs))
             }
             val mapping = image.mapping
             if (mapping != null) {

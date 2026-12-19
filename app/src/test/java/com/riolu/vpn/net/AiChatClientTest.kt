@@ -493,7 +493,7 @@ class AiChatClientTest {
     }
 
     @Test
-    fun 工具切片优先占用单轮图片预算并限制总图片数() {
+    fun 工具切片与历史图片全部保留不限制图片总数() {
         val history = ChatMessage(
             id = "u1",
             role = ChatRole.User,
@@ -527,13 +527,19 @@ class AiChatClientTest {
                 if (content.getJSONObject(j).optString("type") == "image_url") imageCount++
             }
         }
-        assertEquals(8, imageCount)
+        assertEquals(9, imageCount)
         val lastUser = (0 until messages.length())
             .map { messages.getJSONObject(it) }
             .last { it.optString("role") == "user" }
         val caption = lastUser.getJSONArray("content").getJSONObject(0).getString("text")
         assertTrue(caption.contains("shot-s8"))
         assertFalse(caption.contains("att-1"))
+        val historyContent = messages.getJSONObject(1).getJSONArray("content")
+        var historyImages = 0
+        for (j in 0 until historyContent.length()) {
+            if (historyContent.getJSONObject(j).optString("type") == "image_url") historyImages++
+        }
+        assertEquals(1, historyImages)
     }
 
     @Test
@@ -695,8 +701,9 @@ class AiChatClientTest {
         val messages = AiChatClient.buildOpenAiBody("mimo-v2.6-flash", turn).getJSONArray("messages")
         val list = (0 until messages.length()).map { messages.getJSONObject(it) }
         val toolTexts = list.filter { it.optString("role") == "tool" }.map { it.getString("content") }
-        assertTrue(toolTexts[0].contains("未附带在当前上下文"))
-        assertTrue(toolTexts[0].contains("第 5-8 块（共 16 块）"))
+        assertFalse(toolTexts[0].contains("未附带在当前上下文"))
+        assertTrue(toolTexts[0].contains("本次取回第 1-8 块"))
+        assertTrue(toolTexts[1].contains("本次取回第 9-12 块"))
         val userCaptions = list.filter { it.optString("role") == "user" }
             .drop(1)
             .map { it.getJSONArray("content").getJSONObject(0).getString("text") }
@@ -704,8 +711,8 @@ class AiChatClientTest {
         val caption = userCaptions.last()
         assertTrue(caption.contains("第 12/16 块"))
         assertTrue(caption.contains("切片上下文清单（本次请求）"))
-        assertTrue("实际图注：\n$caption", caption.contains("当前请求可见 第 1-4、9-12 块（8 张）"))
-        assertTrue("实际图注：\n$caption", caption.contains("已返回但已滑出上下文 第 5-8 块（4 张）"))
+        assertTrue("实际图注：\n$caption", caption.contains("当前请求可见 第 1-12 块（12 张）"))
+        assertTrue("实际图注：\n$caption", caption.contains("已返回但已滑出上下文 无（0 张）"))
         assertTrue("实际图注：\n$caption", caption.contains("尚未返回 第 13-16 块"))
         assertTrue(caption.contains("attachment_inspect"))
     }
