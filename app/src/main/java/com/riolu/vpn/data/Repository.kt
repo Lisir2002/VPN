@@ -11,6 +11,7 @@ import com.riolu.vpn.core.agent.MemoryDraft
 import com.riolu.vpn.core.agent.MemoryRecord
 import com.riolu.vpn.core.agent.MemoryRefinement
 import com.riolu.vpn.core.agent.ScratchWorkspace
+import com.riolu.vpn.core.agent.ShadowRef
 import com.riolu.vpn.core.agent.ToolOutcome
 import com.riolu.vpn.core.agent.prompt.AgentPrompt
 import com.riolu.vpn.core.agent.prompt.AgentPromptBuilder
@@ -151,7 +152,15 @@ class Repository(
     private val promptExtensionBlocks = ConcurrentHashMap<String, String>()
 
     /** 工具宿主：工具调用与后台记忆审计共用同一个实例，数据库访问统一串行 */
-    private val toolHost = AgentToolHost(linuxEnv, appContext)
+    private val toolHost = AgentToolHost(
+        linuxEnv,
+        appContext,
+        shadowRefs = { conversationId ->
+            conversation.messages(conversationId).flatMap { message ->
+                message.attachments.map { ShadowRef(message.id, it) }
+            }
+        },
+    )
 
     /** 最近一次外部分享进入收件箱的附件，供聊天界面观察并展示附件卡片 */
     val lastIncomingAttachment = MutableStateFlow<AttachmentRecord?>(null)

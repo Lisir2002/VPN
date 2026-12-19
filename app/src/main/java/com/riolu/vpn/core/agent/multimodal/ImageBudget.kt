@@ -59,7 +59,9 @@ object ImageBudget {
 
     private fun degradedNote(message: ChatMessage): String {
         val lines = message.attachments.map { attachment ->
-            "[附件 ${attachment.id}] ${attachment.originalName}（${attachment.mainType.ifBlank { "未知类型" }}）已退化为引用；可调用 attachment_inspect 查看元信息，attachment_extract 读取产物。"
+            "[附件 ${attachment.id}] ${attachment.originalName}（${attachment.mainType.ifBlank { "未知类型" }}）已退化为引用；" +
+                "可调用 attachment_inspect 查看元信息，attachment_extract 读取文本/产物，" +
+                "image_slice 切分或裁剪局部，attachment_read 分段读取文本副本。"
         }
         return lines.joinToString("\n")
     }

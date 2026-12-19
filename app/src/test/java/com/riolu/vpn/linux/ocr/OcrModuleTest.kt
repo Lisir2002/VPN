@@ -13,6 +13,7 @@ class OcrModuleTest {
         val original = OcrResult(
             engine = "onnxruntime",
             modelVersion = "PP-OCRv6-small",
+            language = "zh",
             elapsedMs = 1234L,
             blocks = listOf(
                 OcrLineBlock("标题", 0.96, 10, 8, 120, 24, 1),
@@ -24,6 +25,7 @@ class OcrModuleTest {
         val restored = OcrResult.fromJson(original.toJson())
         assertEquals(original.engine, restored.engine)
         assertEquals(original.modelVersion, restored.modelVersion)
+        assertEquals(original.language, restored.language)
         assertEquals(original.elapsedMs, restored.elapsedMs)
         assertEquals(original.status, restored.status)
         assertEquals(original.failures, restored.failures)

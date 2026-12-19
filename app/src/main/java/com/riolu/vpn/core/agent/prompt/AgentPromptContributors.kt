@@ -104,7 +104,7 @@ private object ContextMemoryContributor : PromptContributor {
         val hasScratch = context.hasAnyTool("scratch", "task_memory")
         val hasDataTools = context.hasAnyTool("extract_data", "web_fetch", "web_search")
         val hasCompress = context.hasTool("context_compress")
-        val hasAttachment = context.hasAnyTool("attachment_list", "attachment_inspect", "attachment_extract", "attachment_import")
+        val hasAttachment = context.hasAnyTool("attachment_list", "attachment_inspect", "attachment_extract", "attachment_import", "image_slice")
         if (!hasMemory && !hasScratch && !hasDataTools && !hasCompress && !hasAttachment) return null
         return buildString {
             append("记忆与上下文按以下规则管理：\n")
@@ -122,7 +122,7 @@ private object ContextMemoryContributor : PromptContributor {
                 append("- 大文件、大网页或内嵌 JSON/HTML 先用 extract_data 或对应检索工具查看结构，再按字段、偏移和数量只取需要的少量内容；普通正文用 web_fetch，动态页面使用对应检索通道。\n")
             }
             if (hasAttachment) {
-                append("- 用户发送的文件先进入会话私有收件箱：用 attachment_list 查看清单，attachment_inspect 看类型、大小、哈希与能力说明，attachment_extract 生成文本/代码副本、PDF 与 Office 正文、图像尺寸或压缩包清单；只有经用户确认的 attachment_import 才把文件写进工作区，提取产物不自动进入长期记忆。\n")
+                append("- 用户发送的文件先进入会话私有收件箱：用 attachment_list 查看清单，attachment_inspect 看类型、大小、哈希与能力说明，attachment_extract 生成文本/代码副本、PDF 与 Office 正文、图像尺寸或压缩包清单；长截图文字看不清时用 image_slice 按块切分或裁剪局部，切片按编号可继续读取；只有经用户确认的 attachment_import 才把文件写进工作区，提取产物不自动进入长期记忆。\n")
             }
         }
     }

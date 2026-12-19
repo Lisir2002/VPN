@@ -10,6 +10,13 @@ import com.riolu.vpn.core.agent.AttachmentRecord
 import java.io.ByteArrayOutputStream
 import java.io.File
 
+/** 已解码并完成 EXIF 方向校正的位图；[bitmap] 由调用方在使用后通过 [release] 回收 */
+class LoadedImage(
+    val bitmap: Bitmap,
+    val width: Int,
+    val height: Int,
+)
+
 /**
  * 图像解码与转码：读取收件箱原件，按 EXIF 方向校正，缩放到预算尺寸后编码为 JPEG base64。
  *
@@ -18,7 +25,16 @@ import java.io.File
  */
 class AndroidImageEncoder {
 
-    fun encode(record: AttachmentRecord, inboxRoot: File): EncodedMedia? {
+    fun encode(record: AttachmentRecord, inboxRoot: File, tier: MediaTier = MediaTier.OVERVIEW): EncodedMedia? {
+        val loaded = load(record, inboxRoot) ?: return null
+        val rect = PixelRect(0, 0, loaded.width, loaded.height)
+        val result = encodeCrop(loaded, rect, record.id, record.originalName, tier)
+        release(loaded)
+        return result?.first
+    }
+
+    /** 解码原件并校正方向；文件不存在、损坏或尺寸非法时返回 null */
+    fun load(record: AttachmentRecord, inboxRoot: File): LoadedImage? {
         val source = File(inboxRoot, record.relativePath)
         if (!source.isFile) return null
 
@@ -31,33 +47,50 @@ class AndroidImageEncoder {
         val oriented = applyOrientation(sampled, orientation)
         if (orientedChanged(sampled, oriented)) sampled.recycle()
 
-        val (targetWidth, targetHeight) = ImageEncodingPolicy.scaleDimensions(oriented.width, oriented.height)
-        val scaled = if (oriented.width != targetWidth || oriented.height != targetHeight) {
-            Bitmap.createScaledBitmap(oriented, targetWidth, targetHeight, true)
+        return LoadedImage(oriented, oriented.width, oriented.height)
+    }
+
+    /** 从已加载位图裁出一块矩形并编码；返回媒体描述与压缩后的 JPEG 字节 */
+    fun encodeCrop(
+        loaded: LoadedImage,
+        rect: PixelRect,
+        mediaId: String,
+        sourceName: String,
+        tier: MediaTier = MediaTier.OVERVIEW,
+    ): Pair<EncodedMedia, ByteArray>? {
+        val cropped = Bitmap.createBitmap(loaded.bitmap, rect.x, rect.y, rect.width, rect.height)
+        val (targetWidth, targetHeight) = ImageEncodingPolicy.scaleDimensions(cropped.width, cropped.height, tier)
+        val scaled = if (cropped.width != targetWidth || cropped.height != targetHeight) {
+            Bitmap.createScaledBitmap(cropped, targetWidth, targetHeight, true)
         } else {
-            oriented
+            cropped
         }
-        if (scaled != oriented) oriented.recycle()
+        if (scaled != cropped) cropped.recycle()
 
         val flattened = flattenTransparency(scaled)
         val bytes = compressJpeg(flattened) ?: run {
             flattened.recycle()
             return null
         }
-        // 宽高在回收前取出，避免读取已回收位图的内部字段
         val width = flattened.width
         val height = flattened.height
         flattened.recycle()
 
-        return EncodedMedia(
-            id = record.id,
-            originalName = record.originalName,
+        val media = EncodedMedia(
+            id = mediaId,
+            originalName = sourceName,
             mimeType = ImageEncodingPolicy.OUTPUT_MIME,
             base64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
             kind = MediaKind.IMAGE,
             width = width,
             height = height,
+            tier = tier,
         )
+        return media to bytes
+    }
+
+    fun release(loaded: LoadedImage) {
+        if (!loaded.bitmap.isRecycled) loaded.bitmap.recycle()
     }
 
     private fun decodeSampled(path: String, boundsWidth: Int, boundsHeight: Int): Bitmap? {

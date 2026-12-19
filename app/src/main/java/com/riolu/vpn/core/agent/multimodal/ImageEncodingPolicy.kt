@@ -16,13 +16,25 @@ object ImageEncodingPolicy {
     /** 缩略图长边上限，超过则等比缩小 */
     const val MAX_LONG_EDGE = 1536
 
+    /** 概览层缩略图长边上限；概览图只用于建立整体结构，细节由原图或切片按需补回 */
+    const val OVERVIEW_LONG_EDGE = 768
+
     /** 单张图片编码前的原始字节上限（base64 前的压缩字节） */
     const val MAX_RAW_BYTES_PER_IMAGE = 1_500_000
+
+    /** 各预算分层对应的长边上限 */
+    fun longEdgeFor(tier: MediaTier): Int = when (tier) {
+        MediaTier.OVERVIEW -> OVERVIEW_LONG_EDGE
+        MediaTier.ORIGINAL, MediaTier.SLICE -> MAX_LONG_EDGE
+    }
 
     /**
      * 按长边预算计算等比缩放后的宽高；原图长边不超过预算时保持原尺寸。
      * 宽高至少为 1，避免压缩出零尺寸位图。
      */
+    fun scaleDimensions(width: Int, height: Int, tier: MediaTier): Pair<Int, Int> =
+        scaleDimensions(width, height, longEdgeFor(tier))
+
     fun scaleDimensions(width: Int, height: Int, maxLongEdge: Int = MAX_LONG_EDGE): Pair<Int, Int> {
         if (width <= 0 || height <= 0) return width.coerceAtLeast(1) to height.coerceAtLeast(1)
         val longEdge = maxOf(width, height)
@@ -34,6 +46,9 @@ object ImageEncodingPolicy {
     }
 
     /** 计算 BitmapFactory 采样率：超长边先按 2 的幂次降采样，减少解码内存占用 */
+    fun sampleSize(outWidth: Int, outHeight: Int, tier: MediaTier): Int =
+        sampleSize(outWidth, outHeight, longEdgeFor(tier))
+
     fun sampleSize(outWidth: Int, outHeight: Int, maxLongEdge: Int = MAX_LONG_EDGE): Int {
         val longEdge = maxOf(outWidth, outHeight)
         if (longEdge <= 0) return 1

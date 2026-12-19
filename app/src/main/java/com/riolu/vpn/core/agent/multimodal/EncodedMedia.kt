@@ -21,6 +21,22 @@ enum class MediaKind {
     OTHER,
 }
 
+/**
+ * 图片预算分层：概览缩略图、原图、切片。
+ *
+ * 初始上下文默认只带概览层；原图与切片由模型或用户按需请求，避免把大体积原图默认全量注入。
+ */
+enum class MediaTier {
+    /** 低分辨率概览缩略图，配合元信息与 OCR/文本摘要进入初始上下文 */
+    OVERVIEW,
+
+    /** 原图；仅在明确需要细读时按需注入 */
+    ORIGINAL,
+
+    /** 长图切片或 ROI 裁剪产物，按切片 id 读取 */
+    SLICE,
+}
+
 /** 一条已解析、可按协议编码的媒体；base64 不含 data: 前缀，由各协议块拼装时补上 */
 data class EncodedMedia(
     val id: String,
@@ -30,6 +46,7 @@ data class EncodedMedia(
     val kind: MediaKind,
     val width: Int = 0,
     val height: Int = 0,
+    val tier: MediaTier = MediaTier.OVERVIEW,
 ) {
     /** 是否可作为图像多模态内容发送 */
     val sendableAsImage: Boolean get() = kind == MediaKind.IMAGE
