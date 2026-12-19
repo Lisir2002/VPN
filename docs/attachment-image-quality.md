@@ -16,7 +16,8 @@
 
 - **原图坐标系（rc83 起唯一契约）**：所有工具、记录、图注与回执统一使用 EXIF 方向校正后的源图像素坐标。`attachment_inspect` 给出原图尺寸、长宽比与推荐切分参数；`image_slice` 的 `region`、切片记录与 `MediaMapping` 均按源图坐标解释，换回输出坐标的公式 `source_x = x / scale + sourceX, source_y = y / scale + sourceY` 会随切片回执与多模态图注一并给出。
 - **长图初始上下文改为可读首屏预览**：长宽比 ≥5 的长截图不再把整图压成 26×768 细条；概览层改为 `MediaTier.COVER` 的顶部可读首屏（1080×32360 场景输出 1080×1536，`mapping.partial=true`），图注明确标注“部分预览，不是完整原图”并指引 `image_slice` 分页续取或先 `attachment_inspect`。普通图片仍输出 768 长边概览。
-- **长图按源图宽度规划分页**：目标长边 1536 统一两轴缩放；`block_height` 留空时自动取 `SlicePlan.recommendedBlockHeight`（默认 1536），支持 `block_height`、`overlap`、`cursor`、`limit` 分页，回执给出 `total_blocks`、`next_cursor` 与剩余块数，单图上限 128 块；切片 id 带 `planTag`（切分参数 SHA-256 前 6 位），不同参数不会互相覆盖，同参数命中缓存复用。默认不承诺按文字行边界精确切分（可靠行边界检测依赖 OCR 检测框，引擎未就绪时以重叠 + 保守块高兜底，并在输出中说明限制）。
+- **长图按源图宽度规划分页**：目标长边 1536 统一两轴缩放；`block_height` 留空时自动取 `SlicePlan.recommendedBlockHeight`（默认 1536），支持 `block_height`、`overlap`、`cursor`、`limit` 分页，回执给出 `total_blocks`、`next_cursor` 与剩余块数，单图上限 128 块；切片 id 带 `planTag`（切分参数 SHA-256 前 6 位），不同参数不会互相覆盖，同参数命中缓存复用。
+- **切片台账与上下文清单（rc84）**：`image_slice` 每次返回附切片台账（按 `planTag` 汇总的累计已返回块区间、尚未返回块区间）与“本次请求实际附带图像”的块区间；`attachment_inspect` 展示各切分计划的已返回/未返回台账。由于单次请求最多附带 8 张图像，旧轮次切片图像会滑出上下文，工具明确区分“工具已返回记录”与“当前请求可见/已读”，并在请求构建时为每次请求生成切片上下文清单（当前可见、已滑出、尚未返回），已滑出的工具结果文本列出具体缺失块区间并给出 `cursor=起始块序号-1` 的重取指引。所有块数、区间与尺寸均按当前原图与切分参数动态计算，不写死分辨率。默认不承诺按文字行边界精确切分（可靠行边界检测依赖 OCR 检测框，引擎未就绪时以重叠 + 保守块高兜底，并在输出中说明限制）。
 - **严格 ROI 校验与可读性自检**：`region {x, y, w, h}` 负坐标、零宽高或越界直接报错并返回原图尺寸与合法范围，不再静默裁剪到边界（`clampRegion` 仅保留兼容单测）；源图按区域解码，仅 ≤12,000,000 像素的小图允许整图解码回退，长图必须 `BitmapRegionDecoder` 解码。编码后按 `ImageEncodingPolicy.readabilityCheck` 校验：输出宽高比偏差 >0.03、宽度 <400，或源宽 ≥400 时 scale <0.5 直接失败并说明原因，源宽 <400 仅提示，避免“成功返回一张读不了的图”。
 - 限制：单图最大切片数（128）、单切片尺寸、切片总字节数；超限拒绝并说明。
 - 切片产物留在应用私有附件缓存目录，不写公共 Download；记录保留原图、源附件 id、源图坐标与区域宽高、原图尺寸、MIME、切片序号与重叠信息，并新增 `outputWidth/outputHeight/scale/planTag/totalBlocks`（旧记录缺省字段时退回源区域尺寸）。

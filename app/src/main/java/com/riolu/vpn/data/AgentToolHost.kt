@@ -59,6 +59,7 @@ import com.riolu.vpn.core.agent.multimodal.MediaMapping
 import com.riolu.vpn.core.agent.multimodal.MediaTier
 import com.riolu.vpn.core.agent.multimodal.PixelRect
 import com.riolu.vpn.core.agent.multimodal.RegionEncodeResult
+import com.riolu.vpn.core.agent.multimodal.SliceLedger
 import com.riolu.vpn.core.agent.multimodal.SlicePlan
 import com.riolu.vpn.core.agent.text.TextNormalizer
 import com.riolu.vpn.core.agent.MemorySchemaReport
@@ -1698,6 +1699,10 @@ class AgentToolHost(
             height = slice.effectiveOutputHeight,
             tier = tier,
             mapping = slice.mapping(),
+            sourceAttachmentId = slice.sourceAttachmentId,
+            sliceIndex = slice.index,
+            totalBlocks = slice.totalBlocks,
+            planTag = slice.planTag,
         )
     }
 
@@ -1806,6 +1811,7 @@ class AgentToolHost(
             return ToolOutcome("编号 $id 不是图片附件，image_slice 仅支持图片。", true)
         }
         val root = inbox().inboxRoot(conv)
+        val store = SliceStore(root)
         val info = imageEncoder.probe(record, root)
             ?: return ToolOutcome(
                 "无法读取原图尺寸，原件可能损坏或格式不支持区域解码：${record.originalName}。",
@@ -1869,9 +1875,24 @@ class AgentToolHost(
             overlapUsed = overlapY
             planTag = SlicePlan.planTag(resolvedBlockHeight, overlapY)
             if (cursor >= totalBlocks) {
+                val delivered = store.bySource(record.id)
+                    .filter { it.planTag == planTag }
+                    .map { it.index }
+                val coverage = SliceLedger.coverage(totalBlocks, delivered)
+                val ledger = "切片台账（计划 $planTag，共 $totalBlocks 块）：累计已返回 ${coverage.deliveredRanges}" +
+                    "（${coverage.delivered.size}/$totalBlocks 块）；尚未返回 ${coverage.missingRanges}。"
+                val tail = if (coverage.complete) {
+                    ""
+                } else {
+                    "\n尚有 ${coverage.missing.size} 块未返回：第 ${coverage.missingRanges} 块；" +
+                        "请把 cursor 设为起始块序号-1 继续取回。"
+                }
                 return ToolOutcome(
-                    "切片已全部返回：原图 ${sourceWidth}x${sourceHeight}，块高 $resolvedBlockHeight，重叠 $overlapY，共 $totalBlocks 块；" +
-                        "cursor=$cursor 已到末尾，无需继续调用。",
+                    "切片已到末尾：原图 ${sourceWidth}x${sourceHeight}，块高 $resolvedBlockHeight，重叠 $overlapY，" +
+                        "共 $totalBlocks 块；cursor=$cursor 已到达或越过末尾。\n" + ledger + tail +
+                        "\n注意：已返回记录不等于这些块的图像仍在当前上下文（单次请求最多附带 " +
+                        "${ImageBudget.MAX_IMAGES_PER_TURN} 张图像，旧轮次图像会滑出上下文）；如需复核已读内容，" +
+                        "请按 cursor 重新取回对应块后再核对。",
                     false,
                 )
             }
@@ -1898,7 +1919,6 @@ class AgentToolHost(
             }
         }
 
-        val store = SliceStore(root)
         val sliceDir = File(root, "slices/${record.id}")
         val mediaForTurn = mutableListOf<EncodedMedia>()
         val recordsToStore = mutableListOf<SliceRecord>()
@@ -1930,6 +1950,10 @@ class AgentToolHost(
                     height = existing.effectiveOutputHeight,
                     tier = MediaTier.SLICE,
                     mapping = existing.mapping(),
+                    sourceAttachmentId = record.id,
+                    sliceIndex = spec.index,
+                    totalBlocks = totalBlocks,
+                    planTag = planTag,
                 )
                 recordsToStore += existing.copy(
                     overlapTop = spec.overlapTop,
@@ -1955,7 +1979,12 @@ class AgentToolHost(
                         )
                     }
                     is RegionEncodeResult.Success -> {
-                        media = result.media
+                        media = result.media.copy(
+                            sourceAttachmentId = record.id,
+                            sliceIndex = spec.index,
+                            totalBlocks = totalBlocks,
+                            planTag = planTag,
+                        )
                         bytes = result.bytes
                         pendingFiles += file to bytes
                         recordsToStore += SliceRecord(
@@ -2015,19 +2044,33 @@ class AgentToolHost(
             val lastIndex = pageSpecs.last().index
             val remaining = totalBlocks - nextCursor
             "长图切片完成：原图 ${sourceWidth}x${sourceHeight}，块高 $blockHeightUsed，重叠 $overlapUsed，总 $totalBlocks 块；" +
-                "本次返回第 $firstIndex-$lastIndex 块（cursor=$cursor，next_cursor=$nextCursor，剩余 $remaining 块）。"
+                "本次取回第 $firstIndex-$lastIndex 块（cursor=$cursor，next_cursor=$nextCursor，剩余 $remaining 块），" +
+                "随本次请求附带 ${mediaForTurn.size} 张图像。"
         }
         val notes = mutableListOf<String>()
         notes += "坐标均为原图像素；输出坐标换算回原图：source_x = x / scale + 原图区域 x，source_y = y / scale + 原图区域 y（scale 见各块）。"
         if (isRegion) {
             pageSpecs.firstOrNull()?.warning?.let { notes += "可读性提示：$it" }
         } else {
+            val deliveredIndices = store.bySource(record.id)
+                .filter { it.planTag == planTag }
+                .map { it.index }
+            val coverage = SliceLedger.coverage(totalBlocks, deliveredIndices)
+            val firstIndex = pageSpecs.first().index
+            val lastIndex = pageSpecs.last().index
+            notes += "切片台账（计划 $planTag，共 $totalBlocks 块）：累计已返回 ${coverage.deliveredRanges}" +
+                "（${coverage.delivered.size}/$totalBlocks 块）；尚未返回 ${coverage.missingRanges}。"
+            notes += "本次请求实际附带的切片图像：第 $firstIndex-$lastIndex 块（${mediaForTurn.size} 张）；单次请求最多附带 " +
+                "${ImageBudget.MAX_IMAGES_PER_TURN} 张图像，此前轮次返回的切片图像会滑出当前上下文。台账记录的是“工具" +
+                "已返回过哪些块”，不等于“你当前可见或已读”；请以实际附带的图像为准，有缺口的块按 cursor=起始块序号-1 " +
+                "重新取回后再阅读，回答前可用 attachment_inspect 核对缺口。"
+            if (coverage.complete) {
+                notes += "工具已返回全部 $totalBlocks 块；若无法确认早期块已读或已不在当前上下文，请按 cursor=0 等重新取回对应块复核后再作答。"
+            }
             notes += "当前未接入文字行边界检测，切片边界可能落在行附近；重叠区用于避免跨片漏字。"
             if (nextCursor < totalBlocks) {
-                notes += "还有 ${totalBlocks - nextCursor} 块未发送；继续读取请再次调用 image_slice：id=\"$id\"，" +
+                notes += "还有 ${totalBlocks - nextCursor} 块未返回；继续读取请再次调用 image_slice：id=\"$id\"，" +
                     "block_height=$blockHeightUsed，overlap=$overlapUsed，cursor=$nextCursor。"
-            } else {
-                notes += "全部 $totalBlocks 块已返回。"
             }
         }
         notes += "以上 ${mediaForTurn.size} 张切片图像已直接随本次工具结果发送给你，请直接查看图像内容；读图不需要 OCR，也不要到容器里寻找 OCR 或重复切图。"
@@ -2037,7 +2080,8 @@ class AgentToolHost(
             "会话 …${sessionTag(conv)} 附件 ${record.id} 原图 ${sourceWidth}x${sourceHeight} " +
                 (if (region != null) "ROI (${region.x},${region.y}) ${region.width}x${region.height}"
                 else "tile block=$blockHeightUsed overlap=$overlapUsed cursor=$cursor limit=$limit total=$totalBlocks") +
-                " 返回 ${mediaForTurn.size} 张：${mediaForTurn.joinToString(";") { "${it.id}/${it.width}x${it.height}/${it.base64.length}b" }}",
+                " 返回 ${mediaForTurn.size} 张：${mediaForTurn.joinToString(";") { "${it.id}/${it.width}x${it.height}/${it.base64.length}b" }} " +
+                (if (region != null) "" else "累计已返回 ${store.bySource(record.id).filter { it.planTag == planTag }.map { it.index }.distinct().sorted()}"),
         )
         return ToolOutcome(
             header + "\n" + lines.joinToString("\n") + "\n" + notes.joinToString("\n"),
@@ -2140,7 +2184,8 @@ class AgentToolHost(
                         0
                     }
                     imageLines += "推荐切片：block_height=$blockHeight，overlap=$overlap，总块数=$blocks，" +
-                        "每轮最多 ${ImageBudget.MAX_IMAGES_PER_TURN} 张（约 $pages 轮）；首轮 cursor=0，后续把返回的 next_cursor 原样传入。"
+                        "每轮最多 ${ImageBudget.MAX_IMAGES_PER_TURN} 张（约 $pages 轮）；首轮 cursor=0，后续把返回的 next_cursor 原样传入。" +
+                        "每次返回会附切片台账（累计已返回/尚未返回区间）；旧轮次切片图像会滑出上下文，回答前用台账核对缺口并重取。"
                 } else {
                     imageLines += "读图建议：图片较短，初始概览可直接阅读；需要局部细节时用 image_slice 的 region 按原图像素坐标裁剪。"
                 }
@@ -2155,6 +2200,26 @@ class AgentToolHost(
                 imageLines += "OCR 文字兜底：已就绪；可用 attachment_extract 生成文字产物。"
             } else {
                 imageLines += "OCR 文字兜底：未就绪；当前图片通道是唯一读图路径，不要到容器里寻找或安装 OCR。"
+            }
+        }
+
+        if (record.mainType == AttachmentType.IMAGE || slice != null) {
+            val ledgerSourceId = slice?.sourceAttachmentId ?: record.id
+            val planSlices = SliceStore(root).bySource(ledgerSourceId)
+            val plans = planSlices
+                .filter { it.totalBlocks > 0 && it.planTag != "roi" }
+                .groupBy { it.planTag to it.totalBlocks }
+            plans.forEach { (key, items) ->
+                val (tag, total) = key
+                val coverage = SliceLedger.coverage(total, items.map { it.index })
+                imageLines += "切片台账（计划 ${tag.ifBlank { "旧记录" }}）：共 $total 块 · 已返回 ${coverage.deliveredRanges}" +
+                    "（${coverage.delivered.size}/$total）· 尚未返回 ${coverage.missingRanges}" +
+                    (if (!coverage.complete) "（缺口把 cursor 设为起始块序号-1 重取）" else "")
+            }
+            if (planSlices.isNotEmpty()) {
+                imageLines += "上下文说明：单次请求最多附带 ${ImageBudget.MAX_IMAGES_PER_TURN} 张图像，旧轮次已返回的切片图像会滑出当前上下文；" +
+                    "台账只表示工具返回过哪些块，不代表当前可见或已读。请以本次请求实际附带的切片图像清单为准，" +
+                    "缺口或已滑出的块按 cursor 重新取回后再阅读。"
             }
         }
 
