@@ -31,6 +31,8 @@ import androidx.compose.ui.unit.dp
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.linux.LinuxEnvPhase
 import com.riolu.vpn.linux.LinuxEnvState
+import com.riolu.vpn.linux.LinuxModuleSpec
+import com.riolu.vpn.linux.LinuxModuleState
 import com.riolu.vpn.ui.components.HelpContent
 import com.riolu.vpn.ui.components.HelpSection
 import com.riolu.vpn.ui.components.RioluButton
@@ -68,13 +70,24 @@ internal fun LinuxEnvScreen(
     val size = remember { repo.linuxEnv.rootfsSizeBytes() }
     val upgradePending = repo.linuxEnv.upgradePending()
     val provisioned by repo.linuxEnv.provisioned.collectAsState()
+    val moduleStates by repo.linuxEnv.moduleStates.collectAsState()
+    val moduleSpecs = remember { repo.linuxEnv.moduleSpecs() }
+    val installedModules = moduleSpecs.count { moduleStates[it.id] is LinuxModuleState.Installed }
+    val envInstalled = repo.linuxEnv.isReady()
 
     LaunchedEffect(Unit) {
         repo.linuxEnv.refreshState()
+        repo.linuxEnv.refreshModules()
         // 环境已解包但记忆库还没完成时自动补跑初始化，界面不会再停留在待初始化快照
         if (repo.linuxEnv.isReady() && !repo.linuxEnv.isProvisioned()) {
             repo.linuxEnv.ensureProvisionedAsync()
         }
+    }
+
+    // 环境从安装中变为就绪时重新核对可选组件，避免组件区停留在旧状态
+    val envReady = state is LinuxEnvState.Ready
+    LaunchedEffect(envReady) {
+        if (envReady) repo.linuxEnv.refreshModules()
     }
 
     ProfileSubPage(
@@ -102,6 +115,11 @@ internal fun LinuxEnvScreen(
                 EnvInfoRow(label = "内置组件", value = "PostgreSQL $postgres · pgvector $pgvector")
                 RioluDivider()
                 EnvInfoRow(
+                    label = "可选组件",
+                    value = if (moduleSpecs.isEmpty()) "无" else "已安装 " + installedModules + " / " + moduleSpecs.size,
+                )
+                RioluDivider()
+                EnvInfoRow(
                     label = "下载体积",
                     value = if (size > 0L) formatBytes(size) else "以实际为准",
                 )
@@ -125,14 +143,6 @@ internal fun LinuxEnvScreen(
                 }
             }
         }
-
-        Spacer(modifier = Modifier.height(RioluSpace.sm))
-
-        MemoryStatusCard(
-            state = state,
-            provisioned = provisioned,
-            upgradePending = upgradePending,
-        )
 
         Spacer(modifier = Modifier.height(RioluSpace.sm))
 
@@ -207,6 +217,312 @@ internal fun LinuxEnvScreen(
                 )
             }
         }
+
+        Spacer(modifier = Modifier.height(RioluSpace.sm))
+
+        MemoryStatusCard(
+            state = state,
+            provisioned = provisioned,
+            upgradePending = upgradePending,
+        )
+
+        if (moduleSpecs.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(RioluSpace.sm))
+            OptionalModulesSection(
+                specs = moduleSpecs,
+                states = moduleStates,
+                envInstalled = envInstalled,
+                onInstall = { repo.linuxEnv.installModule(it) },
+                onCancel = { repo.linuxEnv.cancelModule(it) },
+                onRemove = { repo.linuxEnv.removeModule(it) },
+            )
+        }
+    }
+}
+
+/** 可选组件区：按需安装与卸载，实时展示每个组件的下载进度、暂停与失败原因 */
+@Composable
+private fun OptionalModulesSection(
+    specs: List<LinuxModuleSpec>,
+    states: Map<String, LinuxModuleState>,
+    envInstalled: Boolean,
+    onInstall: (String) -> Unit,
+    onCancel: (String) -> Unit,
+    onRemove: (String) -> Unit,
+) {
+    val t = LocalTokens.current
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = "可选组件",
+            style = RioluType.captionLarge,
+            color = t.textSecondary,
+            modifier = Modifier.padding(start = 4.dp, bottom = RioluSpace.xs),
+        )
+        Text(
+            text = "按需安装，独立于 Linux 环境与记忆库；组件可单独卸载，升级环境不会丢失已安装组件。",
+            style = RioluType.caption,
+            color = t.textTertiary,
+            modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = RioluSpace.xs),
+        )
+        specs.forEach { spec ->
+            val moduleState = states[spec.id] ?: LinuxModuleState.NotInstalled
+            RioluCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(horizontal = RioluSpace.md, vertical = RioluSpace.sm)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Text(
+                            text = spec.displayName,
+                            style = RioluType.bodyStrong,
+                            color = t.textPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(modifier = Modifier.width(RioluSpace.xs))
+                        Text(
+                            text = moduleStateLabel(moduleState),
+                            style = RioluType.captionLarge,
+                            color = moduleStateColor(moduleState),
+                        )
+                    }
+                    if (spec.description.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = spec.description,
+                            style = RioluType.caption,
+                            color = t.textSecondary,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "版本 " + spec.version + " · 体积 " +
+                            (if (spec.sizeBytes > 0L) formatBytes(spec.sizeBytes) else "以实际发布为准"),
+                        style = RioluType.caption,
+                        color = t.textTertiary,
+                    )
+                    when (moduleState) {
+                        is LinuxModuleState.Installing -> {
+                            Spacer(modifier = Modifier.height(RioluSpace.xs))
+                            ModuleInstallingDetail(moduleState)
+                            Spacer(modifier = Modifier.height(RioluSpace.xs))
+                            RioluButton(
+                                text = "取消安装",
+                                onClick = { onCancel(spec.id) },
+                                style = RioluButtonStyle.Outline,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            ActionHint("已下载的部分会保留，下次点「继续安装」接着下。")
+                        }
+
+                        is LinuxModuleState.Paused -> {
+                            Spacer(modifier = Modifier.height(RioluSpace.xs))
+                            ModulePausedDetail(moduleState)
+                            Spacer(modifier = Modifier.height(RioluSpace.xs))
+                            RioluButton(
+                                text = "继续安装",
+                                onClick = { onInstall(spec.id) },
+                                style = RioluButtonStyle.Secondary,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            ActionHint("从断点继续下载，校验通过后解包并启用组件。")
+                        }
+
+                        is LinuxModuleState.Failed -> {
+                            Spacer(modifier = Modifier.height(RioluSpace.xs))
+                            FailedDetail(moduleState.message)
+                            Spacer(modifier = Modifier.height(RioluSpace.xs))
+                            RioluButton(
+                                text = "重试",
+                                onClick = { onInstall(spec.id) },
+                                style = RioluButtonStyle.Secondary,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        is LinuxModuleState.Installed -> {
+                            Spacer(modifier = Modifier.height(RioluSpace.xs))
+                            Text(
+                                text = "已安装到 Linux 环境，可供附件工具与模型调用；卸载只删除本组件目录，不影响环境与记忆数据。",
+                                style = RioluType.caption,
+                                color = t.textTertiary,
+                            )
+                            Spacer(modifier = Modifier.height(RioluSpace.xs))
+                            RioluButton(
+                                text = "卸载组件",
+                                onClick = { onRemove(spec.id) },
+                                style = RioluButtonStyle.Outline,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        is LinuxModuleState.Unavailable -> {
+                            Spacer(modifier = Modifier.height(RioluSpace.xs))
+                            Text(
+                                text = moduleState.reason,
+                                style = RioluType.caption,
+                                color = t.warningColor,
+                            )
+                        }
+
+                        LinuxModuleState.NotInstalled -> {
+                            Spacer(modifier = Modifier.height(RioluSpace.xs))
+                            if (!envInstalled) {
+                                Text(
+                                    text = "需先安装并准备好 Linux 环境，再下载该组件。",
+                                    style = RioluType.caption,
+                                    color = t.warningColor,
+                                )
+                            } else {
+                                RioluButton(
+                                    text = "下载并安装",
+                                    onClick = { onInstall(spec.id) },
+                                    style = RioluButtonStyle.Secondary,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(RioluSpace.xs))
+        }
+    }
+}
+
+@Composable
+private fun moduleStateColor(state: LinuxModuleState): Color {
+    val t = LocalTokens.current
+    return when (state) {
+        is LinuxModuleState.Installed -> t.successColor
+        is LinuxModuleState.Failed -> t.dangerColor
+        is LinuxModuleState.Paused -> t.warningColor
+        is LinuxModuleState.Unavailable -> t.warningColor
+        is LinuxModuleState.Installing -> t.textPrimary
+        LinuxModuleState.NotInstalled -> t.textSecondary
+    }
+}
+
+private fun moduleStateLabel(state: LinuxModuleState): String = when (state) {
+    is LinuxModuleState.Installing -> state.phase.label + " " + state.progress + "%"
+    is LinuxModuleState.Paused -> "已暂停（" + state.progress + "%）"
+    is LinuxModuleState.Installed -> "已安装"
+    is LinuxModuleState.Failed -> "安装失败"
+    is LinuxModuleState.Unavailable -> "产物待发布"
+    LinuxModuleState.NotInstalled -> "未安装"
+}
+
+/** 组件安装中的细节：阶段、进度条、已下载体积、速度与换源提示 */
+@Composable
+private fun ModuleInstallingDetail(state: LinuxModuleState.Installing) {
+    val t = LocalTokens.current
+    val fraction = (state.progress / 100f).coerceIn(0f, 1f)
+    LinearProgressIndicator(
+        progress = { fraction },
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(6.dp)
+            .clip(RioluShape.pill),
+        color = t.textPrimary,
+        trackColor = t.divider,
+    )
+    Spacer(modifier = Modifier.height(RioluSpace.xs))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = state.phase.label + " " + state.progress + "%",
+            style = RioluType.captionLarge,
+            color = t.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (state.total > 0L && state.phase != LinuxEnvPhase.Connecting) {
+            Spacer(modifier = Modifier.width(RioluSpace.xs))
+            Text(
+                text = formatBytes(state.downloaded) + " / " + formatBytes(state.total),
+                style = RioluType.captionLarge,
+                color = t.textSecondary,
+                maxLines = 1,
+            )
+        }
+    }
+    Spacer(modifier = Modifier.height(4.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            text = buildString {
+                append(state.message)
+                if (state.source.isNotEmpty() && state.phase == LinuxEnvPhase.Downloading) {
+                    append("（")
+                    append(state.source)
+                    append("）")
+                }
+            },
+            style = RioluType.caption,
+            color = t.textSecondary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (state.phase == LinuxEnvPhase.Downloading && state.speedBps > 0L) {
+            Spacer(modifier = Modifier.width(RioluSpace.xs))
+            Text(
+                text = formatSpeed(state.speedBps),
+                style = RioluType.caption,
+                color = t.textTertiary,
+                maxLines = 1,
+            )
+        }
+    }
+    if (state.attemptMax > 1 && state.attempt > 1) {
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "已切换到第 " + state.attempt + " 个下载源（共 " + state.attemptMax + " 个）",
+            style = RioluType.caption,
+            color = t.textTertiary,
+        )
+    }
+}
+
+@Composable
+private fun ModulePausedDetail(state: LinuxModuleState.Paused) {
+    val t = LocalTokens.current
+    val fraction = (state.progress / 100f).coerceIn(0f, 1f)
+    LinearProgressIndicator(
+        progress = { fraction },
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(6.dp)
+            .clip(RioluShape.pill),
+        color = t.textSecondary,
+        trackColor = t.divider,
+    )
+    Spacer(modifier = Modifier.height(RioluSpace.xs))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = "已暂停",
+            style = RioluType.captionLarge,
+            color = t.textSecondary,
+        )
+        Text(
+            text = if (state.total > 0L) {
+                formatBytes(state.downloaded) + " / " + formatBytes(state.total)
+            } else {
+                formatBytes(state.downloaded)
+            },
+            style = RioluType.captionLarge,
+            color = t.textSecondary,
+        )
     }
 }
 
@@ -495,6 +811,11 @@ private val LinuxEnvHelp = HelpContent(
             body = "环境包下载时自动选择能连上的镜像并显示体积与速度；中途取消或断网会保留已下载的部分，" +
                 "下次继续时从断点接着下；校验不通过会自动换源重下，解包先写到暂存目录，成功后才替换旧环境。" +
                 "升级前会把旧环境的 PGDATA 与记忆数据备份到新目录并逐文件校验，迁移失败自动回滚，不破坏已有记忆。",
+        ),
+        HelpSection(
+            heading = "可选组件",
+            body = "OCR 文字识别等组件不随环境包强制安装，在页面里按需选择下载安装；每个组件有独立目录、版本与校验值，" +
+                "状态实时显示下载进度、暂停、失败原因与已安装状态，可单独卸载；卸载或升级环境都不会影响记忆库数据。",
         ),
         HelpSection(
             heading = "记忆库与隔离",

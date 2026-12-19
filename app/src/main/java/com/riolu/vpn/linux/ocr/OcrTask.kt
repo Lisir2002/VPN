@@ -1,5 +1,8 @@
 package com.riolu.vpn.linux.ocr
 
+import org.json.JSONArray
+import org.json.JSONObject
+
 /** OCR 运行限制：线程、内存、超时、页数与并发上限；超限由引擎侧拒绝或截断 */
 data class OcrLimits(
     val maxThreads: Int,
@@ -46,4 +49,21 @@ data class OcrTask(
 
     /** 取消标记的不可变副本，供并发检查使用 */
     fun markCancelled(): OcrTask = copy(cancelled = true)
+
+    /** 写成受控任务 JSON：运行时按 inputs、limits、tempDir 执行，不接收拼接的 shell 字符串 */
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("inputs", JSONArray(inputs))
+        put(
+            "limits",
+            JSONObject().apply {
+                put("maxThreads", limits.maxThreads)
+                put("maxMemoryMb", limits.maxMemoryMb)
+                put("timeoutMs", limits.timeoutMs)
+                put("maxPages", limits.maxPages)
+                put("concurrency", limits.concurrency)
+            },
+        )
+        put("tempDir", tempDir)
+        put("cancelled", cancelled)
+    }
 }

@@ -1,7 +1,6 @@
 package com.riolu.vpn.core.agent
 
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
-import com.riolu.vpn.core.agent.multimodal.ImageBudget
 import com.riolu.vpn.core.agent.multimodal.MediaKind
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -58,7 +57,7 @@ class CodeModeTest {
         assertTrue(registry.search("写文件").any { it.meta.name == "write_file" })
         assertTrue(registry.search("shell").first().meta.name == "shell")
         assertTrue(registry.search("临时记忆").any { it.meta.name == "task_memory" })
-        assertTrue(registry.search("全部", group = "文件").all { it.meta.group == "文件" })
+        assertTrue(registry.search("全部", group = "文件").all { it.meta.group.contains("文件") })
 
         val tools = CodeModeTools.registry(registry)
         val search = tools.first { it.spec.name == CodeModeTools.SEARCH }
@@ -112,7 +111,7 @@ class CodeModeTest {
     }
 
     @Test
-    fun 工具返回的图片随脚本结果带出并按单轮上限截断() {
+    fun 工具返回的图片全部随脚本结果带出() {
         val images = (1..10).map { index ->
             EncodedMedia(
                 id = "shot-s$index",
@@ -130,9 +129,11 @@ class CodeModeTest {
         )
         assertFalse(result.isError)
         assertEquals("sliced", result.output.lines().first())
-        assertEquals(ImageBudget.MAX_IMAGES_PER_TURN, result.media.size)
+        assertEquals(10, result.media.size)
         assertEquals("shot-s1", result.media.first().id)
-        assertTrue(result.output.contains("未附 2 张"))
+        assertEquals("shot-s10", result.media.last().id)
+        assertTrue(result.output.contains("工具本轮返回 10 张图片，已全部随本次结果附上"))
+        assertFalse(result.output.contains("未附"))
     }
 
     @Test

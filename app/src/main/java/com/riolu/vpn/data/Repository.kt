@@ -580,6 +580,7 @@ class Repository(
             model = model,
             workspacePath = "/root",
             workspaceName = workspace.nameOf(workspaceId),
+            conversationPath = com.riolu.vpn.core.agent.ConversationFiles.containerDir(taskId.ifBlank { "default" }),
             toolNames = toolNames,
             userInstructions = agentPromptStore.current(),
             workspaceInstructions = workspaceRules,

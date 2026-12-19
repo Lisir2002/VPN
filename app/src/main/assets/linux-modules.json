@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "modules": [
+    {
+      "id": "ocr",
+      "displayName": "本地 OCR 文字识别",
+      "description": "离线识别图片与扫描页文字，输出行块、置信度与坐标；运行时与模型独立安装到 /var/lib/riolu/ocr，不占用环境包体积，卸载不影响环境与记忆数据。",
+      "version": "1.0.0",
+      "sizeBytes": 0,
+      "sha256": "pending-build",
+      "url": "https://github.com/Lisir2002/VPN/releases/download/ocr-v1.0.0/riolu-ocr-1.0.0-aarch64.tar.gz",
+      "mirrors": [
+        {
+          "name": "gh-proxy 代理",
+          "url": "https://gh-proxy.com/https://github.com/Lisir2002/VPN/releases/download/ocr-v1.0.0/riolu-ocr-1.0.0-aarch64.tar.gz"
+        },
+        {
+          "name": "ghfast 代理",
+          "url": "https://ghfast.top/https://github.com/Lisir2002/VPN/releases/download/ocr-v1.0.0/riolu-ocr-1.0.0-aarch64.tar.gz"
+        },
+        {
+          "name": "fastgit 代理",
+          "url": "https://fastgit.cc/https://github.com/Lisir2002/VPN/releases/download/ocr-v1.0.0/riolu-ocr-1.0.0-aarch64.tar.gz"
+        },
+        {
+          "name": "ghproxy.imciel 代理",
+          "url": "https://ghproxy.imciel.com/https://github.com/Lisir2002/VPN/releases/download/ocr-v1.0.0/riolu-ocr-1.0.0-aarch64.tar.gz"
+        },
+        {
+          "name": "tvv.tw 代理",
+          "url": "https://tvv.tw/https://github.com/Lisir2002/VPN/releases/download/ocr-v1.0.0/riolu-ocr-1.0.0-aarch64.tar.gz"
+        },
+        {
+          "name": "gh-proxy.net 代理",
+          "url": "https://gh-proxy.net/https://github.com/Lisir2002/VPN/releases/download/ocr-v1.0.0/riolu-ocr-1.0.0-aarch64.tar.gz"
+        }
+      ],
+      "requiredFiles": [
+        "bin/ocr-runtime",
+        "models/ch_PP-OCRv6_det_small.onnx",
+        "models/ch_PP-OCRv6_rec_small.onnx",
+        "dict/ppocr_keys_v1.txt"
+      ],
+      "license": "Apache-2.0 (PaddleOCR models); ONNX Runtime MIT"
+    }
+  ]
+}

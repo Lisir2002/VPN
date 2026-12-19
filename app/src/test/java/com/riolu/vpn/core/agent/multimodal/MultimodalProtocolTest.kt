@@ -114,24 +114,23 @@ class MultimodalProtocolTest {
     // —— 历史图片预算 ——
 
     @Test
-    fun `最近两个用户轮保留原图更早轮退化为引用`() {
+    fun `历史用户轮图片全部保留不再按轮次裁剪`() {
         val history = listOf(
             message("old", listOf(attachment("old-1"))),
             message("mid", listOf(attachment("mid-1"))),
             message("new", listOf(attachment("new-1"))),
         )
         val plan = ImageBudget.plan(history) { encoded[it.id] }
-        assertEquals(setOf("mid", "new"), plan.keptByMessage.keys)
-        assertEquals(setOf("old"), plan.degradedNotes.keys)
-        assertTrue(plan.degradedNotes.getValue("old").contains("old-1"))
+        assertEquals(setOf("old", "mid", "new"), plan.keptByMessage.keys)
+        assertTrue(plan.degradedNotes.isEmpty())
     }
 
     @Test
-    fun `单轮图片数量上限被截断`() {
-        val many = (1..9).map { attachment("img-$it") }
+    fun `单轮图片不设数量上限全部保留`() {
+        val many = (1..12).map { attachment("img-$it") }
         val history = listOf(message("one", many))
         val plan = ImageBudget.plan(history) { encoded[it.id] }
-        assertEquals(ImageBudget.MAX_IMAGES_PER_TURN, plan.keptByMessage.getValue("one").size)
+        assertEquals(12, plan.keptByMessage.getValue("one").size)
     }
 
     @Test
@@ -146,7 +145,7 @@ class MultimodalProtocolTest {
     // —— 工具结果图片预算 ——
 
     @Test
-    fun `工具结果图片按最新优先并复用单轮上限`() {
+    fun `工具结果图片全部保留不按张数截断`() {
         val oldRound = AiToolRound(
             calls = listOf(AiToolCall("c1", "code_execute", "{}")),
             results = listOf(
@@ -165,10 +164,10 @@ class MultimodalProtocolTest {
             ),
         )
         val plan = ToolMediaBudget.plan(listOf(oldRound, newRound))
-        assertEquals(ImageBudget.MAX_IMAGES_PER_TURN, plan.keptFor("c2").size)
-        assertTrue(plan.keptFor("c1").isEmpty())
-        assertEquals(1, plan.omittedFor("c2"))
-        assertEquals(1, plan.omittedFor("c1"))
+        assertEquals(9, plan.keptFor("c2").size)
+        assertEquals(1, plan.keptFor("c1").size)
+        assertEquals(0, plan.omittedFor("c2"))
+        assertEquals(0, plan.omittedFor("c1"))
     }
 
     // —— 错误分类 ——
@@ -270,7 +269,7 @@ class MultimodalProtocolTest {
 
     private val encoded: Map<String, EncodedMedia> = listOf(
         "old-1", "mid-1", "new-1", "doc-1",
-        *((1..9).map { "img-$it" }.toTypedArray()),
+        *((1..12).map { "img-$it" }.toTypedArray()),
     ).associateWith { media(it) }
 
     private fun media(id: String, mime: String = "image/jpeg") = EncodedMedia(

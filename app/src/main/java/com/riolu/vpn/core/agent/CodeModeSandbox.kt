@@ -1,7 +1,6 @@
 package com.riolu.vpn.core.agent
 
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
-import com.riolu.vpn.core.agent.multimodal.ImageBudget
 import org.json.JSONObject
 import org.mozilla.javascript.BaseFunction
 import org.mozilla.javascript.ClassShutter
@@ -61,20 +60,11 @@ class CodeModeSandbox(
         val started = System.currentTimeMillis()
         val warnings = CodeModePolicy.staticHints(code)
         val collectedMedia = mutableListOf<EncodedMedia>()
-        var droppedMedia = 0
 
-        fun mediaSummary(): String = buildString {
-            if (collectedMedia.isNotEmpty()) {
-                append("工具本轮返回 ${collectedMedia.size} 张图片，已随本次结果附上多模态图像内容。")
-            }
-            if (droppedMedia > 0) {
-                if (isNotEmpty()) append('\n')
-                append(
-                    "工具返回的图片共 ${collectedMedia.size + droppedMedia} 张，单次请求最多随附 " +
-                        "${ImageBudget.MAX_IMAGES_PER_TURN} 张，本次已附 ${collectedMedia.size} 张、未附 $droppedMedia 张；" +
-                        "未附图片请缩小 ROI 或增大 block_height 后重新裁剪查看。",
-                )
-            }
+        fun mediaSummary(): String = if (collectedMedia.isNotEmpty()) {
+            "工具本轮返回 " + collectedMedia.size + " 张图片，已全部随本次结果附上多模态图像内容。"
+        } else {
+            ""
         }
 
         fun withMediaSummary(text: String): String {
@@ -147,10 +137,7 @@ class CodeModeSandbox(
                 }
                 val images = outcome.media.filter { it.sendableAsImage }
                 if (images.isNotEmpty()) {
-                    val room = (ImageBudget.MAX_IMAGES_PER_TURN - collectedMedia.size).coerceAtLeast(0)
-                    val accepted: List<EncodedMedia> = if (room > 0) images.take(room) else emptyList()
-                    collectedMedia += accepted
-                    droppedMedia += images.size - accepted.size
+                    collectedMedia += images
                 }
                 ledger?.recordEntry(name, rawArgs, outcome, CodeModePolicy.isStateChange(name))
                 tracker.recordCall(name, rawArgs, outcome, CodeModePolicy.isStateChange(name))

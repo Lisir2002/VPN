@@ -14,6 +14,9 @@ interface OcrAdapter {
     /** 引擎与模型产物是否就绪；模型 SHA-256 未回填、运行时缺失时返回 false */
     fun ready(): Boolean
 
+    /** 未就绪时的可读原因；就绪时返回空串 */
+    fun unavailableReason(): String = ""
+
     /**
      * 对单张图片文件执行识别。
      *
@@ -24,10 +27,14 @@ interface OcrAdapter {
     suspend fun recognize(imageFile: File, language: String): OcrResult
 }
 
-/** 未接入可离线验证后端时的占位适配器：只报未就绪，不产出任何识别文本 */
+/** 没有宿主环境或运行时不可用时的占位适配器：只报未就绪，不产出任何识别文本 */
 private object UnavailableOcrAdapter : OcrAdapter {
 
+    private const val REASON = "OCR 模块未安装或未就绪：运行时与模型产物尚未接入"
+
     override fun ready(): Boolean = false
+
+    override fun unavailableReason(): String = REASON
 
     override suspend fun recognize(imageFile: File, language: String): OcrResult {
         val error = OcrErrorClassifier.classify(
@@ -37,7 +44,7 @@ private object UnavailableOcrAdapter : OcrAdapter {
             noTextLayer = false,
             pageLimit = false,
             cancelled = false,
-            message = "",
+            message = REASON,
         )
         return OcrResult(
             engine = "none",
@@ -51,14 +58,13 @@ private object UnavailableOcrAdapter : OcrAdapter {
     }
 }
 
-/** 适配器工厂：按模型清单与运行时可用性选择后端；当前只提供未就绪实现 */
+/** 适配器工厂：有宿主环境时返回基于 Linux 模块的真实适配器；无宿主时退回未就绪适配器 */
 object OcrAdapterFactory {
 
-    /** 选择当前可用的 OCR 后端；模型产物未回填时返回未就绪适配器 */
-    fun create(): OcrAdapter {
-        val artifact = OcrModels.preferred
-        if (!OcrModels.sha256Resolved(artifact)) return UnavailableOcrAdapter
-        // 模型产物回填并接入 ONNX Runtime 后端后，在此返回对应的端侧适配器
-        return UnavailableOcrAdapter
-    }
+    /** 没有宿主上下文时使用的未就绪适配器（例如不支持容器的环境或测试） */
+    fun create(): OcrAdapter = UnavailableOcrAdapter
+
+    /** 基于宿主环境的真实 OCR 适配器；每次识别前都会重新核验模块与产物文件 */
+    fun create(host: OcrHost, artifact: OcrArtifact = OcrModels.preferred): OcrAdapter =
+        LinuxOcrAdapter(host, artifact)
 }

@@ -3,12 +3,18 @@ package com.riolu.vpn.linux
 import android.content.Context
 import android.net.ConnectivityManager
 import com.riolu.vpn.core.model.WorkspaceDefaults
+import com.riolu.vpn.linux.ocr.OcrArtifact
+import com.riolu.vpn.linux.ocr.OcrHost
+import com.riolu.vpn.linux.ocr.OcrModels
+import com.riolu.vpn.linux.ocr.OcrRunResult
 import com.riolu.vpn.log.RioluLogger
+import com.riolu.vpn.vpn.DownloadMirrors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,6 +26,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 本地 Linux 环境的门面。
@@ -30,15 +37,24 @@ import java.io.File
  * 终端页是用户自己敲命令，隔离不可用时可以退回宿主进程，
  * 界面上会明确标出「宿主进程（隔离降级）」。
  */
-class LinuxEnv(private val context: Context) {
+class LinuxEnv(private val context: Context) : OcrHost {
 
     private val store = LinuxEnvStore(context)
+    private val modules = LinuxModuleStore(
+        modulesRoot = File(store.envDir, "modules"),
+        rootfsDir = store.rootfsDir,
+        specs = loadModuleSpecs(),
+        mirrorsEnabled = { DownloadMirrors.enabled },
+    )
+    /** OCR 产物声明：优先读 assets/ocr/ocr-manifest.json（由构建脚本回填 SHA-256），读不到用默认声明 */
+    private val ocrArtifactCache: OcrArtifact by lazy { loadOcrArtifact() }
     private val client = LinuxEnvClient(context)
     private val host = LinuxEnvHost(context, store)
     private val local = LocalSessionHost(context, store)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var installJob: Job? = null
+    private val moduleJobs = ConcurrentHashMap<String, Job>()
     private val provisionMutex = Mutex()
     private val curlMutex = Mutex()
     /** 容器里的 apk 共用同一把锁，避免记忆库预置与模型装软件同时写包数据库而互相报错 */
@@ -51,6 +67,9 @@ class LinuxEnv(private val context: Context) {
     private var curlInstallFailed = false
 
     val state: StateFlow<LinuxEnvState> = store.state
+
+    /** 可选组件（OCR 等）的实时安装状态，供环境页持续监听 */
+    val moduleStates: StateFlow<Map<String, LinuxModuleState>> = modules.states
 
     private val _provisioned = MutableStateFlow(isProvisioned())
 
@@ -94,6 +113,7 @@ class LinuxEnv(private val context: Context) {
     /** 重新读一遍磁盘上的安装状态，离开安装中的状态才生效 */
     fun refreshState() {
         store.refreshState()
+        modules.refresh()
         val provisionedNow = refreshProvisioned()
         if (!provisionedNow && store.isInstalled() && store.state.value is LinuxEnvState.Ready) {
             RioluLogger.w(
@@ -107,12 +127,74 @@ class LinuxEnv(private val context: Context) {
     /** 重新读取磁盘上的记忆库完成标记并更新可观察状态 */
     private fun refreshProvisioned(): Boolean = isProvisioned().also { _provisioned.value = it }
 
+    // —— 可选组件包（OCR 等）——
+
+    /** 当前 OCR 产物声明，供适配器核验模块文件与 SHA-256 */
+    fun ocrArtifact(): OcrArtifact = ocrArtifactCache
+
+    /** 当前清单声明的可选组件 */
+    fun moduleSpecs(): List<LinuxModuleSpec> = modules.specs()
+
+    /** 从磁盘重新核对组件安装状态 */
+    fun refreshModules() {
+        modules.refresh()
+    }
+
+    /** 开始安装或继续安装一个可选组件；同一组件安装中时忽略重复调用 */
+    fun installModule(id: String) {
+        if (moduleJobs[id]?.isActive == true) return
+        moduleJobs[id] = scope.launch {
+            try {
+                modules.install(id)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Throwable) {
+                RioluLogger.e("LinuxEnv", "组件 " + id + " 安装异常", error)
+                modules.markFailed(id, "组件安装异常：" + (error.message ?: "未知原因"))
+            }
+        }
+    }
+
+    /** 取消组件安装，已下载部分保留为暂停状态 */
+    fun cancelModule(id: String) {
+        moduleJobs[id]?.cancel()
+    }
+
+    /** 卸载可选组件：只删除组件自己的目录与缓存，不改动环境与记忆数据 */
+    fun removeModule(id: String) {
+        val previous = moduleJobs.remove(id)
+        scope.launch {
+            previous?.cancelAndJoin()
+            modules.remove(id)
+        }
+    }
+
+    private fun loadModuleSpecs(): List<LinuxModuleSpec> = runCatching {
+        val text = context.assets.open("linux-modules.json").use {
+            it.readBytes().toString(Charsets.UTF_8)
+        }
+        LinuxModuleManifestParser.parse(text)
+    }.getOrElse { error ->
+        RioluLogger.w("LinuxEnv", "可选组件清单读取失败：" + (error.message ?: "未知原因"))
+        emptyList()
+    }
+
+    private fun loadOcrArtifact(): OcrArtifact = runCatching {
+        val text = context.assets.open("ocr/ocr-manifest.json").use {
+            it.readBytes().toString(Charsets.UTF_8)
+        }
+        OcrModels.fromManifestJson(text)
+    }.getOrNull() ?: OcrModels.preferred
+
     /** 开始下载并安装环境；已经在安装中时忽略重复调用 */
     fun install() {
         if (installJob?.isActive == true) return
         installJob = scope.launch {
             try {
-                if (!store.install()) return@launch
+                if (!store.install()) {
+                    modules.refresh()
+                    return@launch
+                }
                 // 容器解包后立刻预置 PostgreSQL 向量记忆库，预置完才算安装完成
                 store.markProvisioning()
                 val provisioned = ensureProvisioned()
@@ -126,6 +208,8 @@ class LinuxEnv(private val context: Context) {
                 throw cancel
             } catch (error: Throwable) {
                 markProvisionException(error)
+            } finally {
+                modules.refresh()
             }
         }
     }
@@ -156,6 +240,8 @@ class LinuxEnv(private val context: Context) {
                 throw cancel
             } catch (error: Throwable) {
                 markProvisionException(error)
+            } finally {
+                modules.refresh()
             }
         }
     }
@@ -649,6 +735,24 @@ class LinuxEnv(private val context: Context) {
         val session = LinuxSession(id, local, LinuxSession.MODE_LOCAL, capture)
         val opened = local.open(id, argv, hostCwd, cols, rows, resolvedWorkspaceId) { event -> session.deliver(event) }
         if (opened) session else null
+    }
+
+    // —— OcrHost：给 OCR 适配器提供容器执行与临时目录 ——
+
+    override fun isRootfsInstalled(): Boolean = store.isInstalled()
+
+    override fun rootfsDir(): File = store.rootfsDir
+
+    override suspend fun sharedTmpDir(): File {
+        val workspaceId = currentWorkspaceId()
+        store.prepareDirs()
+        store.prepareWorkspaceDirs(workspaceId)
+        return store.workspaceTmp(workspaceId)
+    }
+
+    override suspend fun execute(command: String, timeoutMs: Long): OcrRunResult {
+        val result = run(command, timeoutMs)
+        return OcrRunResult(result.output, result.exitCode, result.truncated)
     }
 
     /** 关闭隔离服务 */

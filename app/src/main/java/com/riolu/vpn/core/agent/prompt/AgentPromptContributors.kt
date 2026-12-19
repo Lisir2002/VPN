@@ -26,6 +26,7 @@ object AgentPromptContributors {
         WorkspaceRulesContributor,
         TodoContextContributor,
         ScratchContextContributor,
+        ConversationFilesContributor,
         MemoryRecallContributor,
         ExtensionBlocksContributor,
         RuntimeContributor,
@@ -104,7 +105,7 @@ private object ContextMemoryContributor : PromptContributor {
         val hasScratch = context.hasAnyTool("scratch", "task_memory")
         val hasDataTools = context.hasAnyTool("extract_data", "web_fetch", "web_search")
         val hasCompress = context.hasTool("context_compress")
-        val hasAttachment = context.hasAnyTool("attachment_list", "attachment_inspect", "attachment_extract", "attachment_import", "image_slice")
+        val hasAttachment = context.hasAnyTool("attachment_list", "attachment_inspect", "attachment_extract", "attachment_read", "document_extract", "attachment_import", "image_slice", "video_frames")
         if (!hasMemory && !hasScratch && !hasDataTools && !hasCompress && !hasAttachment) return null
         return buildString {
             append("记忆与上下文按以下规则管理：\n")
@@ -122,8 +123,9 @@ private object ContextMemoryContributor : PromptContributor {
                 append("- 大文件、大网页或内嵌 JSON/HTML 先用 extract_data 或对应检索工具查看结构，再按字段、偏移和数量只取需要的少量内容；普通正文用 web_fetch，动态页面使用对应检索通道。\n")
             }
             if (hasAttachment) {
-                append("- 用户发送的文件先进入会话私有收件箱：用 attachment_list 查看清单，attachment_inspect 看类型、大小、哈希与能力说明，attachment_extract 生成文本/代码副本、PDF 与 Office 正文、图像尺寸或压缩包清单；长截图文字看不清时用 image_slice 按块切分或裁剪局部，切片图像会作为多模态图片直接随下一次请求返回给你；只有经用户确认的 attachment_import 才把文件写进工作区，提取产物不自动进入长期记忆。\n")
-                append("- 普通图片初始给整图概览；长截图初始给可读首屏预览并明确标注为部分预览，其余部分不要只凭首屏作答，先看 attachment_inspect 的推荐块数与 cursor，或直接调用 image_slice 按原图像素坐标分页切分/ROI 裁剪。所有坐标均为原图像素，ROI 越界会报错并返回原图尺寸；每次最多随附 8 张切片图像，未发完时按返回的 next_cursor 续取，无需手工计算 ROI；每次返回附切片台账（累计已返回/尚未返回区间）与本次请求上下文的可见块清单，单次请求最多 8 张导致旧块滑出上下文时，台账里的“已返回”不等于当前可见或已读，回答前用 attachment_inspect 核对缺口并按 cursor 重取缺失块。请求区域会被压到低于可读阈值时工具会直接拒绝并给出拆分建议，不要重复同样参数；读图不需要 OCR，不要到容器里寻找或安装 OCR。找不到编号时先用 attachment_list 核对，记录缺失时按提示重新选择发送。\n")
+                append("- 用户发送的文件先进入会话私有收件箱：用 attachment_list 查看清单，attachment_inspect 看类型、大小、哈希与能力说明，attachment_extract 生成文本/代码副本、PDF 与 Office/OpenDocument 正文、图像尺寸、压缩包清单、视频/音频元数据与软字幕文本；文档正文需要分页或按路径读取时用 document_extract（path 与 id 二选一，offset/limit 与 read_file 同为 1 起始，失败带 ERR_* 错误码）；压缩包先用 attachment_inspect 或 document_extract 查看逐文件清单（目录/文本/二进制/未判定、大小与行数），再传 file=\"相对路径\" 只取需要的单文件并按 offset/limit 行分页（二进制只回魔数与尺寸元信息，不混入正文流）；长截图文字看不清时用 image_slice 按块切分或裁剪局部，切片图像会作为多模态图片直接随下一次请求返回给你；调用前确认工具定义的参数名（attachment_*、image_slice 用 id，document_extract 用 path 或 id，read_file 用 path；不要猜 attachment_id 等未定义名称，不确定时先看参数说明）；经用户确认的 attachment_import 才把文件写进工作区，不传 target 时默认放进本对话文件目录，显式路径才落项目工作区；提取的文本/文档正文副本也会放进本对话文件目录，提取产物不自动进入长期记忆。\n")
+                append("- 普通图片初始给整图概览；长截图初始给可读首屏预览并明确标注为部分预览，其余部分不要只凭首屏作答，先看 attachment_inspect 的推荐块数与 cursor，或直接调用 image_slice 按原图像素坐标分页切分/ROI 裁剪。所有坐标均为原图像素，ROI 越界会报错并返回原图尺寸；不限制单轮图片张数，默认返回全部相关切片/帧（也可用 limit 分段），未发完时按返回的 next_cursor 续取，无需手工计算 ROI；每次返回附切片台账（累计已返回/尚未返回区间）与本次请求上下文的可见块清单，若上下文压缩或截断导致旧块滑出，台账里的“已返回”不等于当前可见或已读，回答前用 attachment_inspect 核对缺口并按 cursor 重取缺失块。请求区域会被压到低于可读阈值时工具会直接拒绝并给出拆分建议，不要重复同样参数；读图不需要 OCR，不要到容器里寻找或安装 OCR。找不到编号时先用 attachment_list 核对，记录缺失时按提示重新选择发送。\n")
+                append("- 视频先 attachment_inspect 或 attachment_extract 看视频元数据、字幕轨与内容通道（未解析时会明确标注，不要假设时长或分辨率）；画面内容用 video_frames 按时间间隔均匀抽帧（默认 30 秒，可用 interval_seconds/start_seconds/end_seconds/cursor/limit 调整），帧图像同样不限制张数直接随本次请求返回，每次返回附帧台账（单位为帧数）与缺口；软字幕文本用 attachment_extract 提取（图形字幕不支持文字提取，会明确说明）；音频转写（ASR）依赖未就绪，不要声称已转写音频或猜测音轨内容。\n")
             }
         }
     }
@@ -226,6 +228,30 @@ private object ScratchContextContributor : PromptContributor {
                 append("临时记忆：尚未记录；多步骤任务可用 task_memory(action=write) 记录目标与下一步。")
             } else {
                 append("临时记忆摘要（memory.md / memory.json）：\n").append(summary)
+            }
+        }
+    }
+}
+
+
+private object ConversationFilesContributor : PromptContributor {
+    override val id = "conversation-files"
+    override val title = "本对话文件目录"
+    override val tier = PromptTier.DYNAMIC
+    override val priority = 126
+    override val maxChars = 1000
+
+    override fun contribute(context: AgentPromptContext): String? {
+        val path = context.conversationPath.trim()
+        if (path.isEmpty()) return null
+        return buildString {
+            append("本对话文件目录：").append(path).append("\n")
+            append("- 本对话派生文件（attachment_import 未指定路径时的导入件、attachment_extract 与 document_extract 的正文副本、导出或提取结果）统一放在该目录；/root 根目录只放用户明确要求保存的项目文件。\n")
+            append("- 该目录不存在时先创建；shell 的相对路径仍落在 /root，写本对话文件请使用上述绝对路径。\n")
+            append("- 用户明确要求写到 /root 或指定路径时按用户要求落盘，不要再反问去留。\n")
+            if (context.hasTool("ask_user")) {
+                append("- 收尾前若该目录里有本对话产生、用户尚未决定去留的文件，用 ask_user 汇总询问一次（问题里列出文件名）：选项「保留在会话目录」（推荐）、「移到项目工作区」、「删除副本」；一次对话最多问一次，用户取消或未回答按保留处理，绝不自动删除。\n")
+                append("- 按回答执行：保留则不动；移到项目工作区则把文件复制/移动到 /root 并给出路径；删除副本只删本对话文件目录里的副本，不动收件箱附件原件与项目文件。")
             }
         }
     }

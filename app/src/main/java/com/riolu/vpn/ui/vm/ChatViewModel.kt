@@ -570,6 +570,7 @@ class ChatViewModel(
             AgentPromptBuilder().build(
                 AgentPromptContext(
                     model = model,
+                    conversationPath = com.riolu.vpn.core.agent.ConversationFiles.containerDir(conversationId),
                     toolNames = repo.agentCapabilityNames,
                     scratchPath = ScratchWorkspace.containerPath(conversationId),
                 ),
@@ -1419,6 +1420,13 @@ class ChatViewModel(
                 val id = args.optString("id").trim()
                 return "分段读取附件" + if (id.isNotEmpty()) " · #$id" else ""
             }
+            "document_extract" -> {
+                val target = args.optString("id").trim().ifEmpty { args.optString("path").trim() }
+                val file = args.optString("file").trim()
+                val offset = args.optInt("offset", 1)
+                val suffix = (if (file.isNotEmpty()) " · " + file.take(28) else "") + if (offset > 1) " · 第 $offset 行起" else ""
+                "读取文档正文" + (if (target.isNotEmpty()) " · " + target.take(36) else "") + suffix
+            }
             "image_slice" -> {
                 val id = args.optString("id").trim()
                 val region = args.optJSONObject("region")
@@ -1432,6 +1440,13 @@ class ChatViewModel(
                 } ?: ""
                 val blockText = if (region == null && blockHeight > 0) " · 块高 ${blockHeight}px" else ""
                 return "切片/裁剪图片" + if (id.isNotEmpty()) " · #$id" else "" + regionText + blockText
+            }
+            "video_frames" -> {
+                val id = args.optString("id").trim()
+                val interval = args.optInt("interval_seconds", 30)
+                val cursor = args.optInt("cursor", 0)
+                val suffix = " · 间隔 ${interval}s" + if (cursor > 0) " · 从第 ${cursor + 1} 帧起" else ""
+                return "视频抽帧" + (if (id.isNotEmpty()) " · #$id" else "") + suffix
             }
             "attachment_import" -> {
                 val id = args.optString("id").trim()

@@ -80,6 +80,12 @@ data class EncodedMedia(
     val totalBlocks: Int = 0,
     /** 所在切分计划的参数标识；非切片为空 */
     val planTag: String = "",
+    /** 视频抽帧序号（从 1 开始）；非视频帧为 0 */
+    val frameIndex: Int = 0,
+    /** 视频抽帧计划的总帧数；非视频帧为 0 */
+    val totalFrames: Int = 0,
+    /** 视频帧对应的源视频时间戳（毫秒）；非视频帧为 0 */
+    val videoTimestampMs: Long = 0L,
 ) {
     /** 是否可作为图像多模态内容发送 */
     val sendableAsImage: Boolean get() = kind == MediaKind.IMAGE

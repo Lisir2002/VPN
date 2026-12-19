@@ -26,6 +26,7 @@ object AttachmentTypeDetector {
             .forEach { put(it, AttachmentType.DOCUMENT) }
         listOf("zip", "tar", "gz", "tgz", "bzip2", "bz2", "xz", "7z", "rar", "iso", "jar", "war", "apk", "apks", "xapk", "aab")
             .forEach { put(it, AttachmentType.ARCHIVE) }
+        // OpenDocument 也按 ZIP 容器存储，扩展名已明确属于文档，归 DOCUMENT 并保留 ARCHIVE 交叉标签
         listOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp", "flv", "wmv", "ts", "m2ts")
             .forEach { put(it, AttachmentType.VIDEO) }
         listOf("mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "aiff", "wma", "ape", "amr")
@@ -33,6 +34,8 @@ object AttachmentTypeDetector {
         listOf("exe", "msi", "dmg", "deb", "rpm", "ipa", "dylib", "so", "dll", "appimage")
             .forEach { put(it, AttachmentType.PACKAGE) }
     }
+
+    private val ZIP_DOCUMENT_EXTS = setOf("docx", "xlsx", "pptx", "odt", "ods", "odp", "epub")
 
     private fun extensionOf(name: String): String {
         val dot = name.lastIndexOf('.')
@@ -45,14 +48,16 @@ object AttachmentTypeDetector {
         val ext = extensionOf(originalName)
         val magicType = magicType(header)
         val extType = EXT_TYPE[ext] ?: AttachmentType.UNKNOWN
-        val mainType = magicType ?: extType
+        // OOXML/OpenDocument 的魔数是 PK，按扩展名优先归为文档，避免只返回压缩包条目清单；
+        // 其余类型仍以魔数为准（如 PDF、图片），扩展名只作兜底。
+        val mainType = if (ext in ZIP_DOCUMENT_EXTS) AttachmentType.DOCUMENT else (magicType ?: extType)
         val tags = linkedSetOf<String>()
         tags += mainType
 
-        // 交叉标签：SVG 同时是图像与文本；安装包同时是压缩包；Office OpenXML 本质是 zip
+        // 交叉标签：SVG 同时是图像与文本；安装包同时是压缩包；Office OpenXML/OpenDocument 本质是 zip
         if (ext == "svg") tags += AttachmentType.TEXT
         if (mainType == AttachmentType.PACKAGE) tags += AttachmentType.ARCHIVE
-        if (ext in listOf("docx", "xlsx", "pptx", "epub", "jar", "war", "apk", "apks", "xapk", "aab")) {
+        if (ext in listOf("docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "jar", "war", "apk", "apks", "xapk", "aab")) {
             tags += AttachmentType.ARCHIVE
         }
         if (mainType == AttachmentType.ARCHIVE && ext in listOf("apk", "apks", "xapk", "aab", "ipa", "exe", "msi", "dmg", "deb", "rpm")) {
