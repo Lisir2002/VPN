@@ -55,6 +55,8 @@ import com.riolu.vpn.log.RioluLogger
 import com.riolu.vpn.net.AiChatEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -107,6 +109,21 @@ internal suspend fun awaitApprovalOffMain(deferred: CompletableDeferred<Boolean>
  */
 internal suspend fun <T> runToolOffMain(block: suspend () -> T): T =
     withContext(Dispatchers.IO) { block() }
+
+/**
+ * Code Mode 脚本回调回到宿主的桥接执行入口。
+ *
+ * Rhino 在求值线程上同步调用 bridge 回调；回调是普通函数类型，闭包不携带外层协程上下文，
+ * 新起的 runBlocking 不会自动继承外层会话/工作区标识。这里把当前会话与工作区上下文作为
+ * 不可变上下文对象显式注入，内部工具据此读取正确的会话收件箱，而不是回落默认收件箱。
+ */
+internal fun <T> runInBoundContext(
+    context: WorkspaceContext,
+    dispatcher: CoroutineDispatcher,
+    block: suspend CoroutineScope.() -> T,
+): T = runBlocking(context) {
+    withContext(dispatcher) { block() }
+}
 
 /** 一次回答内的进度记录，用来识别更换路径或命令后仍然原地打转的调用 */
 internal class LoopState {
@@ -1077,8 +1094,11 @@ class ChatViewModel(
                 while (decision == CodeSuspendDecision.CONTINUE) {
                     val execution = withContext(Dispatchers.IO) {
                         val bridge: (String, JSONObject) -> ToolOutcome = { name, innerArgs ->
-                            runBlocking {
-                                withContext(Dispatchers.Main.immediate) { handleInner(name, innerArgs) }
+                            runInBoundContext(
+                                WorkspaceContext(workspaceId, conversationId),
+                                Dispatchers.Main.immediate,
+                            ) {
+                                handleInner(name, innerArgs)
                             }
                         }
                         codeModeSandbox.execute(code, repo.codeModeRegistry, tracker, ledger, bridge)
