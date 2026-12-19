@@ -661,6 +661,71 @@ class AiChatClientTest {
         assertTrue(caption.contains("映射 source_x = x / 1.000 + 0, source_y = y / 1.000 + 1536"))
     }
 
+    @Test
+    fun 切片上下文清单标明可见滑出与未返回块() {
+        val total = 16
+        val round1 = AiToolRound(
+            calls = listOf(AiToolCall("c1", "image_slice", "{}")),
+            results = listOf(
+                AiToolResult(
+                    "c1",
+                    "image_slice",
+                    "本次取回第 1-8 块",
+                    media = (1..8).map { sliceImage("att-1-p1-b$it", it, total) },
+                ),
+            ),
+        )
+        val round2 = AiToolRound(
+            calls = listOf(AiToolCall("c2", "image_slice", "{}")),
+            results = listOf(
+                AiToolResult(
+                    "c2",
+                    "image_slice",
+                    "本次取回第 9-12 块",
+                    media = (9..12).map { sliceImage("att-1-p1-b$it", it, total) },
+                ),
+            ),
+        )
+        val turn = AiTurn(
+            history = listOf(userMessage("把长图完整读一遍")),
+            tools = listOf(toolSpec()),
+            systemPrompt = "规则",
+            rounds = listOf(round1, round2),
+        )
+        val messages = AiChatClient.buildOpenAiBody("mimo-v2.6-flash", turn).getJSONArray("messages")
+        val list = (0 until messages.length()).map { messages.getJSONObject(it) }
+        val toolTexts = list.filter { it.optString("role") == "tool" }.map { it.getString("content") }
+        assertTrue(toolTexts[0].contains("未附带在当前上下文"))
+        assertTrue(toolTexts[0].contains("第 5-8 块（共 16 块）"))
+        val userCaptions = list.filter { it.optString("role") == "user" }
+            .drop(1)
+            .map { it.getJSONArray("content").getJSONObject(0).getString("text") }
+        assertTrue(userCaptions.isNotEmpty())
+        val caption = userCaptions.last()
+        assertTrue(caption.contains("第 12/16 块"))
+        assertTrue(caption.contains("切片上下文清单（本次请求）"))
+        assertTrue("实际图注：\n$caption", caption.contains("当前请求可见 第 1-4、9-12 块（8 张）"))
+        assertTrue("实际图注：\n$caption", caption.contains("已返回但已滑出上下文 第 5-8 块（4 张）"))
+        assertTrue("实际图注：\n$caption", caption.contains("尚未返回 第 13-16 块"))
+        assertTrue(caption.contains("attachment_inspect"))
+    }
+
+    private fun sliceImage(id: String, index: Int, total: Int) = EncodedMedia(
+        id = id,
+        originalName = "长截图.jpg",
+        mimeType = "image/jpeg",
+        base64 = "QUJD",
+        kind = MediaKind.IMAGE,
+        width = 1080,
+        height = 1536,
+        tier = MediaTier.SLICE,
+        mapping = MediaMapping(1080, 32360, 0, (index - 1) * 1536, 1080, 1536, 1f, partial = true),
+        sourceAttachmentId = "att-1",
+        sliceIndex = index,
+        totalBlocks = total,
+        planTag = "p1",
+    )
+
     private fun toolImage(id: String) = EncodedMedia(
         id = id,
         originalName = "shot.jpg",

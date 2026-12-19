@@ -12,6 +12,7 @@ import com.riolu.vpn.core.agent.multimodal.EncodedMedia
 import com.riolu.vpn.core.agent.multimodal.ImageBudget
 import com.riolu.vpn.core.agent.multimodal.ImageEncodingPolicy
 import com.riolu.vpn.core.agent.multimodal.ProtocolBlocks
+import com.riolu.vpn.core.agent.multimodal.SliceLedger
 import com.riolu.vpn.core.agent.multimodal.ToolMediaBudget
 import com.riolu.vpn.core.agent.multimodal.ToolMediaPlan
 import com.riolu.vpn.core.model.ChatMessage
@@ -255,24 +256,88 @@ object AiChatClient {
         return TurnImagePlan(history, tool)
     }
 
-    /** 工具结果文本；图片因单轮预算被省略时在文本尾部说明，不让模型误以为已经看过 */
+    /** 工具结果文本；图片因单轮预算被省略时在文本尾部列出具体缺失块，不让模型误以为已经看过 */
     private fun resultOutput(result: AiToolResult?, plan: ToolMediaPlan): String {
         val base = result?.output ?: "工具没有返回结果"
-        val omitted = result?.let { plan.omittedFor(it.callId) } ?: 0
-        if (omitted <= 0) return base
+        if (result == null) return base
+        val images = result.media.filter { it.sendableAsImage }
+        if (images.isEmpty()) return base
+        val keptIds = plan.keptFor(result.callId).map { it.id }.toSet()
+        val dropped = images.filter { it.id !in keptIds }
+        if (dropped.isEmpty()) return base
+        val labels = droppedLabel(dropped)
         return base +
-            "\n（本轮请求图片上限 " + ImageBudget.MAX_IMAGES_PER_TURN + " 张（含历史附件），此结果另有 " + omitted +
-            " 张未附；未附图片请缩小 ROI 或增大 block_height 后重新调用 image_slice 查看。）"
+            "\n（本次请求图片上限 " + ImageBudget.MAX_IMAGES_PER_TURN + " 张（含历史附件），此结果另有 " + dropped.size +
+            " 张图像未附带在当前上下文：" + labels + "；未附图片当前不可见，请重新调用 image_slice 按对应块重取" +
+            "（cursor=起始块序号-1，limit≤" + ImageBudget.MAX_IMAGES_PER_TURN + "）后再阅读。）"
     }
 
-    /** 附在工具图片前的说明，让模型直接读图并知道每张图的源图坐标与缩放比例 */
-    private fun toolMediaCaption(images: List<EncodedMedia>): String = buildString {
+    /** 切片在回执与图注中的简短标签，例如“第 3/23 块”；非切片退回 id */
+    private fun sliceLabel(image: EncodedMedia): String =
+        if (image.sliceIndex > 0 && image.totalBlocks > 0) "第 ${image.sliceIndex}/${image.totalBlocks} 块" else image.id
+
+    /** 被省略图片的紧凑标签：同一切分计划的切片压缩成块区间，其他图片列出 id */
+    private fun droppedLabel(dropped: List<EncodedMedia>): String {
+        val slices = dropped.filter { it.sliceIndex > 0 && it.totalBlocks > 0 }
+        if (slices.size != dropped.size || slices.isEmpty()) {
+            return dropped.joinToString("、") { sliceLabel(it) }
+        }
+        return slices.groupBy { Triple(it.sourceAttachmentId, it.planTag, it.totalBlocks) }
+            .entries.joinToString("；") { (key, items) ->
+                val (source, tag, total) = key
+                val prefix = if (source.isBlank() && tag.isBlank()) "" else
+                    "附件 ${source.ifBlank { "未知" }} 计划 ${tag.ifBlank { "未标记" }} "
+                prefix + "第 ${SliceLedger.ranges(items.map { it.sliceIndex })} 块（共 $total 块）"
+            }
+    }
+
+    /**
+     * 本次请求的切片上下文清单：列出当前真正附带图像块的切片、已返回但滑出上下文的切片与尚未返回的块。
+     * 只有清单中“当前请求可见”的块才是模型此刻能看到的图像；台账由工具存储提供，不依赖固定图片尺寸。
+     */
+    private fun sliceContextManifest(turn: AiTurn, plan: ToolMediaPlan): String {
+        val all = turn.toolRounds().flatMap { it.results }.flatMap { it.media }
+            .filter { it.sendableAsImage && it.sliceIndex > 0 && it.totalBlocks > 0 }
+            .distinctBy { it.id }
+        if (all.isEmpty()) return ""
+        val keptIds = plan.keptByResult.values.flatten().map { it.id }.toSet()
+        val lines = mutableListOf<String>()
+        lines += "切片上下文清单（本次请求）："
+        all.groupBy { Triple(it.sourceAttachmentId, it.planTag, it.totalBlocks) }.forEach { (key, items) ->
+            val (sourceId, tag, total) = key
+            val coverage = SliceLedger.coverage(total, items.map { it.sliceIndex })
+            val itemIds = items.map { it.id }.toSet()
+            val visible = all.filter { it.id in keptIds && it.id in itemIds }
+            val hidden = items.filter { it.id !in keptIds }
+            lines += "- 附件 ${sourceId.ifBlank { "未知" }} 计划 ${tag.ifBlank { "未标记" }}（共 $total 块）：" +
+                "当前请求可见 ${blockRangesLabel(visible.map { it.sliceIndex })}（${visible.size} 张）；" +
+                "已返回但已滑出上下文 ${blockRangesLabel(hidden.map { it.sliceIndex })}（${hidden.size} 张）；" +
+                "尚未返回 ${blockRangesLabel(coverage.missing)}"
+        }
+        lines += "只有“当前请求可见”的切片图像此刻能被你看到；已滑出上下文或尚未返回的块必须按 cursor=首块序号-1 " +
+            "重新调用 image_slice 取回后再阅读，回答前用 attachment_inspect 核对切片台账缺口。"
+        return lines.joinToString("\n")
+    }
+
+    /** 块号区间标签，例如“第 1-4、9-12 块”；没有块时返回“无” */
+    private fun blockRangesLabel(indices: List<Int>): String =
+        if (indices.isEmpty()) "无" else "第 ${SliceLedger.ranges(indices)} 块"
+
+    /** 附在工具图片前的说明，让模型直接读图并知道每张图的源图坐标、缩放比例与所在块；附带本次请求切片上下文清单 */
+    private fun toolMediaCaption(images: List<EncodedMedia>, manifest: String = ""): String = buildString {
         append("以下图像是工具本轮返回的图片内容，已直接作为多模态输入附上。请直接查看这些图像作答，不要再到容器里寻找 OCR 或重复切图：\n")
         images.forEach { image ->
             append("- [")
             append(image.id)
             append("] ")
             append(image.originalName)
+            if (image.sliceIndex > 0 && image.totalBlocks > 0) {
+                append(" · 第 ")
+                append(image.sliceIndex)
+                append('/')
+                append(image.totalBlocks)
+                append(" 块")
+            }
             val mapping = image.mapping
             if (mapping != null) {
                 append(" · 原图坐标 (")
@@ -303,6 +368,10 @@ object AiChatClient {
                 append('x')
                 append(image.height)
             }
+            append('\n')
+        }
+        if (manifest.isNotBlank()) {
+            append(manifest)
             append('\n')
         }
     }
@@ -433,7 +502,7 @@ object AiChatClient {
                     messages.put(
                         JSONObject().apply {
                             put("role", "user")
-                            put("content", ProtocolBlocks.openAiChat(toolMediaCaption(images), images))
+                            put("content", ProtocolBlocks.openAiChat(toolMediaCaption(images, sliceContextManifest(turn, turnImages.tool)), images))
                         },
                     )
                 }
@@ -601,7 +670,7 @@ object AiChatClient {
                     JSONObject().apply {
                         put("type", "message")
                         put("role", "user")
-                        put("content", ProtocolBlocks.responses(toolMediaCaption(images), images))
+                        put("content", ProtocolBlocks.responses(toolMediaCaption(images, sliceContextManifest(turn, turnImages.tool)), images))
                     },
                 )
             }
@@ -724,7 +793,7 @@ object AiChatClient {
                                                 // Anthropic 的 tool_result 支持图文内容块，切片直接作为工具结果的一部分送入视觉上下文
                                                 put(
                                                     "content",
-                                                    ProtocolBlocks.anthropic(output + "\n" + toolMediaCaption(images), images),
+                                                    ProtocolBlocks.anthropic(output + "\n" + toolMediaCaption(images, sliceContextManifest(turn, turnImages.tool)), images),
                                                 )
                                             } else {
                                                 put("content", output)
@@ -845,7 +914,7 @@ object AiChatClient {
                                 // Gemini 要求同一批工具结果收在同一个 user 轮，图片追加在全部 functionResponse 之后
                                 val images = turnImages.forRound(round)
                                 if (images.isNotEmpty()) {
-                                    val imageParts = ProtocolBlocks.gemini(toolMediaCaption(images), images)
+                                    val imageParts = ProtocolBlocks.gemini(toolMediaCaption(images, sliceContextManifest(turn, turnImages.tool)), images)
                                     for (i in 0 until imageParts.length()) put(imageParts.getJSONObject(i))
                                 }
                             },

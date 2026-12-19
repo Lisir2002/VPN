@@ -72,6 +72,14 @@ data class EncodedMedia(
     val tier: MediaTier = MediaTier.OVERVIEW,
     /** 该媒体对应源图的区域与缩放映射；历史概览/切片均带此信息，供回执与图注换算坐标 */
     val mapping: MediaMapping? = null,
+    /** 切片所属的源附件编号；非切片为空 */
+    val sourceAttachmentId: String = "",
+    /** 切块序号（从 1 开始）；非切片为 0 */
+    val sliceIndex: Int = 0,
+    /** 所在切分计划的总块数；非切片为 0 */
+    val totalBlocks: Int = 0,
+    /** 所在切分计划的参数标识；非切片为空 */
+    val planTag: String = "",
 ) {
     /** 是否可作为图像多模态内容发送 */
     val sendableAsImage: Boolean get() = kind == MediaKind.IMAGE

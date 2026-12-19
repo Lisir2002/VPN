@@ -1137,7 +1137,8 @@ object AgentTools {
         spec = AiToolSpec(
             name = "attachment_inspect",
             title = "查看附件详情",
-            description = "按编号查看单个附件的元信息：MIME、判定类型、标签、大小、SHA-256、尺寸/时长等基础信息、产物路径与当前版本可提供的能力说明。",
+            description = "按编号查看单个附件的元信息：MIME、判定类型、标签、大小、SHA-256、尺寸/时长等基础信息、产物路径、能力说明；" +
+                "图像附件还会给出原图尺寸与推荐切分参数，以及切片台账（各切分计划已返回/尚未返回的块区间）。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -1271,7 +1272,9 @@ object AgentTools {
                 "不再静默裁剪。产物留在附件缓存，返回本页每块的切片 id、源坐标、输出尺寸、scale 与坐标映射公式，并把本页最多 8 张切片图像" +
                 "直接随工具结果返回给多模态模型查看。长图用 block_height/overlap 切分时返回 total_blocks、next_cursor 与剩余块数，" +
                 "续取下一页把 next_cursor 原样传给 cursor；block_height 留空时自动采用可读块高（输出长边不超过 1536）。" +
-                "请求区域会被压到低于可读阈值时直接拒绝并给出拆分建议，不会以成功状态返回必然读不了的图。不写公共 Download，读图不需要寻找 OCR。",
+                "请求区域会被压到低于可读阈值时直接拒绝并给出拆分建议，不会以成功状态返回必然读不了的图。" +
+                "每次返回附切片台账（累计已返回/尚未返回区间）；单次请求最多附带 8 张图像，旧轮次切片图像会滑出上下文，" +
+                "台账只代表工具返回过，不等于已读；回答前用 attachment_inspect 核对缺口并按 cursor 重取。不写公共 Download，读图不需要寻找 OCR。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
