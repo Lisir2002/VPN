@@ -53,6 +53,11 @@ data class AttachmentRecord(
     val updatedAt: Long = 0L,
     val products: Map<String, String> = emptyMap(),
     val error: String = "",
+    val missing: Boolean = false,
+    val missingReason: String = "",
+    val extractable: Boolean = true,
+    /** 预留跨会话附件库/RAG 扩展位；本批不做跨会话检索，键值留空 */
+    val libraryRefs: Map<String, String> = emptyMap(),
     val meta: JSONObject = JSONObject(),
 ) {
     fun encode(): JSONObject = JSONObject()
@@ -73,6 +78,10 @@ data class AttachmentRecord(
         .put("updatedAt", updatedAt)
         .put("products", JSONObject(products))
         .put("error", error)
+        .put("missing", missing)
+        .put("missingReason", missingReason)
+        .put("extractable", extractable)
+        .put("libraryRefs", JSONObject(libraryRefs))
         .put("meta", meta)
 
     companion object {
@@ -101,6 +110,12 @@ data class AttachmentRecord(
                 updatedAt = obj.optLong("updatedAt", 0L),
                 products = products,
                 error = obj.optString("error"),
+                missing = obj.optBoolean("missing", false),
+                missingReason = obj.optString("missingReason"),
+                extractable = obj.optBoolean("extractable", true),
+                libraryRefs = obj.optJSONObject("libraryRefs")?.let { refs ->
+                    refs.keys().asSequence().associateWith { refs.optString(it) }
+                } ?: emptyMap(),
                 meta = obj.optJSONObject("meta") ?: JSONObject(),
             )
         }

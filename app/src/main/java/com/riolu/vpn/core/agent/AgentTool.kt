@@ -1,6 +1,8 @@
 package com.riolu.vpn.core.agent
 
 import com.riolu.vpn.core.agent.text.TextNormalizer
+import com.riolu.vpn.core.agent.multimodal.PixelRect
+import com.riolu.vpn.core.agent.multimodal.SlicePlan
 import com.riolu.vpn.core.model.AiToolSpec
 import com.riolu.vpn.core.model.ChatOpKind
 import org.json.JSONArray
@@ -141,6 +143,14 @@ interface ToolHost {
     /** 按行段读取文本/代码附件的归一化副本；不读取二进制内容 */
     suspend fun attachmentRead(id: String, startLine: Int, endLine: Int): ToolOutcome
 
+    /** 长图切片或 ROI 裁剪；产物留在附件缓存，按切片 id 可被多模态链路读取 */
+    suspend fun imageSlice(
+        id: String,
+        region: PixelRect?,
+        blockHeight: Int,
+        overlapY: Int,
+    ): ToolOutcome
+
     /** 用内置搜索引擎检索网页，支持域名限制、时间范围与可选正文摘录 */
     suspend fun webSearch(
         query: String,
@@ -235,6 +245,7 @@ object AgentTools {
         attachmentExtract(host),
         attachmentRead(host),
         attachmentImport(host),
+        imageSliceTool(host),
         webSearch(host),
         webFetch(host),
         job(host),
@@ -1236,6 +1247,73 @@ object AgentTools {
                 ToolOutcome("attachment_import 需要提供附件编号 id。", true)
             } else {
                 host.attachmentImport(id, args.optString("target").trim())
+            }
+        },
+    )
+
+    private fun imageSliceTool(host: ToolHost) = AgentTool(
+        spec = AiToolSpec(
+            name = "image_slice",
+            title = "图片切片与裁剪",
+            description = "把长截图按块高切分，或按 ROI 矩形裁剪局部；产物留在附件缓存，返回切片 id、坐标、宽高、MIME 与重叠信息，" +
+                "后续多模态请求可按切片 id 读取对应派生图。越界坐标自动裁剪，不写公共 Download。",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "id",
+                            JSONObject().put("type", "string")
+                                .put("description", "收件箱图片附件编号，来自 attachment_list 返回结果"),
+                        )
+                        .put(
+                            "region",
+                            JSONObject()
+                                .put("type", "object")
+                                .put("description", "可选，ROI 裁剪矩形；提供时只裁剪该区域，不再整图切分")
+                                .put(
+                                    "properties",
+                                    JSONObject()
+                                        .put("x", JSONObject().put("type", "integer").put("description", "左上角 x，像素"))
+                                        .put("y", JSONObject().put("type", "integer").put("description", "左上角 y，像素"))
+                                        .put("w", JSONObject().put("type", "integer").put("description", "宽，像素"))
+                                        .put("h", JSONObject().put("type", "integer").put("description", "高，像素")),
+                                ),
+                        )
+                        .put(
+                            "block_height",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，长图切分块高（像素），默认 1600；ROI 模式忽略"),
+                        )
+                        .put(
+                            "overlap",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，纵向重叠高度（像素），默认 80；ROI 模式忽略"),
+                        ),
+                )
+                .put("required", JSONArray().put("id")),
+        ),
+        run = { args ->
+            val id = args.optString("id").trim()
+            if (id.isEmpty()) {
+                ToolOutcome("image_slice 需要提供附件编号 id。", true)
+            } else {
+                val regionObj = args.optJSONObject("region")
+                val region = regionObj?.let {
+                    PixelRect(
+                        x = it.optInt("x", 0),
+                        y = it.optInt("y", 0),
+                        width = it.optInt("w", 0),
+                        height = it.optInt("h", 0),
+                    )
+                }
+                host.imageSlice(
+                    id = id,
+                    region = region,
+                    blockHeight = args.optInt("block_height", SlicePlan.DEFAULT_BLOCK_HEIGHT),
+                    overlapY = args.optInt("overlap", SlicePlan.DEFAULT_OVERLAP),
+                )
             }
         },
     )

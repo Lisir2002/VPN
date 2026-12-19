@@ -73,6 +73,19 @@ class MultimodalProtocolTest {
     }
 
     @Test
+    fun `概览与切片分层媒体在四协议都生成图像块`() {
+        val overview = media("ov-1").copy(tier = MediaTier.OVERVIEW)
+        val slice = media("sl-1").copy(tier = MediaTier.SLICE)
+        val images = listOf(overview, slice)
+        assertEquals(2, countByType(ProtocolBlocks.openAiChat("图", images), "image_url"))
+        assertEquals(2, countByType(ProtocolBlocks.responses("图", images), "input_image"))
+        assertEquals(2, countByType(ProtocolBlocks.anthropic("图", images), "image"))
+        assertEquals(2, countByKey(ProtocolBlocks.gemini("图", images), "inlineData"))
+        assertEquals(MediaTier.OVERVIEW, overview.tier)
+        assertEquals(MediaTier.SLICE, slice.tier)
+    }
+
+    @Test
     fun `附件在当前会话查不到记录时不进入图片保留计划`() {
         val history = listOf(message("one", listOf(attachment("missing-1"))))
         val plan = ImageBudget.plan(history) { null }

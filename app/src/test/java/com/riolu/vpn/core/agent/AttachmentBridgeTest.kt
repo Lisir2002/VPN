@@ -176,4 +176,23 @@ class AttachmentBridgeTest {
         assertTrue(names.contains("attachment_extract"))
         assertTrue(names.contains("attachment_import"))
     }
+
+    @Test
+    fun `image_slice 已登记为只读附件工具并带切片参数`() {
+        val registry = registry(okHost())
+        val tool = registry.tool("image_slice")
+        assertNotNull(tool)
+        val meta = registry.meta("image_slice")
+        assertNotNull(meta)
+        assertEquals("附件与文件", meta!!.group)
+        assertTrue(meta.readOnly)
+        assertFalse(tool!!.requiresApproval(JSONObject()))
+        val props = tool.spec.parameters.getJSONObject("properties")
+        assertTrue(props.has("id"))
+        assertTrue(props.has("region"))
+        assertTrue(props.has("block_height"))
+        assertTrue(props.has("overlap"))
+        val region = props.getJSONObject("region").getJSONObject("properties")
+        listOf("x", "y", "w", "h").forEach { assertTrue(region.has(it)) }
+    }
 }

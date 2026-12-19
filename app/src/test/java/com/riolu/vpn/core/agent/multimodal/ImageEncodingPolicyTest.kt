@@ -36,4 +36,15 @@ class ImageEncodingPolicyTest {
         assertEquals(2, ImageEncodingPolicy.sampleSize(4000, 3000))
         assertEquals(4, ImageEncodingPolicy.sampleSize(8000, 6000))
     }
+
+    @Test
+    fun `概览层长边预算小于原图与切片层`() {
+        val (ovW, ovH) = ImageEncodingPolicy.scaleDimensions(3000, 2000, MediaTier.OVERVIEW)
+        assertEquals(ImageEncodingPolicy.OVERVIEW_LONG_EDGE, ovW)
+        assertTrue(ovW < ImageEncodingPolicy.MAX_LONG_EDGE)
+        val (origW, origH) = ImageEncodingPolicy.scaleDimensions(3000, 2000, MediaTier.ORIGINAL)
+        assertEquals(ImageEncodingPolicy.MAX_LONG_EDGE, origW)
+        val (sliceW, sliceH) = ImageEncodingPolicy.scaleDimensions(3000, 2000, MediaTier.SLICE)
+        assertEquals(ImageEncodingPolicy.MAX_LONG_EDGE, sliceW)
+    }
 }

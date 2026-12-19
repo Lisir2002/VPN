@@ -28,6 +28,7 @@ import com.riolu.vpn.core.agent.StructuredDataInspector
 import com.riolu.vpn.core.agent.ScratchMemory
 import com.riolu.vpn.core.agent.ScratchWorkspace
 import com.riolu.vpn.core.agent.AttachmentExtractor
+import com.riolu.vpn.core.agent.AttachmentShadows
 import com.riolu.vpn.core.agent.grounding.FetchError
 import com.riolu.vpn.core.agent.grounding.FetchErrorClassifier
 import com.riolu.vpn.core.agent.grounding.FetchedPage
@@ -38,9 +39,17 @@ import com.riolu.vpn.core.agent.AttachmentInbox
 import com.riolu.vpn.core.agent.AttachmentRecord
 import com.riolu.vpn.core.agent.AttachmentStatus
 import com.riolu.vpn.core.agent.AttachmentType
+import com.riolu.vpn.core.agent.ShadowRef
+import com.riolu.vpn.core.agent.SliceRecord
+import com.riolu.vpn.core.agent.SliceStore
+import com.riolu.vpn.linux.ocr.OcrAdapterFactory
+import com.riolu.vpn.linux.ocr.OcrStatus
 import com.riolu.vpn.core.agent.MemoryRecord
 import com.riolu.vpn.core.agent.multimodal.AndroidImageEncoder
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
+import com.riolu.vpn.core.agent.multimodal.MediaTier
+import com.riolu.vpn.core.agent.multimodal.PixelRect
+import com.riolu.vpn.core.agent.multimodal.SlicePlan
 import com.riolu.vpn.core.agent.text.TextNormalizer
 import com.riolu.vpn.core.agent.MemorySchemaReport
 import com.riolu.vpn.core.agent.MemoryVector
@@ -99,6 +108,8 @@ import org.json.JSONObject
 class AgentToolHost(
     private val linux: LinuxEnv,
     private val appContext: Context,
+    /** 历史消息中的附件引用；收件箱记录缺失时用于形成影子占位项 */
+    private val shadowRefs: suspend (conversationId: String) -> List<ShadowRef> = { emptyList() },
 ) : ToolHost {
 
     /** 记忆库每次操作都会启停 PostgreSQL，串行执行避免并发读写互相打断 */
@@ -1500,13 +1511,198 @@ class AgentToolHost(
     /** 取当前会话收件箱里的指定附件；找不到返回 null */
     suspend fun attachmentRecord(id: String): AttachmentRecord? = inbox().get(currentTaskId(), id)
 
-    /** 把给定附件中的图像解码编码为多模态媒体；非图像或损坏项跳过 */
+    /** 收件箱记录缺失时，按历史消息引用构建影子占位记录；都查不到返回 null */
+    suspend fun resolveRecord(id: String): AttachmentRecord? {
+        val conv = currentTaskId()
+        inbox().get(conv, id)?.let { return it }
+        val ref = shadowRefs(conv).firstOrNull { it.attachment.id == id } ?: return null
+        return AttachmentShadows.fromRef(conv, ref)
+    }
+
+    /** 列出当前会话收件箱记录，并补上收件箱缺失的历史消息引用（影子项） */
+    suspend fun listRecords(): List<AttachmentRecord> {
+        val conv = currentTaskId()
+        val records = inbox().list(conv).toMutableList()
+        val existing = records.map { it.id }.toSet()
+        shadowRefs(conv).forEach { ref ->
+            if (ref.attachment.id in existing) return@forEach
+            records += AttachmentShadows.fromRef(conv, ref)
+        }
+        return records
+    }
+
+    /** 取当前会话收件箱里的切片记录；查不到返回 null */
+    suspend fun sliceRecord(id: String): SliceRecord? =
+        SliceStore(inbox().inboxRoot(currentTaskId())).get(id)
+
+    /** 把给定附件中的图像解码编码为多模态媒体；切片 id 读取对应派生图，非图像或损坏项跳过 */
     suspend fun encodeImages(records: List<AttachmentRecord>): List<EncodedMedia> {
-        val root = inbox().inboxRoot(currentTaskId())
+        val conv = currentTaskId()
+        val root = inbox().inboxRoot(conv)
+        val store = SliceStore(root)
         return records.mapNotNull { record ->
             if (record.mainType != AttachmentType.IMAGE) return@mapNotNull null
-            imageEncoder.encode(record, root)
+            val slice = store.get(record.id)
+            if (slice != null) encodeSliceFile(slice, root, MediaTier.SLICE) else imageEncoder.encode(record, root, MediaTier.OVERVIEW)
         }
+    }
+
+    /** 按切片记录读取派生图并编码；文件缺失或损坏返回 null */
+    private fun encodeSliceFile(slice: SliceRecord, root: File, tier: MediaTier): EncodedMedia? {
+        val source = File(root, slice.relativePath)
+        if (!source.isFile) return null
+        val synthetic = AttachmentRecord(
+            id = slice.id,
+            originalName = slice.sourceOriginalName,
+            storageName = "",
+            relativePath = slice.relativePath,
+            mime = slice.mime,
+            mainType = AttachmentType.IMAGE,
+        )
+        return imageEncoder.encode(synthetic, root, tier)
+    }
+
+    /**
+     * 为图片附件挂 OCR 产物。
+     *
+     * 引擎或模型未就绪时只记录失败状态与原因，不生成占位文本；识别结果写文本副本与
+     * 结构化块 JSON 两份 sidecar，留在附件缓存，不写入工作区。
+     */
+    private suspend fun attachOcrProduct(
+        record: AttachmentRecord,
+        root: File,
+        products: MutableMap<String, String>,
+        meta: JSONObject,
+    ) {
+        val adapter = OcrAdapterFactory.create()
+        val source = File(root, record.relativePath)
+        if (!adapter.ready()) {
+            meta.put("ocr.status", OcrStatus.Failed.name)
+            meta.put("ocr.failures", JSONArray(listOf("OCR 运行时与模型产物尚未就绪，无法识别文字")))
+            return
+        }
+        if (!source.isFile) {
+            meta.put("ocr.status", OcrStatus.Failed.name)
+            meta.put("ocr.failures", JSONArray(listOf("图片原件不存在，无法 OCR")))
+            return
+        }
+        val ocr = adapter.recognize(source, "")
+        meta.put("ocr.status", ocr.status.name)
+        meta.put("ocr.engine", ocr.engine)
+        meta.put("ocr.modelVersion", ocr.modelVersion)
+        meta.put("ocr.language", ocr.language)
+        meta.put("ocr.blockCount", ocr.blocks.size)
+        meta.put("ocr.avgConfidence", ocr.averageConfidence())
+        if (ocr.failures.isNotEmpty()) meta.put("ocr.failures", JSONArray(ocr.failures))
+        if (ocr.status != OcrStatus.Failed && ocr.blocks.isNotEmpty()) {
+            val textSidecar = File(root, record.id + "-ocr.txt")
+            textSidecar.writeText(ocr.fullText())
+            products["ocr_text"] = textSidecar.relativeTo(root).path
+            val blocksSidecar = File(root, record.id + "-ocr.json")
+            blocksSidecar.writeText(ocr.toJson().toString())
+            products["ocr_blocks"] = blocksSidecar.relativeTo(root).path
+        }
+    }
+
+    override suspend fun imageSlice(
+        id: String,
+        region: PixelRect?,
+        blockHeight: Int,
+        overlapY: Int,
+    ): ToolOutcome {
+        val conv = currentTaskId()
+        val record = resolveRecord(id)
+            ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
+        if (record.missing) {
+            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法切片：${record.missingReason}。请在对应会话重新选择发送。", true)
+        }
+        if (record.mainType != AttachmentType.IMAGE) {
+            return ToolOutcome("编号 $id 不是图片附件，image_slice 仅支持图片。", true)
+        }
+        val root = inbox().inboxRoot(conv)
+        val loaded = imageEncoder.load(record, root)
+            ?: return ToolOutcome("图片解码失败，原件可能损坏或格式不支持：${record.originalName}", true)
+
+        val rects: List<PixelRect> = if (region != null) {
+            val clamped = SlicePlan.clampRegion(
+                region.x, region.y, region.width, region.height, loaded.width, loaded.height,
+            ) ?: return ToolOutcome("ROI 区域超出图片范围，裁剪后宽高为 0。", true)
+            listOf(clamped)
+        } else {
+            SlicePlan.validateTileParams(blockHeight, overlapY)
+                ?.let { return ToolOutcome(it, true) }
+            SlicePlan.tileRects(loaded.width, loaded.height, blockHeight, overlapY)
+        }
+
+        if (rects.isEmpty()) {
+            imageEncoder.release(loaded)
+            return ToolOutcome("图片尺寸为 0，无法切片。", true)
+        }
+        if (rects.size > SlicePlan.MAX_SLICES) {
+            imageEncoder.release(loaded)
+            return ToolOutcome("切片数 ${rects.size} 超过上限 ${SlicePlan.MAX_SLICES}，请缩小区域或增大块高。", true)
+        }
+        rects.forEach { rect ->
+            if (!SlicePlan.withinPixelLimit(rect)) {
+                imageEncoder.release(loaded)
+                return ToolOutcome("单块 ${rect.width}x${rect.height} 超出像素上限 ${SlicePlan.MAX_SLICE_PIXELS}，请缩小区域。", true)
+            }
+        }
+
+        val store = SliceStore(root)
+        val sliceDir = File(root, "slices/${record.id}")
+        sliceDir.mkdirs()
+        val slices = mutableListOf<SliceRecord>()
+        var totalBytes = 0L
+        rects.forEachIndexed { index, rect ->
+            val encoded = imageEncoder.encodeCrop(
+                loaded, rect, "${record.id}-s${index + 1}", record.originalName,
+            ) ?: run {
+                imageEncoder.release(loaded)
+                return ToolOutcome("第 ${index + 1} 块编码失败，请检查图片是否损坏。", true)
+            }
+            val (media, bytes) = encoded
+            totalBytes += bytes.size
+            if (totalBytes > SlicePlan.MAX_TOTAL_BYTES) {
+                imageEncoder.release(loaded)
+                return ToolOutcome("切片总字节超出上限 ${SlicePlan.MAX_TOTAL_BYTES}，请缩小区域或减少块数。", true)
+            }
+            val file = File(sliceDir, "${record.id}-s${index + 1}.jpg")
+            file.writeBytes(bytes)
+            val (overlapTop, overlapBottom) = SlicePlan.overlapInfo(index, rects.size, overlapY)
+            slices += SliceRecord(
+                id = media.id,
+                sourceAttachmentId = record.id,
+                sourceMessageId = record.messageId,
+                sourceOriginalName = record.originalName,
+                index = index + 1,
+                x = rect.x,
+                y = rect.y,
+                width = rect.width,
+                height = rect.height,
+                overlapTop = overlapTop,
+                overlapBottom = overlapBottom,
+                sourceWidth = loaded.width,
+                sourceHeight = loaded.height,
+                mime = media.mimeType,
+                size = bytes.size.toLong(),
+                relativePath = file.relativeTo(root).path,
+                createdAt = System.currentTimeMillis(),
+            )
+        }
+        imageEncoder.release(loaded)
+        store.upsertAll(slices)
+
+        val lines = slices.map { slice ->
+            "- [${slice.id}] 第 ${slice.index} 块 · 坐标 (${slice.x}, ${slice.y}) · ${slice.width}x${slice.height}" +
+                " · 上重叠 ${slice.overlapTop}px / 下重叠 ${slice.overlapBottom}px · ${formatBytes(slice.size)} · ${slice.mime}"
+        }
+        val note = if (region != null) {
+            "ROI 裁剪结果可按切片 id 随多模态请求读取。"
+        } else {
+            "长图切片按块高与重叠切分；当前未接入文字行边界检测，边界可能落在行附近。切片可按 id 随多模态请求读取。"
+        }
+        return ToolOutcome("已从 ${record.originalName} 生成 ${slices.size} 块切片：\n" + lines.joinToString("\n") + "\n" + note)
     }
 
     private fun statusLabel(status: String): String = when (status) {
@@ -1522,18 +1718,19 @@ class AgentToolHost(
     }
 
     override suspend fun attachmentList(): ToolOutcome {
-        val records = inbox().list(currentTaskId())
+        val records = listRecords()
         if (records.isEmpty()) return ToolOutcome("当前会话收件箱还没有附件。")
         val lines = records.map { record ->
             val tags = if (record.tags.isEmpty()) "" else "（标签：${record.tags.joinToString("/")}）"
             val product = if (record.products.isEmpty()) "" else "；产物：${record.products.keys.joinToString(", ")}"
-            "- [${record.id}] ${record.originalName} · ${record.mainType}${tags} · ${formatBytes(record.size)} · ${statusLabel(record.status)}${product}"
+            val missing = if (record.missing) "；历史引用·记录缺失，无法提取/导入" else ""
+            "- [${record.id}] ${record.originalName} · ${record.mainType}${tags} · ${formatBytes(record.size)} · ${statusLabel(record.status)}${product}${missing}"
         }
         return ToolOutcome("当前会话附件共 ${records.size} 个：\n" + lines.joinToString("\n"))
     }
 
     override suspend fun attachmentInspect(id: String): ToolOutcome {
-        val record = inbox().get(currentTaskId(), id)
+        val record = resolveRecord(id)
             ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
         val metaLines = record.meta.keys().asSequence().mapNotNull { key ->
             val value = record.meta.optString(key)
@@ -1543,7 +1740,7 @@ class AgentToolHost(
         val lines = listOf(
             "编号：${record.id}",
             "原始名：${record.originalName}",
-            "存储名：${record.storageName}",
+            "存储名：${record.storageName.ifBlank { "无（记录缺失）" }}",
             "MIME：${record.mime}",
             "主类型：${record.mainType}",
             "标签：${record.tags.joinToString("/").ifBlank { "无" }}",
@@ -1554,15 +1751,25 @@ class AgentToolHost(
         ) + metaLines + productLines + listOf(
             "说明：" + AttachmentExtractor.capabilityNote(record),
         )
-        val full = if (record.error.isNotBlank()) lines + "错误：${record.error}" else lines
+        val full = when {
+            record.missing -> lines + listOf(
+                "记录状态：历史引用，但收件箱记录缺失。${record.missingReason}",
+                "可提取：否。如需查看或提取该文件，请在对应会话重新选择发送。",
+            )
+            record.error.isNotBlank() -> lines + "错误：${record.error}"
+            else -> lines
+        }
         return ToolOutcome(full.joinToString("\n"))
     }
 
     override suspend fun attachmentExtract(id: String): ToolOutcome {
         val conv = currentTaskId()
         val box = inbox()
-        val record = box.get(conv, id)
+        val record = resolveRecord(id)
             ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
+        if (record.missing) {
+            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法提取：${record.missingReason}。请在对应会话重新选择发送后再提取。", true)
+        }
         if (record.status == AttachmentStatus.FAILED) {
             return ToolOutcome("附件已处于失败状态：${record.error.ifBlank { "原因未记录" }}。", true)
         }
@@ -1594,6 +1801,9 @@ class AgentToolHost(
         val imageMeta = AttachmentExtractor.imageMeta(record, root)
         imageMeta.keys().asSequence().forEach { key ->
             meta.put(key, imageMeta.optInt(key))
+        }
+        if (record.mainType == AttachmentType.IMAGE) {
+            attachOcrProduct(record, root, products, meta)
         }
         AttachmentExtractor.archiveListing(record, root).let { (listing, count) ->
             if (listing != null) {
@@ -1644,8 +1854,11 @@ class AgentToolHost(
 
     override suspend fun attachmentRead(id: String, startLine: Int, endLine: Int): ToolOutcome {
         val conv = currentTaskId()
-        val record = inbox().get(conv, id)
+        val record = resolveRecord(id)
             ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
+        if (record.missing) {
+            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法读取：${record.missingReason}。请在对应会话重新选择发送。", true)
+        }
         val source = inbox().sourceFile(conv, record)
         if (!source.isFile) return ToolOutcome("附件原件不存在，无法读取。", true)
         val normalized = TextNormalizer.normalize(source.readBytes(), record.originalName)
@@ -1669,8 +1882,11 @@ class AgentToolHost(
     override suspend fun attachmentImport(id: String, targetPath: String): ToolOutcome {
         val conv = currentTaskId()
         val box = inbox()
-        val record = box.get(conv, id)
+        val record = resolveRecord(id)
             ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
+        if (record.missing) {
+            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法导入：${record.missingReason}。请在对应会话重新选择发送。", true)
+        }
         val source = box.sourceFile(conv, record)
         if (!source.isFile) return ToolOutcome("附件原件已不存在，无法导入：${record.originalName}", true)
 

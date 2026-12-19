@@ -7,6 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.json.JSONObject
+import com.riolu.vpn.core.agent.multimodal.PixelRect
 
 class ContainerToolsTest {
 
@@ -110,6 +111,7 @@ class ContainerToolsTest {
             override suspend fun attachmentExtract(id: String) = ToolOutcome("")
             override suspend fun attachmentImport(id: String, targetPath: String) = ToolOutcome("")
             override suspend fun attachmentRead(id: String, startLine: Int, endLine: Int) = ToolOutcome("")
+            override suspend fun imageSlice(id: String, region: PixelRect?, blockHeight: Int, overlapY: Int) = ToolOutcome("")
             override suspend fun webSearch(query: String, engine: String, limit: Int, site: String, fetchTop: Int, timeRange: String) = ToolOutcome("")
             override suspend fun webFetch(url: String, query: String, offset: Int, maxChars: Int) = ToolOutcome("")
             override suspend fun jobTool(action: String, command: String, id: String, offset: Long, lines: Int) = ToolOutcome("")

@@ -30,6 +30,7 @@ enum class OcrStatus {
 data class OcrResult(
     val engine: String,
     val modelVersion: String,
+    val language: String,
     val elapsedMs: Long,
     val blocks: List<OcrLineBlock>,
     val failures: List<String>,
@@ -38,9 +39,14 @@ data class OcrResult(
     /** 拼接全部识别文本，按行换行 */
     fun fullText(): String = blocks.joinToString("\n") { it.text }
 
+    /** 行块平均置信度；没有块时返回 0 */
+    fun averageConfidence(): Double =
+        if (blocks.isEmpty()) 0.0 else blocks.map { it.confidence }.average()
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("engine", engine)
         put("modelVersion", modelVersion)
+        put("language", language)
         put("elapsedMs", elapsedMs)
         put("status", status.name)
         put("failures", JSONArray(failures))
@@ -78,6 +84,7 @@ data class OcrResult(
             return OcrResult(
                 engine = root.optString("engine"),
                 modelVersion = root.optString("modelVersion"),
+                language = root.optString("language", ""),
                 elapsedMs = root.optLong("elapsedMs", 0L),
                 blocks = blocks,
                 failures = failures,
