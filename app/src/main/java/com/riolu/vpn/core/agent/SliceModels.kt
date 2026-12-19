@@ -49,8 +49,7 @@ data class SliceRecord(
         .put("createdAt", createdAt)
 
     companion object {
-        fun decode(obj: JSONObject): SliceRecord = SliceRecord(
-            id = obj.optString("id"),
+        fun decode(obj: JSONObject): SliceRecord = SliceRecord(            id = obj.optString("id"),
             sourceAttachmentId = obj.optString("sourceAttachmentId"),
             sourceMessageId = obj.optString("sourceMessageId"),
             sourceOriginalName = obj.optString("sourceOriginalName"),
@@ -70,6 +69,22 @@ data class SliceRecord(
         )
     }
 }
+
+/** 把切片产物合成为图像附件记录，供多模态编码链路按切片 id 读取派生图 */
+fun SliceRecord.asAttachmentRecord(conversationId: String): AttachmentRecord = AttachmentRecord(
+    id = id,
+    originalName = sourceOriginalName,
+    storageName = "",
+    relativePath = relativePath,
+    mime = mime,
+    mainType = AttachmentType.IMAGE,
+    size = size,
+    conversationId = conversationId,
+    messageId = sourceMessageId,
+    products = emptyMap(),
+    missing = false,
+    extractable = true,
+)
 
 /** 切片产物的本地 JSON 持久化；每个会话收件箱一个 slices.json */
 class SliceStore(private val root: File) {

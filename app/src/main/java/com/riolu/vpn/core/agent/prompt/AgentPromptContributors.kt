@@ -123,6 +123,7 @@ private object ContextMemoryContributor : PromptContributor {
             }
             if (hasAttachment) {
                 append("- 用户发送的文件先进入会话私有收件箱：用 attachment_list 查看清单，attachment_inspect 看类型、大小、哈希与能力说明，attachment_extract 生成文本/代码副本、PDF 与 Office 正文、图像尺寸或压缩包清单；长截图文字看不清时用 image_slice 按块切分或裁剪局部，切片按编号可继续读取；只有经用户确认的 attachment_import 才把文件写进工作区，提取产物不自动进入长期记忆。\n")
+                append("- 附件初始只给等比缩小的概览缩略图，高窄长截图、日志截图在概览下文字可能低于可读阈值；不要只凭概览缩略图作答，先调用 image_slice 分段或按 ROI 裁剪局部，再按切片编号读取对应派生图；找不到编号时先用 attachment_list 核对，记录缺失时按提示重新选择发送。\n")
             }
         }
     }

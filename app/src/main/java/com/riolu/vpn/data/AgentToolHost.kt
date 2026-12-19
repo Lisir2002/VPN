@@ -42,6 +42,8 @@ import com.riolu.vpn.core.agent.AttachmentType
 import com.riolu.vpn.core.agent.ShadowRef
 import com.riolu.vpn.core.agent.SliceRecord
 import com.riolu.vpn.core.agent.SliceStore
+import com.riolu.vpn.core.agent.TurnRefs
+import com.riolu.vpn.core.agent.asAttachmentRecord
 import com.riolu.vpn.linux.ocr.OcrAdapterFactory
 import com.riolu.vpn.linux.ocr.OcrStatus
 import com.riolu.vpn.core.agent.MemoryRecord
@@ -111,6 +113,26 @@ class AgentToolHost(
     /** 历史消息中的附件引用；收件箱记录缺失时用于形成影子占位项 */
     private val shadowRefs: suspend (conversationId: String) -> List<ShadowRef> = { emptyList() },
 ) : ToolHost {
+
+    /**
+     * 当前轮尚未持久化的内存消息附件引用。
+     *
+     * 消息落盘发生在整轮结束之后，运行期间收件箱与历史消息都看不到本轮引用；这里按会话
+     * 暂存本轮引用供工具链路解析。键为会话标识，只对绑定会话生效，避免跨会话串读。
+     */
+    @Volatile
+    private var turnRefs: TurnRefs = TurnRefs("", emptyList())
+
+    /** 绑定当前轮内存消息里的附件引用；会话标识为空时不写入，防止落到无归属上下文 */
+    fun bindTurnRefs(conversationId: String, refs: List<ShadowRef>) {
+        if (conversationId.isBlank()) return
+        turnRefs = TurnRefs(conversationId, refs)
+    }
+
+    private suspend fun shadowRefsFor(conv: String): List<ShadowRef> {
+        val persisted = shadowRefs(conv)
+        return persisted + turnRefs.visibleTo(conv)
+    }
 
     /** 记忆库每次操作都会启停 PostgreSQL，串行执行避免并发读写互相打断 */
     private val memoryDbMutex = Mutex()
@@ -1515,7 +1537,7 @@ class AgentToolHost(
     suspend fun resolveRecord(id: String): AttachmentRecord? {
         val conv = currentTaskId()
         inbox().get(conv, id)?.let { return it }
-        val ref = shadowRefs(conv).firstOrNull { it.attachment.id == id } ?: return null
+        val ref = shadowRefsFor(conv).firstOrNull { it.attachment.id == id } ?: return null
         return AttachmentShadows.fromRef(conv, ref)
     }
 
@@ -1524,7 +1546,7 @@ class AgentToolHost(
         val conv = currentTaskId()
         val records = inbox().list(conv).toMutableList()
         val existing = records.map { it.id }.toSet()
-        shadowRefs(conv).forEach { ref ->
+        shadowRefsFor(conv).forEach { ref ->
             if (ref.attachment.id in existing) return@forEach
             records += AttachmentShadows.fromRef(conv, ref)
         }
@@ -1534,6 +1556,16 @@ class AgentToolHost(
     /** 取当前会话收件箱里的切片记录；查不到返回 null */
     suspend fun sliceRecord(id: String): SliceRecord? =
         SliceStore(inbox().inboxRoot(currentTaskId())).get(id)
+
+    /**
+     * 按编号取可编码记录：先查收件箱原件，再查本会话已生成的切片产物。
+     * 切片记录合成为图像附件记录，供多模态编码链路按切片 id 读取派生图。
+     */
+    suspend fun recordFor(id: String): AttachmentRecord? {
+        inbox().get(currentTaskId(), id)?.let { return it }
+        val slice = sliceRecord(id) ?: return null
+        return slice.asAttachmentRecord(currentTaskId())
+    }
 
     /** 把给定附件中的图像解码编码为多模态媒体；切片 id 读取对应派生图，非图像或损坏项跳过 */
     suspend fun encodeImages(records: List<AttachmentRecord>): List<EncodedMedia> {
@@ -1614,7 +1646,7 @@ class AgentToolHost(
         val record = resolveRecord(id)
             ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
         if (record.missing) {
-            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法切片：${record.missingReason}。请在对应会话重新选择发送。", true)
+            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法切片：${record.missingReason}。$missingActionHint", true)
         }
         if (record.mainType != AttachmentType.IMAGE) {
             return ToolOutcome("编号 $id 不是图片附件，image_slice 仅支持图片。", true)
@@ -1717,16 +1749,26 @@ class AgentToolHost(
         else -> status
     }
 
+    /** 影子项被拒绝操作时给出的可行动指引；模型不应停留在“找不到编号” */
+    private val missingActionHint =
+        "可操作步骤：①回到输入栏重新选择该文件发送；②若附件卡片仍提供重试入口，先点重试；" +
+            "③用 attachment_list 查看本会话已落盘附件及已生成的切片/OCR 产物。"
+
     override suspend fun attachmentList(): ToolOutcome {
         val records = listRecords()
         if (records.isEmpty()) return ToolOutcome("当前会话收件箱还没有附件。")
         val lines = records.map { record ->
             val tags = if (record.tags.isEmpty()) "" else "（标签：${record.tags.joinToString("/")}）"
             val product = if (record.products.isEmpty()) "" else "；产物：${record.products.keys.joinToString(", ")}"
-            val missing = if (record.missing) "；历史引用·记录缺失，无法提取/导入" else ""
+            val missing = if (record.missing) "；历史引用·记录缺失，无法提取/读取/导入/切片" else ""
             "- [${record.id}] ${record.originalName} · ${record.mainType}${tags} · ${formatBytes(record.size)} · ${statusLabel(record.status)}${product}${missing}"
         }
-        return ToolOutcome("当前会话附件共 ${records.size} 个：\n" + lines.joinToString("\n"))
+        val hint = if (records.any { it.missing }) {
+            "\n影子项提示：存在记录缺失的历史引用。$missingActionHint"
+        } else {
+            ""
+        }
+        return ToolOutcome("当前会话附件共 ${records.size} 个：\n" + lines.joinToString("\n") + hint)
     }
 
     override suspend fun attachmentInspect(id: String): ToolOutcome {
@@ -1754,7 +1796,7 @@ class AgentToolHost(
         val full = when {
             record.missing -> lines + listOf(
                 "记录状态：历史引用，但收件箱记录缺失。${record.missingReason}",
-                "可提取：否。如需查看或提取该文件，请在对应会话重新选择发送。",
+                "可提取：否。$missingActionHint",
             )
             record.error.isNotBlank() -> lines + "错误：${record.error}"
             else -> lines
@@ -1768,7 +1810,7 @@ class AgentToolHost(
         val record = resolveRecord(id)
             ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
         if (record.missing) {
-            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法提取：${record.missingReason}。请在对应会话重新选择发送后再提取。", true)
+            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法提取：${record.missingReason}。$missingActionHint", true)
         }
         if (record.status == AttachmentStatus.FAILED) {
             return ToolOutcome("附件已处于失败状态：${record.error.ifBlank { "原因未记录" }}。", true)
@@ -1857,7 +1899,7 @@ class AgentToolHost(
         val record = resolveRecord(id)
             ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
         if (record.missing) {
-            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法读取：${record.missingReason}。请在对应会话重新选择发送。", true)
+            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法读取：${record.missingReason}。$missingActionHint", true)
         }
         val source = inbox().sourceFile(conv, record)
         if (!source.isFile) return ToolOutcome("附件原件不存在，无法读取。", true)
@@ -1885,7 +1927,7 @@ class AgentToolHost(
         val record = resolveRecord(id)
             ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
         if (record.missing) {
-            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法导入：${record.missingReason}。请在对应会话重新选择发送。", true)
+            return ToolOutcome("该附件是历史引用，收件箱记录缺失，无法导入：${record.missingReason}。$missingActionHint", true)
         }
         val source = box.sourceFile(conv, record)
         if (!source.isFile) return ToolOutcome("附件原件已不存在，无法导入：${record.originalName}", true)

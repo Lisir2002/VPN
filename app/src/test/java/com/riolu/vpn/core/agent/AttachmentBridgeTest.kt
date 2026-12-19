@@ -9,6 +9,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.lang.reflect.Proxy
 
 class AttachmentBridgeTest {
@@ -178,8 +180,7 @@ class AttachmentBridgeTest {
     }
 
     @Test
-    fun `image_slice 已登记为只读附件工具并带切片参数`() {
-        val registry = registry(okHost())
+    fun `image_slice 已登记为只读附件工具并带切片参数`() {        val registry = registry(okHost())
         val tool = registry.tool("image_slice")
         assertNotNull(tool)
         val meta = registry.meta("image_slice")
@@ -194,5 +195,58 @@ class AttachmentBridgeTest {
         assertTrue(props.has("overlap"))
         val region = props.getJSONObject("region").getJSONObject("properties")
         listOf("x", "y", "w", "h").forEach { assertTrue(region.has(it)) }
+    }
+
+    @Test
+    fun `切片产物合成为可编码图像记录并保留源附件信息`() {
+        val slice = SliceRecord(
+            id = "att-1-s1",
+            sourceAttachmentId = "att-1",
+            sourceMessageId = "m1",
+            sourceOriginalName = "长截图.jpg",
+            index = 1,
+            x = 0,
+            y = 0,
+            width = 720,
+            height = 1600,
+            overlapTop = 0,
+            overlapBottom = 80,
+            sourceWidth = 720,
+            sourceHeight = 3200,
+            mime = "image/jpeg",
+            size = 220_000L,
+            relativePath = "slices/att-1/att-1-s1.jpg",
+            createdAt = System.currentTimeMillis(),
+        )
+        val record = slice.asAttachmentRecord("conv-a")
+        assertEquals("att-1-s1", record.id)
+        assertEquals("长截图.jpg", record.originalName)
+        assertEquals(AttachmentType.IMAGE, record.mainType)
+        assertEquals("conv-a", record.conversationId)
+        assertEquals("m1", record.messageId)
+        assertFalse(record.missing)
+        assertTrue(record.extractable)
+        assertEquals("slices/att-1/att-1-s1.jpg", record.relativePath)
+    }
+
+    @Test
+    fun `接收流失败时保留 FAILED 记录并归属指定会话`() {
+        val inbox = AttachmentInbox(tempRoot())
+        val broken = object : InputStream() {
+            override fun read(): Int = throw IOException("读取失败")
+        }
+        val record = inbox.ingest(
+            conversationId = "conv-1",
+            messageId = "m1",
+            originalName = "broken.jpg",
+            declaredMime = "image/jpeg",
+            source = broken,
+            workspaceId = "ws-1",
+        )
+        assertEquals(AttachmentStatus.FAILED, record.status)
+        assertEquals("conv-1", record.conversationId)
+        assertEquals("ws-1", record.workspaceId)
+        assertNotNull(inbox.get("conv-1", record.id))
+        assertTrue(inbox.get("conv-1", record.id)!!.error.isNotBlank())
     }
 }

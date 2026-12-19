@@ -220,11 +220,16 @@ class Repository(
 
     /** 按图片预算解析历史消息：保留最近轮次的原图，更早的图片退化为引用占位；编码结果不持久化 */
     suspend fun resolveMediaPlan(history: List<ChatMessage>): HistoryMediaPlan {
+        val conv = currentCoroutineContext()[WorkspaceContext]?.taskId.orEmpty()
+        toolHost.bindTurnRefs(
+            conv,
+            history.flatMap { message -> message.attachments.map { ShadowRef(message.id, it) } },
+        )
         val refs = history.flatMap { it.attachments }.distinctBy { it.id }
         val records = mutableListOf<AttachmentRecord>()
         val missing = mutableListOf<String>()
         refs.forEach { ref ->
-            val record = toolHost.attachmentRecord(ref.id)
+            val record = toolHost.recordFor(ref.id)
             if (record != null) records += record else missing += ref.id
         }
         val encoded = toolHost.encodeImages(records).associateBy { it.id }
