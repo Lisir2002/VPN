@@ -123,7 +123,7 @@ private object ContextMemoryContributor : PromptContributor {
             }
             if (hasAttachment) {
                 append("- 用户发送的文件先进入会话私有收件箱：用 attachment_list 查看清单，attachment_inspect 看类型、大小、哈希与能力说明，attachment_extract 生成文本/代码副本、PDF 与 Office 正文、图像尺寸或压缩包清单；长截图文字看不清时用 image_slice 按块切分或裁剪局部，切片图像会作为多模态图片直接随下一次请求返回给你；只有经用户确认的 attachment_import 才把文件写进工作区，提取产物不自动进入长期记忆。\n")
-                append("- 附件初始只给等比缩小的概览缩略图，高窄长截图、日志截图在概览下文字可能低于可读阈值；不要只凭概览缩略图作答，先调用 image_slice 分段或按 ROI 裁剪局部，随后直接查看请求附带的切片图像（单次最多 8 张，超出时增大块高或缩小 ROI 分批裁剪）；读图不需要 OCR，不要到容器里寻找或安装 OCR。找不到编号时先用 attachment_list 核对，记录缺失时按提示重新选择发送。\n")
+                append("- 普通图片初始给整图概览；长截图初始给可读首屏预览并明确标注为部分预览，其余部分不要只凭首屏作答，先看 attachment_inspect 的推荐块数与 cursor，或直接调用 image_slice 按原图像素坐标分页切分/ROI 裁剪。所有坐标均为原图像素，ROI 越界会报错并返回原图尺寸；每次最多随附 8 张切片图像，未发完时按返回的 next_cursor 续取，无需手工计算 ROI。请求区域会被压到低于可读阈值时工具会直接拒绝并给出拆分建议，不要重复同样参数；读图不需要 OCR，不要到容器里寻找或安装 OCR。找不到编号时先用 attachment_list 核对，记录缺失时按提示重新选择发送。\n")
             }
         }
     }

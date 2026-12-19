@@ -1,6 +1,8 @@
 package com.riolu.vpn.core.agent
 
 import android.graphics.BitmapFactory
+import android.media.ExifInterface
+import com.riolu.vpn.core.agent.multimodal.ImageEncodingPolicy
 import org.json.JSONObject
 import java.io.File
 import java.util.zip.ZipFile
@@ -58,7 +60,7 @@ object AttachmentExtractor {
         return sidecar.relativeTo(inboxRoot).path
     }
 
-    /** 读取图像尺寸；非图像或解码失败返回空 meta 字段 */
+    /** 读取图像尺寸（按 EXIF 方向校正并记录方向）；非图像或解码失败返回空 meta 字段 */
     fun imageMeta(record: AttachmentRecord, inboxRoot: File): JSONObject {
         val meta = JSONObject()
         if (record.mainType != AttachmentType.IMAGE) return meta
@@ -67,8 +69,20 @@ object AttachmentExtractor {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(source.absolutePath, opts)
         if (opts.outWidth > 0 && opts.outHeight > 0) {
-            meta.put("width", opts.outWidth)
-            meta.put("height", opts.outHeight)
+            val orientation = runCatching {
+                ExifInterface(source.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            val (width, height) = ImageEncodingPolicy.orientedDimensions(
+                opts.outWidth, opts.outHeight, orientation,
+            )
+            meta.put("width", width)
+            meta.put("height", height)
+            meta.put("rawWidth", opts.outWidth)
+            meta.put("rawHeight", opts.outHeight)
+            if (orientation != ExifInterface.ORIENTATION_NORMAL) meta.put("orientation", orientation)
         }
         return meta
     }
@@ -125,7 +139,9 @@ object AttachmentExtractor {
 
     /** 各类型当前可提供的产物与尚未支持的原因，供 inspect/extract 统一展示 */
     fun capabilityNote(record: AttachmentRecord): String = when (record.mainType) {
-        AttachmentType.IMAGE -> "原图作为多模态图像直接提供给模型；OCR 只是可选的文字识别通道，未就绪不影响读图。长图或细节看不清时用 image_slice 切分或 ROI 裁剪，切片图像会直接随下一次模型请求返回给模型查看，不需要在容器里寻找 OCR。"
+        AttachmentType.IMAGE -> "初始上下文按需提供整图概览或长图可读首屏预览（部分预览会标注覆盖的原图范围，不是完整原图）；OCR 只是可选的文字识别通道，未就绪不影响读图。" +
+            "长图或细节看不清时用 image_slice 按原图像素坐标分页切分或 ROI 裁剪，越界会报错并返回原图尺寸，请求区域被压到低于可读阈值会被拒绝；" +
+            "切片图像会直接随下一次模型请求返回给模型查看，不需要在容器里寻找 OCR。"
         AttachmentType.TEXT -> "已生成 UTF-8 可读副本并标注语言；超长内容已截断到副本上限。"
         AttachmentType.ARCHIVE -> "已列出安全条目清单；解压到工作区需经确认，可执行内容不自动展开。"
         AttachmentType.DOCUMENT -> when (DocumentBodyExtractor.documentFormat(record.originalName)) {

@@ -52,8 +52,13 @@ import com.riolu.vpn.core.agent.MemoryRecord
 import com.riolu.vpn.core.agent.multimodal.AndroidImageEncoder
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
 import com.riolu.vpn.core.agent.multimodal.ImageBudget
+import com.riolu.vpn.core.agent.multimodal.ImageEncodingPolicy
+import com.riolu.vpn.core.agent.multimodal.ImageSourceInfo
+import com.riolu.vpn.core.agent.multimodal.MediaKind
+import com.riolu.vpn.core.agent.multimodal.MediaMapping
 import com.riolu.vpn.core.agent.multimodal.MediaTier
 import com.riolu.vpn.core.agent.multimodal.PixelRect
+import com.riolu.vpn.core.agent.multimodal.RegionEncodeResult
 import com.riolu.vpn.core.agent.multimodal.SlicePlan
 import com.riolu.vpn.core.agent.text.TextNormalizer
 import com.riolu.vpn.core.agent.MemorySchemaReport
@@ -882,7 +887,6 @@ class AgentToolHost(
                         summaries += "移动 " + displayWorkPath(guest) + " → " + displayWorkPath(moveGuest)
                     }
                 }
-                else -> return ToolOutcome("补丁包含未知操作", true)
             }
         }
         val paths = linkedSetOf<String>().apply {
@@ -1665,7 +1669,10 @@ class AgentToolHost(
         return slice.asAttachmentRecord(currentTaskId())
     }
 
-    /** 把给定附件中的图像解码编码为多模态媒体；切片 id 读取对应派生图，非图像或损坏项跳过 */
+    /**
+     * 把给定附件中的图像解码编码为初始上下文媒体：普通图给整图概览，长图给可读首屏预览；
+     * 切片 id 读取对应派生图，非图像或损坏项跳过。
+     */
     suspend fun encodeImages(records: List<AttachmentRecord>): List<EncodedMedia> {
         val conv = currentTaskId()
         val root = inbox().inboxRoot(conv)
@@ -1673,23 +1680,25 @@ class AgentToolHost(
         return records.mapNotNull { record ->
             if (record.mainType != AttachmentType.IMAGE) return@mapNotNull null
             val slice = store.get(record.id)
-            if (slice != null) encodeSliceFile(slice, root, MediaTier.SLICE) else imageEncoder.encode(record, root, MediaTier.OVERVIEW)
+            if (slice != null) {
+                encodeSliceFile(slice, root, MediaTier.SLICE)
+            } else {
+                imageEncoder.encodeInitial(record, root)
+            }
         }
     }
 
-    /** 按切片记录读取派生图并编码；文件缺失或损坏返回 null */
+    /** 按切片记录读取派生图并编码，补齐源图坐标与缩放映射；文件缺失或损坏返回 null */
     private fun encodeSliceFile(slice: SliceRecord, root: File, tier: MediaTier): EncodedMedia? {
         val source = File(root, slice.relativePath)
         if (!source.isFile) return null
-        val synthetic = AttachmentRecord(
-            id = slice.id,
-            originalName = slice.sourceOriginalName,
-            storageName = "",
-            relativePath = slice.relativePath,
-            mime = slice.mime,
-            mainType = AttachmentType.IMAGE,
+        val media = imageEncoder.encodeStoredFile(source, slice.id, slice.sourceOriginalName, tier) ?: return null
+        return media.copy(
+            width = slice.effectiveOutputWidth,
+            height = slice.effectiveOutputHeight,
+            tier = tier,
+            mapping = slice.mapping(),
         )
-        return imageEncoder.encode(synthetic, root, tier)
     }
 
     /**
@@ -1735,11 +1744,57 @@ class AgentToolHost(
         }
     }
 
+    private sealed class RectPlanResult {
+        data class Ok(
+            val output: ImageEncodingPolicy.OutputPlan,
+            val warning: String?,
+        ) : RectPlanResult()
+
+        data class Failure(val message: String) : RectPlanResult()
+    }
+
+    private data class SliceBuildSpec(
+        val index: Int,
+        val globalIndex: Int,
+        val rect: PixelRect,
+        val overlapTop: Int,
+        val overlapBottom: Int,
+        val sliceId: String,
+        val output: ImageEncodingPolicy.OutputPlan,
+        val warning: String?,
+    )
+
+    /** 校验单块像素与可读性并生成输出计划；不可读或超限时返回可读失败原因 */
+    private fun planForRect(
+        rect: PixelRect,
+        label: String,
+        sourceWidth: Int,
+        sourceHeight: Int,
+    ): RectPlanResult {
+        if (!SlicePlan.withinPixelLimit(rect)) {
+            return RectPlanResult.Failure(
+                "$label ${rect.width}x${rect.height} 超出单块像素上限 ${SlicePlan.MAX_SLICE_PIXELS}；" +
+                    "请缩小区域，或改用 block_height 自动分块查看（当前原图 ${sourceWidth}x${sourceHeight}）。",
+            )
+        }
+        val out = ImageEncodingPolicy.planOutput(rect.width, rect.height, ImageEncodingPolicy.MAX_LONG_EDGE)
+        val check = ImageEncodingPolicy.readabilityCheck(rect.width, rect.height, out)
+        if (!check.ok) {
+            return RectPlanResult.Failure(
+                "$label（原图坐标 (${rect.x}, ${rect.y}) ${rect.width}x${rect.height}，原图 ${sourceWidth}x${sourceHeight}）" +
+                    "可读性校验未通过：${check.issue}",
+            )
+        }
+        return RectPlanResult.Ok(out, check.warning)
+    }
+
     override suspend fun imageSlice(
         id: String,
         region: PixelRect?,
         blockHeight: Int,
         overlapY: Int,
+        cursor: Int,
+        limit: Int,
     ): ToolOutcome {
         val conv = currentTaskId()
         val record = resolveRecord(id)
@@ -1751,106 +1806,241 @@ class AgentToolHost(
             return ToolOutcome("编号 $id 不是图片附件，image_slice 仅支持图片。", true)
         }
         val root = inbox().inboxRoot(conv)
-        val loaded = imageEncoder.load(record, root)
-            ?: return ToolOutcome("图片解码失败，原件可能损坏或格式不支持：${record.originalName}", true)
+        val info = imageEncoder.probe(record, root)
+            ?: return ToolOutcome(
+                "无法读取原图尺寸，原件可能损坏或格式不支持区域解码：${record.originalName}。",
+                true,
+            )
+        val sourceWidth = info.sourceWidth
+        val sourceHeight = info.sourceHeight
+        val isRegion = region != null
+        val planTag: String
+        val totalBlocks: Int
+        val blockHeightUsed: Int
+        val overlapUsed: Int
+        val pageSpecs = mutableListOf<SliceBuildSpec>()
+        var nextCursor = 0
 
-        val rects: List<PixelRect> = if (region != null) {
-            val clamped = SlicePlan.clampRegion(
-                region.x, region.y, region.width, region.height, loaded.width, loaded.height,
-            ) ?: return ToolOutcome("ROI 区域超出图片范围，裁剪后宽高为 0。", true)
-            listOf(clamped)
+        if (isRegion) {
+            val rect = region
+            SlicePlan.validateRegion(rect, sourceWidth, sourceHeight)?.let { error ->
+                return ToolOutcome("$error 当前原图尺寸：${sourceWidth}x${sourceHeight}。", true)
+            }
+            planTag = "roi"
+            totalBlocks = 1
+            blockHeightUsed = rect.height
+            overlapUsed = 0
+            when (val plan = planForRect(rect, "ROI", sourceWidth, sourceHeight)) {
+                is RectPlanResult.Failure -> return ToolOutcome(plan.message, true)
+                is RectPlanResult.Ok -> pageSpecs += SliceBuildSpec(
+                    index = 1,
+                    globalIndex = 0,
+                    rect = rect,
+                    overlapTop = 0,
+                    overlapBottom = 0,
+                    sliceId = "${record.id}-roi-${rect.x}-${rect.y}-${rect.width}x${rect.height}",
+                    output = plan.output,
+                    warning = plan.warning,
+                )
+            }
         } else {
-            SlicePlan.validateTileParams(blockHeight, overlapY)
-                ?.let { return ToolOutcome(it, true) }
-            SlicePlan.tileRects(loaded.width, loaded.height, blockHeight, overlapY)
-        }
-
-        if (rects.isEmpty()) {
-            imageEncoder.release(loaded)
-            return ToolOutcome("图片尺寸为 0，无法切片。", true)
-        }
-        if (rects.size > SlicePlan.MAX_SLICES) {
-            imageEncoder.release(loaded)
-            return ToolOutcome("切片数 ${rects.size} 超过上限 ${SlicePlan.MAX_SLICES}，请缩小区域或增大块高。", true)
-        }
-        rects.forEach { rect ->
-            if (!SlicePlan.withinPixelLimit(rect)) {
-                imageEncoder.release(loaded)
-                return ToolOutcome("单块 ${rect.width}x${rect.height} 超出像素上限 ${SlicePlan.MAX_SLICE_PIXELS}，请缩小区域。", true)
+            if (cursor < 0) return ToolOutcome("cursor 不能为负数：当前 cursor=$cursor。", true)
+            if (limit < 1 || limit > ImageBudget.MAX_IMAGES_PER_TURN) {
+                return ToolOutcome("limit 必须在 1..${ImageBudget.MAX_IMAGES_PER_TURN} 之间：当前 limit=$limit。", true)
+            }
+            val resolvedBlockHeight = if (blockHeight <= SlicePlan.AUTO_BLOCK_HEIGHT) {
+                SlicePlan.recommendedBlockHeight(sourceWidth, sourceHeight, overlapY)
+            } else {
+                blockHeight
+            }
+            SlicePlan.validateTileParams(resolvedBlockHeight, overlapY)?.let { error ->
+                return ToolOutcome("切分参数非法：$error；当前块高 $resolvedBlockHeight，重叠 $overlapY。", true)
+            }
+            val rects = SlicePlan.tileRects(sourceWidth, sourceHeight, resolvedBlockHeight, overlapY)
+            if (rects.isEmpty()) return ToolOutcome("图片尺寸为 0，无法切片。", true)
+            if (rects.size > SlicePlan.MAX_SLICES) {
+                return ToolOutcome(
+                    "按当前参数会生成 ${rects.size} 块，超过单图上限 ${SlicePlan.MAX_SLICES}；请增大 block_height 或缩小切分范围。",
+                    true,
+                )
+            }
+            totalBlocks = rects.size
+            blockHeightUsed = resolvedBlockHeight
+            overlapUsed = overlapY
+            planTag = SlicePlan.planTag(resolvedBlockHeight, overlapY)
+            if (cursor >= totalBlocks) {
+                return ToolOutcome(
+                    "切片已全部返回：原图 ${sourceWidth}x${sourceHeight}，块高 $resolvedBlockHeight，重叠 $overlapY，共 $totalBlocks 块；" +
+                        "cursor=$cursor 已到末尾，无需继续调用。",
+                    false,
+                )
+            }
+            val end = minOf(cursor + limit, totalBlocks)
+            nextCursor = end
+            for (globalIndex in cursor until end) {
+                val rect = rects[globalIndex]
+                when (val plan = planForRect(rect, "第 ${globalIndex + 1} 块", sourceWidth, sourceHeight)) {
+                    is RectPlanResult.Failure -> return ToolOutcome(plan.message, true)
+                    is RectPlanResult.Ok -> {
+                        val (overlapTop, overlapBottom) = SlicePlan.overlapInfo(globalIndex, totalBlocks, overlapY)
+                        pageSpecs += SliceBuildSpec(
+                            index = globalIndex + 1,
+                            globalIndex = globalIndex,
+                            rect = rect,
+                            overlapTop = overlapTop,
+                            overlapBottom = overlapBottom,
+                            sliceId = "${record.id}-$planTag-b${globalIndex + 1}",
+                            output = plan.output,
+                            warning = plan.warning,
+                        )
+                    }
+                }
             }
         }
 
         val store = SliceStore(root)
         val sliceDir = File(root, "slices/${record.id}")
-        sliceDir.mkdirs()
-        val slices = mutableListOf<SliceRecord>()
         val mediaForTurn = mutableListOf<EncodedMedia>()
+        val recordsToStore = mutableListOf<SliceRecord>()
+        val pendingFiles = mutableListOf<Pair<File, ByteArray>>()
+        val lines = mutableListOf<String>()
         var totalBytes = 0L
-        rects.forEachIndexed { index, rect ->
-            // ROI 按坐标生成独立 id，避免覆盖之前整图切分出的第 1 块
-            val sliceId = if (region != null) {
-                "${record.id}-roi-${rect.x}-${rect.y}-${rect.width}x${rect.height}"
+
+        for (spec in pageSpecs) {
+            val file = File(sliceDir, "${spec.sliceId}.jpg")
+            val existing = store.get(spec.sliceId)
+            val cached = existing != null && file.isFile &&
+                existing.x == spec.rect.x && existing.y == spec.rect.y &&
+                existing.width == spec.rect.width && existing.height == spec.rect.height &&
+                existing.sourceWidth == sourceWidth && existing.sourceHeight == sourceHeight &&
+                existing.effectiveOutputWidth == spec.output.width &&
+                existing.effectiveOutputHeight == spec.output.height
+
+            val media: EncodedMedia
+            val bytes: ByteArray
+            if (cached) {
+                bytes = file.readBytes()
+                media = EncodedMedia(
+                    id = spec.sliceId,
+                    originalName = record.originalName,
+                    mimeType = existing.mime.ifBlank { ImageEncodingPolicy.OUTPUT_MIME },
+                    base64 = Base64.getEncoder().encodeToString(bytes),
+                    kind = MediaKind.IMAGE,
+                    width = existing.effectiveOutputWidth,
+                    height = existing.effectiveOutputHeight,
+                    tier = MediaTier.SLICE,
+                    mapping = existing.mapping(),
+                )
+                recordsToStore += existing.copy(
+                    overlapTop = spec.overlapTop,
+                    overlapBottom = spec.overlapBottom,
+                    totalBlocks = totalBlocks,
+                    planTag = planTag,
+                )
             } else {
-                "${record.id}-s${index + 1}"
+                when (val result = imageEncoder.encodeRegion(
+                    record = record,
+                    inboxRoot = root,
+                    rect = spec.rect,
+                    tier = MediaTier.SLICE,
+                    mediaId = spec.sliceId,
+                    sourceName = record.originalName,
+                    expectedOutput = spec.output,
+                    info = info,
+                )) {
+                    is RegionEncodeResult.Failure -> {
+                        return ToolOutcome(
+                            "${if (isRegion) "ROI" else "第 ${spec.index} 块"}编码失败：${result.reason}",
+                            true,
+                        )
+                    }
+                    is RegionEncodeResult.Success -> {
+                        media = result.media
+                        bytes = result.bytes
+                        pendingFiles += file to bytes
+                        recordsToStore += SliceRecord(
+                            id = media.id,
+                            sourceAttachmentId = record.id,
+                            sourceMessageId = record.messageId,
+                            sourceOriginalName = record.originalName,
+                            index = spec.index,
+                            x = spec.rect.x,
+                            y = spec.rect.y,
+                            width = spec.rect.width,
+                            height = spec.rect.height,
+                            overlapTop = spec.overlapTop,
+                            overlapBottom = spec.overlapBottom,
+                            sourceWidth = sourceWidth,
+                            sourceHeight = sourceHeight,
+                            mime = media.mimeType,
+                            size = bytes.size.toLong(),
+                            relativePath = file.relativeTo(root).path,
+                            createdAt = System.currentTimeMillis(),
+                            outputWidth = media.width,
+                            outputHeight = media.height,
+                            scale = spec.output.scale,
+                            planTag = planTag,
+                            totalBlocks = totalBlocks,
+                        )
+                    }
+                }
             }
-            val encoded = imageEncoder.encodeCrop(
-                loaded, rect, sliceId, record.originalName, MediaTier.SLICE,
-            ) ?: run {
-                imageEncoder.release(loaded)
-                return ToolOutcome("第 ${index + 1} 块编码失败，请检查图片是否损坏。", true)
-            }
-            val (media, bytes) = encoded
             totalBytes += bytes.size
             if (totalBytes > SlicePlan.MAX_TOTAL_BYTES) {
-                imageEncoder.release(loaded)
-                return ToolOutcome("切片总字节超出上限 ${SlicePlan.MAX_TOTAL_BYTES}，请缩小区域或减少块数。", true)
+                return ToolOutcome(
+                    "本页切片总字节超出上限 ${SlicePlan.MAX_TOTAL_BYTES}，请缩小区域或减少 limit 分批读取。",
+                    true,
+                )
             }
-            val file = File(sliceDir, "${sliceId}.jpg")
-            file.writeBytes(bytes)
-            val (overlapTop, overlapBottom) = SlicePlan.overlapInfo(index, rects.size, overlapY)
-            slices += SliceRecord(
-                id = media.id,
-                sourceAttachmentId = record.id,
-                sourceMessageId = record.messageId,
-                sourceOriginalName = record.originalName,
-                index = index + 1,
-                x = rect.x,
-                y = rect.y,
-                width = rect.width,
-                height = rect.height,
-                overlapTop = overlapTop,
-                overlapBottom = overlapBottom,
-                sourceWidth = loaded.width,
-                sourceHeight = loaded.height,
-                mime = media.mimeType,
-                size = bytes.size.toLong(),
-                relativePath = file.relativeTo(root).path,
-                createdAt = System.currentTimeMillis(),
-            )
-            // 切片图像直接进入本轮工具结果；单次请求最多随附 8 张，避免把整张长图全量塞给模型
             if (mediaForTurn.size < ImageBudget.MAX_IMAGES_PER_TURN) mediaForTurn += media
+            val warningNote = spec.warning?.let { " · 注意：$it" } ?: ""
+            lines += "- [${spec.sliceId}] 第 ${spec.index} 块 · 原图坐标 (${spec.rect.x}, ${spec.rect.y}) " +
+                "${spec.rect.width}x${spec.rect.height} → 输出 ${media.width}x${media.height} · " +
+                "scale ${ImageEncodingPolicy.formatScale(spec.output.scale)} · " +
+                "上重叠 ${spec.overlapTop}px / 下重叠 ${spec.overlapBottom}px · " +
+                "${formatBytes(bytes.size.toLong())} · ${media.mimeType}$warningNote"
         }
-        imageEncoder.release(loaded)
-        store.upsertAll(slices)
 
-        val lines = slices.map { slice ->
-            "- [${slice.id}] 第 ${slice.index} 块 · 坐标 (${slice.x}, ${slice.y}) · ${slice.width}x${slice.height}" +
-                " · 上重叠 ${slice.overlapTop}px / 下重叠 ${slice.overlapBottom}px · ${formatBytes(slice.size)} · ${slice.mime}"
-        }
-        val modeNote = if (region != null) {
-            "ROI 裁剪完成。"
+        if (pendingFiles.isNotEmpty()) sliceDir.mkdirs()
+        pendingFiles.forEach { (file, bytes) -> file.writeBytes(bytes) }
+        store.upsertAll(recordsToStore)
+
+        val header = if (isRegion) {
+            val rect = region
+            "ROI 裁剪完成：原图 ${sourceWidth}x${sourceHeight}，请求区域 (${rect.x}, ${rect.y}) ${rect.width}x${rect.height}；" +
+                "输出 ${mediaForTurn.firstOrNull()?.width ?: 0}x${mediaForTurn.firstOrNull()?.height ?: 0}，scale " +
+                ImageEncodingPolicy.formatScale(pageSpecs.first().output.scale) + "。"
         } else {
-            "长图切片按块高与重叠切分；当前未接入文字行边界检测，边界可能落在行附近。"
+            val firstIndex = pageSpecs.first().index
+            val lastIndex = pageSpecs.last().index
+            val remaining = totalBlocks - nextCursor
+            "长图切片完成：原图 ${sourceWidth}x${sourceHeight}，块高 $blockHeightUsed，重叠 $overlapUsed，总 $totalBlocks 块；" +
+                "本次返回第 $firstIndex-$lastIndex 块（cursor=$cursor，next_cursor=$nextCursor，剩余 $remaining 块）。"
         }
-        val omitted = slices.size - mediaForTurn.size
-        val mediaNote = if (omitted > 0) {
-            "本次已附上 ${mediaForTurn.size} 张切片图像，其余 $omitted 张因单次请求最多随附 ${ImageBudget.MAX_IMAGES_PER_TURN} 张未发送；" +
-                "可增大 block_height 减少块数，或按上面的坐标对原图调用 ROI 裁剪分批查看。读图不需要 OCR。"
+        val notes = mutableListOf<String>()
+        notes += "坐标均为原图像素；输出坐标换算回原图：source_x = x / scale + 原图区域 x，source_y = y / scale + 原图区域 y（scale 见各块）。"
+        if (isRegion) {
+            pageSpecs.firstOrNull()?.warning?.let { notes += "可读性提示：$it" }
         } else {
-            "以上 ${mediaForTurn.size} 张切片图像已直接随本次工具结果发送给你，请直接查看图像内容，不需要再在容器里寻找 OCR 或重复切图。"
+            notes += "当前未接入文字行边界检测，切片边界可能落在行附近；重叠区用于避免跨片漏字。"
+            if (nextCursor < totalBlocks) {
+                notes += "还有 ${totalBlocks - nextCursor} 块未发送；继续读取请再次调用 image_slice：id=\"$id\"，" +
+                    "block_height=$blockHeightUsed，overlap=$overlapUsed，cursor=$nextCursor。"
+            } else {
+                notes += "全部 $totalBlocks 块已返回。"
+            }
         }
+        notes += "以上 ${mediaForTurn.size} 张切片图像已直接随本次工具结果发送给你，请直接查看图像内容；读图不需要 OCR，也不要到容器里寻找 OCR 或重复切图。"
+
+        RioluLogger.d(
+            "ImageSlice",
+            "会话 …${sessionTag(conv)} 附件 ${record.id} 原图 ${sourceWidth}x${sourceHeight} " +
+                (if (region != null) "ROI (${region.x},${region.y}) ${region.width}x${region.height}"
+                else "tile block=$blockHeightUsed overlap=$overlapUsed cursor=$cursor limit=$limit total=$totalBlocks") +
+                " 返回 ${mediaForTurn.size} 张：${mediaForTurn.joinToString(";") { "${it.id}/${it.width}x${it.height}/${it.base64.length}b" }}",
+        )
         return ToolOutcome(
-            "已从 ${record.originalName} 生成 ${slices.size} 块切片：\n" + lines.joinToString("\n") + "\n" + modeNote + "\n" + mediaNote,
+            header + "\n" + lines.joinToString("\n") + "\n" + notes.joinToString("\n"),
             false,
             mediaForTurn,
         )
@@ -1898,12 +2088,76 @@ class AgentToolHost(
             ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
         val record = item.record
         val conv = currentTaskId()
+        val root = inbox().inboxRoot(conv)
+        val slice = sliceRecord(id)
         val metaLines = record.meta.keys().asSequence().mapNotNull { key ->
             val value = record.meta.optString(key)
             if (value.isBlank()) null else "- $key: $value"
         }.toList()
         val productLines = record.products.map { (kind, path) -> "- $kind: $path" }
         val fileState = if (item.fileExists) "存在" else "缺失"
+
+        val imageLines = mutableListOf<String>()
+        if (slice != null) {
+            imageLines += "切片信息：源附件 ${slice.sourceAttachmentId} · 原图 ${slice.sourceWidth}x${slice.sourceHeight} · " +
+                "本块第 ${slice.index} 块" + (if (slice.totalBlocks > 0) " / 共 ${slice.totalBlocks} 块" else "") +
+                (if (slice.planTag.isNotBlank()) " · 计划 ${slice.planTag}" else "")
+            imageLines += "切片坐标：原图 (${slice.x}, ${slice.y}) ${slice.width}x${slice.height} → 输出 " +
+                "${slice.effectiveOutputWidth}x${slice.effectiveOutputHeight} · scale " +
+                ImageEncodingPolicy.formatScale(if (slice.scale > 0f) slice.scale else 1f) +
+                " · 上重叠 ${slice.overlapTop}px / 下重叠 ${slice.overlapBottom}px"
+            imageLines += "坐标映射：${slice.mapping().formula()}（坐标为原图像素）"
+        } else if (record.mainType == AttachmentType.IMAGE && !record.missing) {
+            val info = if (item.fileExists) imageEncoder.probe(record, root) else null
+            val sourceWidth = info?.sourceWidth ?: record.meta.optInt("width", 0)
+            val sourceHeight = info?.sourceHeight ?: record.meta.optInt("height", 0)
+            if (sourceWidth > 0 && sourceHeight > 0) {
+                val aspect = maxOf(sourceWidth, sourceHeight).toDouble() /
+                    minOf(sourceWidth, sourceHeight).coerceAtLeast(1)
+                imageLines += "图像尺寸：${sourceWidth}x${sourceHeight}（长宽比 " +
+                    String.format(Locale.US, "%.1f", aspect) + ":1）"
+                val preview = ImageEncodingPolicy.initialPreviewPlan(sourceWidth, sourceHeight)
+                if (preview != null) {
+                    if (preview.partial) {
+                        imageLines += "初始预览：长图首屏 ${preview.output.width}x${preview.output.height}，覆盖原图 " +
+                            "(${preview.sourceRect.x}, ${preview.sourceRect.y}) ${preview.sourceRect.width}x${preview.sourceRect.height}；" +
+                            "这是部分预览而不是完整原图，其余部分用 image_slice 分页续取。"
+                    } else {
+                        imageLines += "初始预览：整图概览 ${preview.output.width}x${preview.output.height}（完整原图，长边 " +
+                            "${ImageEncodingPolicy.OVERVIEW_LONG_EDGE}）。"
+                    }
+                }
+                val needsSlice = preview?.partial == true ||
+                    sourceWidth > ImageEncodingPolicy.MAX_LONG_EDGE ||
+                    sourceHeight > ImageEncodingPolicy.MAX_LONG_EDGE
+                if (needsSlice) {
+                    val overlap = SlicePlan.DEFAULT_OVERLAP
+                    val blockHeight = SlicePlan.recommendedBlockHeight(sourceWidth, sourceHeight, overlap)
+                    val blocks = SlicePlan.tileRects(sourceWidth, sourceHeight, blockHeight, overlap).size
+                    val pages = if (blocks > 0) {
+                        (blocks + ImageBudget.MAX_IMAGES_PER_TURN - 1) / ImageBudget.MAX_IMAGES_PER_TURN
+                    } else {
+                        0
+                    }
+                    imageLines += "推荐切片：block_height=$blockHeight，overlap=$overlap，总块数=$blocks，" +
+                        "每轮最多 ${ImageBudget.MAX_IMAGES_PER_TURN} 张（约 $pages 轮）；首轮 cursor=0，后续把返回的 next_cursor 原样传入。"
+                } else {
+                    imageLines += "读图建议：图片较短，初始概览可直接阅读；需要局部细节时用 image_slice 的 region 按原图像素坐标裁剪。"
+                }
+                if (sourceWidth < ImageEncodingPolicy.MIN_READABLE_WIDTH) {
+                    imageLines += "可读性提示：源图宽仅 ${sourceWidth}px，低于可读宽度阈值 ${ImageEncodingPolicy.MIN_READABLE_WIDTH}px，文字可能不可读。"
+                }
+            } else {
+                imageLines += "图像尺寸：无法读取原图边界（原件缺失或解码失败）。"
+            }
+            val ocrReady = runCatching { OcrAdapterFactory.create().ready() }.getOrDefault(false)
+            if (ocrReady) {
+                imageLines += "OCR 文字兜底：已就绪；可用 attachment_extract 生成文字产物。"
+            } else {
+                imageLines += "OCR 文字兜底：未就绪；当前图片通道是唯一读图路径，不要到容器里寻找或安装 OCR。"
+            }
+        }
+
         val lines = listOf(
             "编号：${record.id}",
             "原始名：${record.originalName}",
@@ -1918,7 +2172,7 @@ class AgentToolHost(
             "来源：${item.source}",
             "原件：$fileState",
             "会话：…${sessionTag(conv)}",
-        ) + metaLines + productLines + listOf(
+        ) + metaLines + productLines + imageLines + listOf(
             "说明：" + AttachmentExtractor.capabilityNote(record),
         )
         val full = when {

@@ -1,5 +1,9 @@
 package com.riolu.vpn.core.agent.multimodal
 
+import java.security.MessageDigest
+import kotlin.math.max
+import kotlin.math.min
+
 /** 图像上的一块像素矩形；坐标为相对原图的像素，宽高均为正值 */
 data class PixelRect(
     val x: Int,
@@ -14,13 +18,14 @@ data class PixelRect(
 /**
  * 长图切片与 ROI 裁剪的纯几何策略，不依赖 Android 框架，便于本地单测覆盖。
  *
- * 切分按块高与纵向重叠推进；可靠的文字行边界检测依赖 OCR 检测框，引擎未就绪时以
- * 重叠 + 保守块高兜底，边界可能落在行附近，调用方需在输出中说明该限制。
+ * 所有输入与输出坐标均为经过 EXIF 方向校正后的源图像素。切分按块高与纵向重叠推进；
+ * 可靠的文字行边界检测依赖 OCR 检测框，引擎未就绪时以重叠 + 保守块高兜底，边界可能
+ * 落在行附近，调用方需在输出中说明该限制。
  */
 object SlicePlan {
 
-    /** 单张原图最多生成的切片数（含 ROI 裁剪结果） */
-    const val MAX_SLICES = 16
+    /** 单张原图最多生成的计划块数（含分页续取） */
+    const val MAX_SLICES = 128
 
     /** 单切片像素面积上限，防止单块过大 */
     const val MAX_SLICE_PIXELS = 1600 * 1600
@@ -28,8 +33,11 @@ object SlicePlan {
     /** 一批切片压缩前总字节上限 */
     const val MAX_TOTAL_BYTES = 12_000_000
 
-    /** 默认目标块高（像素） */
-    const val DEFAULT_BLOCK_HEIGHT = 1600
+    /** 默认目标块高（像素）；自动计划下会按源图宽高推荐，保证输出长边不超预算 */
+    const val DEFAULT_BLOCK_HEIGHT = 1536
+
+    /** 传给工具表示“未指定块高，由宿主按原图尺寸自动推荐”的哨兵值 */
+    const val AUTO_BLOCK_HEIGHT = 0
 
     /** 默认纵向重叠高度（像素） */
     const val DEFAULT_OVERLAP = 80
@@ -44,6 +52,22 @@ object SlicePlan {
         overlapY < 0 -> "重叠高度不能为负数"
         overlapY >= blockHeight -> "重叠高度必须小于块高"
         else -> null
+    }
+
+    /**
+     * 按源图尺寸和预算推荐块高：默认取长边预算 1536，宽图至少覆盖一屏宽度但不超过 4000，
+     * 同时不超过原图高度，避免把长图切出过多低价值细条。
+     */
+    fun recommendedBlockHeight(
+        width: Int,
+        height: Int,
+        overlapY: Int = DEFAULT_OVERLAP,
+    ): Int {
+        if (width <= 0 || height <= 0) return DEFAULT_BLOCK_HEIGHT
+        @Suppress("UNUSED_VARIABLE")
+        val overlap = overlapY
+        val target = max(DEFAULT_BLOCK_HEIGHT, width).coerceAtMost(MAX_BLOCK_HEIGHT)
+        return min(height, target).coerceAtLeast(1)
     }
 
     /**
@@ -68,7 +92,30 @@ object SlicePlan {
     }
 
     /**
-     * 把请求的 ROI 裁剪到原图范围内；越界坐标自动收缩，宽高收缩到非正返回 null。
+     * 严格校验 ROI 是否在源图范围内；不再静默裁剪越界坐标。
+     * 返回 null 表示合法，否则返回带原图尺寸与合法范围的可读错误。
+     */
+    fun validateRegion(region: PixelRect, width: Int, height: Int): String? {
+        if (width <= 0 || height <= 0) return "原图尺寸非法（${width}x${height}），无法裁剪。"
+        if (region.x < 0 || region.y < 0) {
+            return "ROI 坐标不能为负数：请求 x=${region.x}, y=${region.y}, w=${region.width}, h=${region.height}；" +
+                "原图 ${width}x${height}，坐标原点在左上角。"
+        }
+        if (region.width <= 0 || region.height <= 0) {
+            return "ROI 宽高必须大于 0：请求 w=${region.width}, h=${region.height}；原图 ${width}x${height}。"
+        }
+        val right = region.x.toLong() + region.width
+        val bottom = region.y.toLong() + region.height
+        if (right > width || bottom > height) {
+            return "ROI 超出原图范围：请求 (x=${region.x}, y=${region.y}, w=${region.width}, h=${region.height})，" +
+                "覆盖到 ${right}x${bottom}；原图仅 ${width}x${height}。" +
+                "合法范围为 x 0..${width - region.width}、y 0..${height - region.height}，请按原图像素坐标重新指定。"
+        }
+        return null
+    }
+
+    /**
+     * 兼容旧调用方的宽松裁剪：仅保留给历史工具/单测，工具入口已改用 [validateRegion] 严格校验。
      */
     fun clampRegion(x: Int, y: Int, w: Int, h: Int, width: Int, height: Int): PixelRect? {
         if (width <= 0 || height <= 0) return null
@@ -81,12 +128,25 @@ object SlicePlan {
     }
 
     /** 单切片像素面积是否在上限内 */
-    fun withinPixelLimit(rect: PixelRect): Boolean = rect.width * rect.height <= MAX_SLICE_PIXELS
+    fun withinPixelLimit(rect: PixelRect): Boolean = rect.width.toLong() * rect.height <= MAX_SLICE_PIXELS
 
     /** 切片序号与重叠信息：首块无上重叠，末块无下重叠，中间块上下均有重叠 */
     fun overlapInfo(index: Int, total: Int, overlapY: Int): Pair<Int, Int> {
         val top = if (index == 0) 0 else overlapY
         val bottom = if (index == total - 1) 0 else overlapY
         return top to bottom
+    }
+
+    /**
+     * 切分计划标识：由块高、重叠与长边预算派生，用于切片 id 与缓存键，避免不同参数互相覆盖。
+     */
+    fun planTag(
+        blockHeight: Int,
+        overlapY: Int,
+        maxLongEdge: Int = ImageEncodingPolicy.MAX_LONG_EDGE,
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$blockHeight:$overlapY:$maxLongEdge".toByteArray(Charsets.UTF_8))
+        return digest.take(3).joinToString("") { byte -> "%02x".format(byte) }
     }
 }

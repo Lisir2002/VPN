@@ -2,6 +2,7 @@ package com.riolu.vpn.core.agent
 
 import com.riolu.vpn.core.agent.text.TextNormalizer
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
+import com.riolu.vpn.core.agent.multimodal.ImageBudget
 import com.riolu.vpn.core.agent.multimodal.PixelRect
 import com.riolu.vpn.core.agent.multimodal.SlicePlan
 import com.riolu.vpn.core.model.AiToolSpec
@@ -152,12 +153,14 @@ interface ToolHost {
     /** 按行段读取文本/代码附件的归一化副本；不读取二进制内容 */
     suspend fun attachmentRead(id: String, startLine: Int, endLine: Int): ToolOutcome
 
-    /** 长图切片或 ROI 裁剪；产物留在附件缓存，切片图像通过 [ToolOutcome.media] 直接进入下一轮多模态请求 */
+    /** 长图分页切片或 ROI 裁剪；坐标均为源图像素，产物留在附件缓存，本页切片图像通过 [ToolOutcome.media] 进入下一轮多模态请求 */
     suspend fun imageSlice(
         id: String,
         region: PixelRect?,
         blockHeight: Int,
         overlapY: Int,
+        cursor: Int = 0,
+        limit: Int = ImageBudget.MAX_IMAGES_PER_TURN,
     ): ToolOutcome
 
     /** 用内置搜索引擎检索网页，支持域名限制、时间范围与可选正文摘录 */
@@ -1264,9 +1267,11 @@ object AgentTools {
         spec = AiToolSpec(
             name = "image_slice",
             title = "图片切片与裁剪",
-            description = "把长截图按块高切分，或按 ROI 矩形裁剪局部；产物留在附件缓存，返回每块的切片 id、坐标、宽高、MIME 与重叠信息，" +
-                "并把切片图像作为图像内容直接随本次工具结果返回给多模态模型查看。原图或概览看不清时用它分段读图，不需要寻找 OCR；" +
-                "单次请求最多随附 8 张切片图像，块数更多时请增大 block_height 或按 ROI 分批裁剪。越界坐标自动裁剪，不写公共 Download。",
+            description = "把长截图按块高分页切分，或按 ROI 矩形裁剪局部；所有坐标均为 EXIF 校正后的原图像素坐标，ROI 越界会报错并返回原图范围，" +
+                "不再静默裁剪。产物留在附件缓存，返回本页每块的切片 id、源坐标、输出尺寸、scale 与坐标映射公式，并把本页最多 8 张切片图像" +
+                "直接随工具结果返回给多模态模型查看。长图用 block_height/overlap 切分时返回 total_blocks、next_cursor 与剩余块数，" +
+                "续取下一页把 next_cursor 原样传给 cursor；block_height 留空时自动采用可读块高（输出长边不超过 1536）。" +
+                "请求区域会被压到低于可读阈值时直接拒绝并给出拆分建议，不会以成功状态返回必然读不了的图。不写公共 Download，读图不需要寻找 OCR。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -1281,25 +1286,35 @@ object AgentTools {
                             "region",
                             JSONObject()
                                 .put("type", "object")
-                                .put("description", "可选，ROI 裁剪矩形；提供时只裁剪该区域，不再整图切分")
+                                .put("description", "可选，ROI 裁剪矩形，坐标为原图像素；超出原图范围会报错并返回原图尺寸")
                                 .put(
                                     "properties",
                                     JSONObject()
-                                        .put("x", JSONObject().put("type", "integer").put("description", "左上角 x，像素"))
-                                        .put("y", JSONObject().put("type", "integer").put("description", "左上角 y，像素"))
-                                        .put("w", JSONObject().put("type", "integer").put("description", "宽，像素"))
-                                        .put("h", JSONObject().put("type", "integer").put("description", "高，像素")),
+                                        .put("x", JSONObject().put("type", "integer").put("description", "左上角 x，原图像素"))
+                                        .put("y", JSONObject().put("type", "integer").put("description", "左上角 y，原图像素"))
+                                        .put("w", JSONObject().put("type", "integer").put("description", "宽，原图像素"))
+                                        .put("h", JSONObject().put("type", "integer").put("description", "高，原图像素")),
                                 ),
                         )
                         .put(
                             "block_height",
                             JSONObject().put("type", "integer")
-                                .put("description", "可选，长图切分块高（像素），默认 1600；ROI 模式忽略"),
+                                .put("description", "可选，长图切分块高（原图像素）；留空自动按可读块高推荐（输出长边≤1536）；ROI 模式忽略"),
                         )
                         .put(
                             "overlap",
                             JSONObject().put("type", "integer")
-                                .put("description", "可选，纵向重叠高度（像素），默认 80；ROI 模式忽略"),
+                                .put("description", "可选，纵向重叠高度（原图像素），默认 80；ROI 模式忽略"),
+                        )
+                        .put(
+                            "cursor",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，分页游标，默认 0；把上一页返回的 next_cursor 原样传入可继续读取剩余块"),
+                        )
+                        .put(
+                            "limit",
+                            JSONObject().put("type", "integer")
+                                .put("description", "可选，本页最多返回切片数，默认 8，范围 1-8"),
                         ),
                 )
                 .put("required", JSONArray().put("id")),
@@ -1321,8 +1336,10 @@ object AgentTools {
                 host.imageSlice(
                     id = id,
                     region = region,
-                    blockHeight = args.optInt("block_height", SlicePlan.DEFAULT_BLOCK_HEIGHT),
+                    blockHeight = args.optInt("block_height", SlicePlan.AUTO_BLOCK_HEIGHT),
                     overlapY = args.optInt("overlap", SlicePlan.DEFAULT_OVERLAP),
+                    cursor = args.optInt("cursor", 0),
+                    limit = args.optInt("limit", ImageBudget.MAX_IMAGES_PER_TURN),
                 )
             }
         },
