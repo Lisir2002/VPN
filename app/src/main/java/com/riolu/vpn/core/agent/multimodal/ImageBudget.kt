@@ -1,5 +1,6 @@
 package com.riolu.vpn.core.agent.multimodal
 
+import com.riolu.vpn.core.model.AiToolRound
 import com.riolu.vpn.core.model.ChatAttachment
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatRole
@@ -64,5 +65,45 @@ object ImageBudget {
                 "image_slice 切分或裁剪局部，attachment_read 分段读取文本副本。"
         }
         return lines.joinToString("\n")
+    }
+}
+
+/** 工具结果图片的保留计划：按调用 id 记录随请求发送的图片与因预算被省略的张数 */
+data class ToolMediaPlan(
+    val keptByResult: Map<String, List<EncodedMedia>>,
+    val omittedByResult: Map<String, Int>,
+) {
+    fun keptFor(callId: String): List<EncodedMedia> = keptByResult[callId].orEmpty()
+
+    fun omittedFor(callId: String): Int = omittedByResult[callId] ?: 0
+}
+
+/**
+ * 工具结果图片预算：与历史附件共用单轮 8 张上限，从最新工具结果往前保留。
+ *
+ * image_slice 在 Code Mode 内一次返回多张切片时，最新一轮优先进入多模态上下文；
+ * 更早结果被挤出的图片不静默丢弃，调用方会把省略张数写回对应工具结果文本。
+ */
+object ToolMediaBudget {
+
+    fun plan(rounds: List<AiToolRound>): ToolMediaPlan {
+        val kept = linkedMapOf<String, List<EncodedMedia>>()
+        val omitted = linkedMapOf<String, Int>()
+        var keptCount = 0
+        for (round in rounds.asReversed()) {
+            for (result in round.results.asReversed()) {
+                val images = result.media.filter { it.sendableAsImage }
+                if (images.isEmpty()) continue
+                val room = (ImageBudget.MAX_IMAGES_PER_TURN - keptCount).coerceAtLeast(0)
+                val accepted: List<EncodedMedia> = if (room > 0) images.take(room) else emptyList()
+                if (accepted.isNotEmpty()) {
+                    kept[result.callId] = kept[result.callId].orEmpty() + accepted
+                    keptCount += accepted.size
+                }
+                val dropped = images.size - accepted.size
+                if (dropped > 0) omitted[result.callId] = (omitted[result.callId] ?: 0) + dropped
+            }
+        }
+        return ToolMediaPlan(kept, omitted)
     }
 }

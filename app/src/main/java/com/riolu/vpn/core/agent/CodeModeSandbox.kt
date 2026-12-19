@@ -1,5 +1,7 @@
 package com.riolu.vpn.core.agent
 
+import com.riolu.vpn.core.agent.multimodal.EncodedMedia
+import com.riolu.vpn.core.agent.multimodal.ImageBudget
 import org.json.JSONObject
 import org.mozilla.javascript.BaseFunction
 import org.mozilla.javascript.ClassShutter
@@ -24,6 +26,8 @@ data class CodeExecutionResult(
     val state: CodeExecutionState = CodeExecutionState.COMPLETED,
     val evidence: CodeEvidencePack? = null,
     val warnings: List<String> = emptyList(),
+    /** 脚本内工具调用返回的图片，随外层 code_execute 结果进入下一轮多模态请求 */
+    val media: List<EncodedMedia> = emptyList(),
 )
 
 /**
@@ -56,6 +60,27 @@ class CodeModeSandbox(
     ): CodeExecutionResult {
         val started = System.currentTimeMillis()
         val warnings = CodeModePolicy.staticHints(code)
+        val collectedMedia = mutableListOf<EncodedMedia>()
+        var droppedMedia = 0
+
+        fun mediaSummary(): String = buildString {
+            if (collectedMedia.isNotEmpty()) {
+                append("工具本轮返回 ${collectedMedia.size} 张图片，已随本次结果附上多模态图像内容。")
+            }
+            if (droppedMedia > 0) {
+                if (isNotEmpty()) append('\n')
+                append(
+                    "工具返回的图片共 ${collectedMedia.size + droppedMedia} 张，单次请求最多随附 " +
+                        "${ImageBudget.MAX_IMAGES_PER_TURN} 张，本次已附 ${collectedMedia.size} 张、未附 $droppedMedia 张；" +
+                        "未附图片请缩小 ROI 或增大 block_height 后重新裁剪查看。",
+                )
+            }
+        }
+
+        fun withMediaSummary(text: String): String {
+            val summary = mediaSummary()
+            return if (summary.isEmpty()) text else text + "\n" + summary
+        }
 
         fun fail(message: String, calls: Int = 0, state: CodeExecutionState = CodeExecutionState.FAILED) =
             CodeExecutionResult(
@@ -119,6 +144,13 @@ class CodeModeSandbox(
                     invoke(name, rawArgs)
                 } catch (error: Throwable) {
                     ToolOutcome("工具 " + name + " 调用异常：" + (error.message ?: "未知原因"), true)
+                }
+                val images = outcome.media.filter { it.sendableAsImage }
+                if (images.isNotEmpty()) {
+                    val room = (ImageBudget.MAX_IMAGES_PER_TURN - collectedMedia.size).coerceAtLeast(0)
+                    val accepted: List<EncodedMedia> = if (room > 0) images.take(room) else emptyList()
+                    collectedMedia += accepted
+                    droppedMedia += images.size - accepted.size
                 }
                 ledger?.recordEntry(name, rawArgs, outcome, CodeModePolicy.isStateChange(name))
                 tracker.recordCall(name, rawArgs, outcome, CodeModePolicy.isStateChange(name))
@@ -243,11 +275,12 @@ class CodeModeSandbox(
             val elapsed = System.currentTimeMillis() - started
             if (combined.isBlank()) {
                 return CodeExecutionResult(
-                    "（脚本执行完成，没有输出。需要结果时请用 return 返回，或在脚本里 console.log 需要的摘要。）",
+                    withMediaSummary("（脚本执行完成，没有输出。需要结果时请用 return 返回，或在脚本里 console.log 需要的摘要。）"),
                     false,
                     toolCalls,
                     elapsed,
                     warnings = warnings,
+                    media = collectedMedia.toList(),
                 )
             }
             val limited = if (combined.length > outputCap) {
@@ -257,7 +290,14 @@ class CodeModeSandbox(
             } else {
                 combined
             }
-            return CodeExecutionResult(limited, false, toolCalls, elapsed, warnings = warnings)
+            return CodeExecutionResult(
+                withMediaSummary(limited),
+                false,
+                toolCalls,
+                elapsed,
+                warnings = warnings,
+                media = collectedMedia.toList(),
+            )
         } catch (suspended: CodeSuspended) {
             val reason = suspended.reason
             val message = when (reason) {

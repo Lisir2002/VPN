@@ -1,9 +1,13 @@
 package com.riolu.vpn.core.agent
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
+import java.net.URI
 
 class UrlGuardTest {
 
@@ -52,6 +56,53 @@ class UrlGuardTest {
         listOf("8.8.8.8", "example.com", "api.github.com").forEach { host ->
             assertFalse("不应拦截 $host", UrlGuard.isBlockedLiteralHost(host))
         }
+    }
+
+    @Test
+    fun 解析结果包含内网地址时拒绝() {
+        val public = InetAddress.getByName("93.184.216.34")
+        val private = InetAddress.getByName("10.0.0.1")
+        assertFalse(UrlGuard.isBlockedResolved(listOf(public)))
+        assertTrue(UrlGuard.isBlockedResolved(listOf(private)))
+        assertTrue(UrlGuard.isBlockedResolved(listOf(public, private)))
+        assertTrue(UrlGuard.isBlockedResolved(emptyList()))
+    }
+
+    @Test
+    fun DoH响应解析只接受目标记录类型() {
+        val json = """{"Status":0,"Answer":[
+            {"name":"example.com.","type":5,"data":"example.net."},
+            {"name":"example.com.","type":1,"data":"93.184.216.34"},
+            {"name":"sneaky.example.","type":1,"data":"127.0.0.1"}]}"""
+        val parsed = UrlGuard.parseDoHJson(json, 1)
+        assertNotNull(parsed)
+        assertEquals(0, parsed!!.status)
+        assertEquals(2, parsed.addresses.size)
+        assertTrue(UrlGuard.isBlockedResolved(parsed.addresses))
+        assertNull(UrlGuard.parseDoHJson("not json", 1))
+        assertNull(UrlGuard.parseDoHJson("{}", 1))
+        val nxdomain = UrlGuard.parseDoHJson("""{"Status":3}""", 1)
+        assertEquals(3, nxdomain!!.status)
+    }
+
+    @Test
+    fun curl地址固定参数包含端口与IPv6() {
+        val public = InetAddress.getByName("93.184.216.34")
+        assertEquals(
+            "example.com:443:93.184.216.34",
+            UrlGuard.curlResolveArg(URI("https://example.com/a"), listOf(public)),
+        )
+        assertEquals(
+            "example.com:8080:93.184.216.34",
+            UrlGuard.curlResolveArg(URI("http://example.com:8080/a"), listOf(public)),
+        )
+        val ipv6 = InetAddress.getByName("2606:4700:4700::1111")
+        assertEquals(
+            "example.com:443:[${ipv6.hostAddress}]",
+            UrlGuard.curlResolveArg(URI("https://example.com/"), listOf(ipv6)),
+        )
+        assertNull(UrlGuard.curlResolveArg(URI("http://127.0.0.1/"), listOf(public)))
+        assertNull(UrlGuard.curlResolveArg(URI("https://example.com/"), emptyList()))
     }
 
     @Test

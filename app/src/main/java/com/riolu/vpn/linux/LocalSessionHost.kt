@@ -32,7 +32,7 @@ internal class LocalSessionHost(
         workspaceId: String = WorkspaceDefaults.DEFAULT_ID,
         onEvent: (LinuxEvent) -> Unit,
     ): Boolean {
-        val (prootArgv, env) = host.buildCommand(argv, bindProc = false, workspaceId = workspaceId)
+        val (prootArgv, env) = host.buildCommand(argv, workspaceId = workspaceId)
         val envp = env.entries.map { (key, value) -> key + "=" + value }.toTypedArray()
         val started = runCatching {
             NativeExec.spawn(prootArgv.toTypedArray(), envp, cwd, cols, rows)

@@ -628,7 +628,7 @@ class LinuxEnv(private val context: Context) {
                 writePaths = listOf(tmpDir.absolutePath, workDir.absolutePath),
             )
             if (allowed) {
-                val (prootArgv, env) = host.buildCommand(argv, bindProc = true, fakeRoot = fakeRoot, workspaceId = resolvedWorkspaceId)
+                val (prootArgv, env) = host.buildCommand(argv, fakeRoot = fakeRoot, workspaceId = resolvedWorkspaceId)
                 val remote = client.open(prootArgv, env, hostCwd, cols, rows, capture)
                 if (remote != null) return@withContext remote
                 RioluLogger.w("LinuxEnv", "隔离服务未能打开会话，继续尝试可用模式")
@@ -644,7 +644,7 @@ class LinuxEnv(private val context: Context) {
             RioluLogger.w("LinuxEnv", "隔离服务未连接")
         }
         if (!allowLocalFallback) return@withContext null
-        // 终端页等用户主动操作的会话才允许降级；宿主进程里只绑 /dev，不暴露宿主 /proc
+        // 终端页等用户主动操作的会话才允许降级；宿主进程里同样只绑 /dev，不暴露宿主 /proc
         val id = "local-" + System.currentTimeMillis()
         val session = LinuxSession(id, local, LinuxSession.MODE_LOCAL, capture)
         val opened = local.open(id, argv, hostCwd, cols, rows, resolvedWorkspaceId) { event -> session.deliver(event) }

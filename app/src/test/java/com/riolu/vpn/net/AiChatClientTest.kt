@@ -1,10 +1,13 @@
 package com.riolu.vpn.net
 
+import com.riolu.vpn.core.agent.multimodal.EncodedMedia
+import com.riolu.vpn.core.agent.multimodal.MediaKind
 import com.riolu.vpn.core.model.AiToolCall
 import com.riolu.vpn.core.model.AiToolResult
 import com.riolu.vpn.core.model.AiToolRound
 import com.riolu.vpn.core.model.AiToolSpec
 import com.riolu.vpn.core.model.AiTurn
+import com.riolu.vpn.core.model.ChatAttachment
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatRole
 import org.json.JSONObject
@@ -486,4 +489,113 @@ class AiChatClientTest {
         assertTrue(assistant.has("reasoning_content"))
         assertEquals("", assistant.getString("reasoning_content"))
     }
+
+    @Test
+    fun 工具切片优先占用单轮图片预算并限制总图片数() {
+        val history = ChatMessage(
+            id = "u1",
+            role = ChatRole.User,
+            createdAt = 1L,
+            text = "看长图",
+            attachments = listOf(ChatAttachment("att-1", "shot.jpg", "image", "image/jpeg", 1000L)),
+        )
+        val round = AiToolRound(
+            calls = listOf(AiToolCall("c1", "code_execute", "{}")),
+            results = listOf(
+                AiToolResult(
+                    "c1",
+                    "code_execute",
+                    "已切八块",
+                    media = (1..8).map { toolImage("shot-s$it") },
+                ),
+            ),
+        )
+        val turn = AiTurn(
+            history = listOf(history),
+            tools = listOf(toolSpec()),
+            systemPrompt = "规则",
+            rounds = listOf(round),
+            media = listOf(toolImage("att-1")),
+        )
+        val messages = AiChatClient.buildOpenAiBody("mimo-v2.6-flash", turn).getJSONArray("messages")
+        var imageCount = 0
+        for (i in 0 until messages.length()) {
+            val content = messages.getJSONObject(i).optJSONArray("content") ?: continue
+            for (j in 0 until content.length()) {
+                if (content.getJSONObject(j).optString("type") == "image_url") imageCount++
+            }
+        }
+        assertEquals(8, imageCount)
+        val lastUser = (0 until messages.length())
+            .map { messages.getJSONObject(it) }
+            .last { it.optString("role") == "user" }
+        val caption = lastUser.getJSONArray("content").getJSONObject(0).getString("text")
+        assertTrue(caption.contains("shot-s8"))
+        assertFalse(caption.contains("att-1"))
+    }
+
+    @Test
+    fun 四协议请求都会附带工具结果里的切片图像() {
+        val round = AiToolRound(
+            calls = listOf(AiToolCall("c1", "code_execute", "{}")),
+            results = listOf(
+                AiToolResult(
+                    "c1",
+                    "code_execute",
+                    "已切两块",
+                    media = listOf(toolImage("shot-s1"), toolImage("shot-s2")),
+                ),
+            ),
+        )
+        val turn = AiTurn(
+            history = listOf(userMessage("看这张长图")),
+            tools = listOf(toolSpec()),
+            systemPrompt = "规则",
+            rounds = listOf(round),
+        )
+
+        val chatMessages = AiChatClient.buildOpenAiBody("mimo-v2.6-flash", turn).getJSONArray("messages")
+        val chatUser = (0 until chatMessages.length())
+            .map { chatMessages.getJSONObject(it) }
+            .last { it.optString("role") == "user" }
+        val chatBlocks = chatUser.getJSONArray("content")
+        assertEquals(2, (0 until chatBlocks.length()).count { chatBlocks.getJSONObject(it).optString("type") == "image_url" })
+
+        val responses = AiChatClient.buildResponsesBody("mimo-v2.6-flash", turn).getJSONArray("input")
+        val responseContent = (0 until responses.length())
+            .map { responses.getJSONObject(it) }
+            .mapNotNull { it.optJSONArray("content") }
+            .first { content -> (0 until content.length()).any { content.getJSONObject(it).optString("type") == "input_image" } }
+        assertEquals(2, (0 until responseContent.length()).count { responseContent.getJSONObject(it).optString("type") == "input_image" })
+
+        val anthropicMessages = AiChatClient.buildAnthropicBody("mimo-v2.6-flash", turn).getJSONArray("messages")
+        val anthropicUser = (0 until anthropicMessages.length())
+            .map { anthropicMessages.getJSONObject(it) }
+            .last { it.optString("role") == "user" }
+        val resultBlock = anthropicUser.getJSONArray("content").getJSONObject(0)
+        assertEquals("tool_result", resultBlock.getString("type"))
+        val resultContent = resultBlock.getJSONArray("content")
+        assertEquals(2, (0 until resultContent.length()).count { resultContent.getJSONObject(it).optString("type") == "image" })
+
+        val geminiContents = AiChatClient.buildGeminiBody("gemini-2.5-flash", turn).getJSONArray("contents")
+        val geminiUser = (0 until geminiContents.length())
+            .map { geminiContents.getJSONObject(it) }
+            .last { it.optString("role") == "user" }
+        val parts = geminiUser.getJSONArray("parts")
+        val functionIndex = (0 until parts.length()).first { parts.getJSONObject(it).has("functionResponse") }
+        val firstImageIndex = (0 until parts.length()).first { parts.getJSONObject(it).has("inlineData") }
+        assertTrue(firstImageIndex > functionIndex)
+        assertEquals(2, (0 until parts.length()).count { parts.getJSONObject(it).has("inlineData") })
+        assertTrue(parts.toString().contains("shot-s1"))
+    }
+
+    private fun toolImage(id: String) = EncodedMedia(
+        id = id,
+        originalName = "shot.jpg",
+        mimeType = "image/jpeg",
+        base64 = "QUJD",
+        kind = MediaKind.IMAGE,
+        width = 800,
+        height = 1200,
+    )
 }

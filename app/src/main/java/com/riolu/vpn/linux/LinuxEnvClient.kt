@@ -110,7 +110,7 @@ class LinuxEnvClient(private val context: Context) : SessionTransport {
     /**
      * 问一下隔离进程能不能读到 rootfs 与运行时库、能不能写工作目录。
      *
-     * 隔离进程是另一个 uid，拿不到权限时由调用方决定是否允许退回宿主进程，
+     * 独立进程与应用共享 UID；这里只探测文件是否可访问，失败时由调用方决定是否退回宿主进程，
      * 免得一路把失败的 proot 启动当成终端里的报错。
      */
     fun canAccess(readPaths: List<String>, writePaths: List<String>): Boolean {

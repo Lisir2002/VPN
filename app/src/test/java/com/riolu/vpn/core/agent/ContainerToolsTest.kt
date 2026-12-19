@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import java.net.InetAddress
 import org.junit.Test
 import org.json.JSONObject
 import com.riolu.vpn.core.agent.multimodal.PixelRect
@@ -50,16 +51,19 @@ class ContainerToolsTest {
     }
 
     @Test
-    fun 容器HTTP命令包含wget请求与结果标记() {
+    fun 容器HTTP命令包含curl请求和固定地址与结果标记() {
         val script = ContainerHttp.buildCommand(
-            url = "https://example.com/search?q=a b",
+            url = "https://example.com/search?q=a%20b",
             method = "POST",
             body = "{\"hello\":\"世界\"}",
             headers = mapOf("Content-Type" to "application/json", "User-Agent" to "RioluVPN"),
+            pinnedAddresses = listOf(InetAddress.getByName("93.184.216.34")),
         )
-        assertTrue(script.contains("/usr/bin/wget -S"))
         assertTrue(script.contains("/usr/bin/curl"))
-        assertTrue(script.contains("--post-file"))
+        assertFalse(script.contains("/usr/bin/wget"))
+        assertTrue(script.contains("--resolve 'example.com:443:93.184.216.34'"))
+        assertTrue(script.contains("--proto '=http,https'"))
+        assertTrue(script.contains("--max-redirs 0"))
         assertTrue(script.contains("--data-binary"))
         assertTrue(script.contains("--header 'Content-Type: application/json'"))
         assertTrue(script.contains("mktemp -d"))

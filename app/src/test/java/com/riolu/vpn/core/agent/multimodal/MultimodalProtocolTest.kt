@@ -2,6 +2,9 @@ package com.riolu.vpn.core.agent.multimodal
 
 import com.riolu.vpn.core.agent.AttachmentStatus
 import com.riolu.vpn.core.agent.AttachmentType
+import com.riolu.vpn.core.model.AiToolCall
+import com.riolu.vpn.core.model.AiToolResult
+import com.riolu.vpn.core.model.AiToolRound
 import com.riolu.vpn.core.model.ChatAttachment
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatRole
@@ -138,6 +141,34 @@ class MultimodalProtocolTest {
         )
         val plan = ImageBudget.plan(history) { encoded[it.id] }
         assertTrue(plan.keptByMessage.isEmpty())
+    }
+
+    // —— 工具结果图片预算 ——
+
+    @Test
+    fun `工具结果图片按最新优先并复用单轮上限`() {
+        val oldRound = AiToolRound(
+            calls = listOf(AiToolCall("c1", "code_execute", "{}")),
+            results = listOf(
+                AiToolResult("c1", "code_execute", "旧切片", media = listOf(media("old-s1"))),
+            ),
+        )
+        val newRound = AiToolRound(
+            calls = listOf(AiToolCall("c2", "code_execute", "{}")),
+            results = listOf(
+                AiToolResult(
+                    "c2",
+                    "code_execute",
+                    "新切片",
+                    media = (1..9).map { media("new-s$it") },
+                ),
+            ),
+        )
+        val plan = ToolMediaBudget.plan(listOf(oldRound, newRound))
+        assertEquals(ImageBudget.MAX_IMAGES_PER_TURN, plan.keptFor("c2").size)
+        assertTrue(plan.keptFor("c1").isEmpty())
+        assertEquals(1, plan.omittedFor("c2"))
+        assertEquals(1, plan.omittedFor("c1"))
     }
 
     // —— 错误分类 ——

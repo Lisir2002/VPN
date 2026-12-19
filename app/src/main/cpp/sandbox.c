@@ -5,7 +5,8 @@
  * 子进程用不到挂载、改根目录、切换命名空间这类能影响宿主环境的调用，
  * 把它们拦掉，跑偏的子进程就破坏不了宿主的环境。
  * proot 靠 ptrace 与跨进程内存读写来拦截系统调用、改写路径，
- * 这几个必须放行，否则 proot 根本起不来。
+ * 这几个必须放行，否则 proot 根本起不来。注意：该过滤不是 UID 隔离边界，
+ * 应用主进程在启动时另通过 PR_SET_DUMPABLE=0 阻止 guest 附加/读写主进程内存。
  */
 #include <jni.h>
 #include <unistd.h>
@@ -64,6 +65,22 @@ static const int kDeniedSyscalls[] = {
     __NR_perf_event_open, __NR_bpf, __NR_userfaultfd,
     __NR_personality, __NR_settimeofday, __NR_clock_settime, __NR_clock_adjtime, __NR_adjtimex,
     __NR_acct, __NR_quotactl, __NR_execveat,
+    /* 以下调用可能绕过 proot 的路径翻译或异步发起文件访问，本地环境用不到，一并拒绝 */
+#ifdef __NR_openat2
+    __NR_openat2,
+#endif
+#ifdef __NR_io_uring_setup
+    __NR_io_uring_setup,
+#endif
+#ifdef __NR_io_uring_enter
+    __NR_io_uring_enter,
+#endif
+#ifdef __NR_io_uring_register
+    __NR_io_uring_register,
+#endif
+#ifdef __NR_pidfd_getfd
+    __NR_pidfd_getfd,
+#endif
 };
 
 /* 组装规则用的缓冲 */
@@ -232,4 +249,18 @@ Java_com_riolu_vpn_linux_NativeExec_installChildSandbox(JNIEnv *env, jobject thi
     (void)flags;
 
     return riolu_install_sandbox() == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+/*
+ * 主进程侧防护：禁止同 UID 的其他进程（含本地 Linux 环境里的 guest）通过
+ * ptrace / process_vm_readv / process_vm_writev 附加并读写当前进程内存。
+ * 子进程 execve 后 dumpable 会恢复默认值，不影响 proot 跟踪自己的子进程。
+ */
+JNIEXPORT jboolean JNICALL
+Java_com_riolu_vpn_linux_NativeExec_protectHostProcess(JNIEnv *env, jobject thiz, jint reserved) {
+    (void)env;
+    (void)thiz;
+    (void)reserved;
+
+    return prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0 ? JNI_TRUE : JNI_FALSE;
 }

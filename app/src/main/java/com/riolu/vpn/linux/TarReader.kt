@@ -94,7 +94,7 @@ internal object TarReader {
                     // 同名符号链接先删掉，避免把目录权限改到链接指向的位置
                     deleteIfSymlink(outFile)
                     outFile.mkdirs()
-                    // 隔离进程拿着另一个 uid，目录必须允许它进入和读取
+                    // 目录保持其他用户可读可执行，兼容独立进程布局与历史 rootfs 权限
                     outFile.setReadable(true, false)
                     outFile.setExecutable(true, false)
                     if (header.mode and OTHER_WRITE_BIT != 0) {
