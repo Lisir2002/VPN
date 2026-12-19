@@ -10,6 +10,7 @@ import com.riolu.vpn.data.NodeRepository
 import com.riolu.vpn.data.Repository
 import com.riolu.vpn.data.RoutingRepository
 import com.riolu.vpn.data.WorkspaceRepository
+import com.riolu.vpn.linux.NativeExec
 import com.riolu.vpn.log.CrashHandler
 import com.riolu.vpn.log.Diagnostics
 import com.riolu.vpn.log.RioluLogger
@@ -32,6 +33,8 @@ class RioluApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // 本地 Linux 环境与主进程共享 UID：尽早禁止 guest 通过 ptrace / process_vm_* 附加主进程
+        runCatching { NativeExec.protectHostProcess() }
         // 日志与崩溃捕获要在任何业务初始化之前就位
         RioluLogger.init(this)
         // 公式渲染依赖的应用上下文；ContentProvider 也会初始化一次，这里再兜底一次

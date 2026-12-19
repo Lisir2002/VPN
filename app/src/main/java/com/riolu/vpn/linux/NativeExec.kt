@@ -96,6 +96,15 @@ object NativeExec {
     }
 
     /**
+     * 禁止同 UID 进程（包括本地 Linux 环境里的 guest）用 ptrace / process_vm_*
+     * 附加并读写当前进程内存。应用启动早期调用一次即可。
+     */
+    fun protectHostProcess(): Boolean {
+        if (!loaded) return false
+        return protectHostProcess(RESERVED)
+    }
+
+    /**
      * 原生库没加载成功时抛出中文提示。
      *
      * 直接调用原生方法会得到 UnsatisfiedLinkError，
@@ -148,6 +157,8 @@ object NativeExec {
     private external fun closeFd(fd: Int, reserved: Int)
 
     private external fun installChildSandbox(reserved: Int): Boolean
+
+    private external fun protectHostProcess(reserved: Int): Boolean
 
     /** 原生库名，对应 CMake 里的 riolu_exec 目标 */
     private const val LIBRARY_NAME = "riolu_exec"

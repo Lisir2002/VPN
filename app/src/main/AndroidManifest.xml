@@ -60,8 +60,10 @@
                 android:value="vpn_tunnel" />
         </service>
 
-        <!-- 本地 Linux 环境：跑在独立的私有进程里，与主进程隔离崩溃和阻塞；
-             不使用 isolatedProcess，否则系统会给它单独 uid 并拒绝读取应用目录里的 rootfs -->
+        <!-- 本地 Linux 环境：跑在独立私有进程里，只隔离崩溃和阻塞，不是 uid 安全边界；
+             与应用主进程共享同一 UID，因此不能把它当作对抗恶意命令的沙箱。
+             不使用 isolatedProcess：系统会给它单独 uid 并拒绝读取应用目录里的 rootfs；
+             proot 侧已不再绑定宿主 /proc。 -->
         <service
             android:name=".linux.LinuxEnvService"
             android:exported="false"

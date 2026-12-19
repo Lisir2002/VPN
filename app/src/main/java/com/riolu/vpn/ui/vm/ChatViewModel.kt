@@ -1106,7 +1106,7 @@ class ChatViewModel(
                     when (execution.state) {
                         CodeExecutionState.COMPLETED -> {
                             ledger.complete(execution.output)
-                            outcome = ToolOutcome(execution.output, false)
+                            outcome = ToolOutcome(execution.output, false, execution.media)
                             decision = CodeSuspendDecision.CONTINUE
                             break
                         }
@@ -1165,7 +1165,7 @@ class ChatViewModel(
                     durationMs = System.currentTimeMillis() - started,
                 )
                 publishOps(opsId, items)
-                results += AiToolResult(call.id, call.name, outcome.output, outcome.isError)
+                results += AiToolResult(call.id, call.name, outcome.output, outcome.isError, outcome.media)
                 recordCallHistory(call.name, args, outcome, callHistory)
                 return@forEachIndexed
             }
@@ -1253,7 +1253,7 @@ class ChatViewModel(
                 durationMs = System.currentTimeMillis() - started,
             )
             publishOps(opsId, items)
-            results += AiToolResult(call.id, call.name, outcome.output, outcome.isError)
+            results += AiToolResult(call.id, call.name, outcome.output, outcome.isError, outcome.media)
             if (!outcome.isError) loopState.record(call, args)
             recordCallHistory(call.name, args, outcome, callHistory)
         }

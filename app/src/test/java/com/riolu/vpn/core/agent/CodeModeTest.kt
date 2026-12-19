@@ -1,5 +1,8 @@
 package com.riolu.vpn.core.agent
 
+import com.riolu.vpn.core.agent.multimodal.EncodedMedia
+import com.riolu.vpn.core.agent.multimodal.ImageBudget
+import com.riolu.vpn.core.agent.multimodal.MediaKind
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -106,6 +109,30 @@ class CodeModeTest {
         )
         assertFalse(generic.isError)
         assertEquals("list_dir:src", generic.output.trim())
+    }
+
+    @Test
+    fun 工具返回的图片随脚本结果带出并按单轮上限截断() {
+        val images = (1..10).map { index ->
+            EncodedMedia(
+                id = "shot-s$index",
+                originalName = "shot.jpg",
+                mimeType = "image/jpeg",
+                base64 = "QUJD",
+                kind = MediaKind.IMAGE,
+                width = 800,
+                height = 1200,
+            )
+        }
+        val result = run(
+            """var out = tools.image_slice({id: "att-1"}); return "sliced";""",
+            invoke = { _, _ -> ToolOutcome("已生成 10 块切片", false, images) },
+        )
+        assertFalse(result.isError)
+        assertEquals("sliced", result.output.lines().first())
+        assertEquals(ImageBudget.MAX_IMAGES_PER_TURN, result.media.size)
+        assertEquals("shot-s1", result.media.first().id)
+        assertTrue(result.output.contains("未附 2 张"))
     }
 
     @Test

@@ -22,6 +22,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
@@ -39,7 +40,7 @@ internal class WebSearchHost(
     private val mobileUserAgent: String,
     private val workspaceId: suspend () -> String,
     private val taskId: suspend () -> String,
-    private val isAllowedPublicUrl: (String) -> Boolean,
+    private val resolvePins: suspend (String) -> List<String>,
     private val fetchTextRetry: suspend (String, Map<String, String>, String, String?, Int) -> String,
 ) {
 
@@ -401,8 +402,7 @@ internal class WebSearchHost(
         maxBytes: Long = 8L * 1024L * 1024L,
     ): File {
         ContainerHttp.validateHeaders(headers)?.let { throw IllegalArgumentException(it) }
-        if (!isAllowedPublicUrl(url)) throw IllegalArgumentException("地址不合法或不在允许范围")
-        linux.ensureCurl()
+        if (!linux.ensureCurl()) throw IllegalStateException("容器内缺少 curl 且安装失败，无法下载搜索页")
         val workspaceId = workspaceId()
         val taskId = taskId()
         val hostDir = File(ScratchWorkspace.ensureTask(linux.workDir(workspaceId), taskId), ScratchWorkspace.LOGS_DIR)
@@ -414,13 +414,53 @@ internal class WebSearchHost(
             "--header " + ContainerFiles.quote("$key: $value")
         }
         val headerPart = if (headerArgs.isBlank()) "" else "$headerArgs "
-        val command = "curl -sS -L --connect-timeout 10 --max-time 25 $headerPart" +
-            "-o " + ContainerFiles.quote(containerFile) + " " + ContainerFiles.quote(url)
-        val result = linux.run(command, 60_000L)
-        if (result.exitCode != 0 || !hostFile.isFile) {
+        var current = url
+        var hops = 0
+        try {
+            while (true) {
+                val pinArgs = resolvePins(current)
+                val pinPart = if (pinArgs.isEmpty()) "" else pinArgs.joinToString(" ") + " "
+                val command = """
+                    set +e
+                    d=${'$'}(mktemp -d /tmp/riolu-search.XXXXXX 2>/dev/null) || exit 1
+                    trap 'rm -rf "${'$'}d"' EXIT
+                    code=${'$'}(/usr/bin/curl -sS --connect-timeout 10 --max-time 25 --proto '=http,https' --max-redirs 0 --max-filesize $maxBytes $pinPart$headerPart-o ${ContainerFiles.quote(containerFile)} -D "${'$'}d/hdr" -w '%{http_code}' -- ${ContainerFiles.quote(current)} 2>"${'$'}d/err")
+                    rc=${'$'}?
+                    if [ ${'$'}rc -ne 0 ]; then echo "__RIOLU_DL_ERROR__"; tail -c 300 "${'$'}d/err"; exit 1; fi
+                    printf '__RIOLU_DL_CODE__%s\n' "${'$'}code"
+                    cat "${'$'}d/hdr"
+                """.trimIndent()
+                val result = linux.run(command, 60_000L)
+                if (result.exitCode != 0 || !hostFile.isFile) {
+                    val detail = result.output.replace("__RIOLU_DL_ERROR__", "").trim().take(300)
+                        .ifEmpty { "退出码 " + result.exitCode }
+                    throw IllegalStateException("下载搜索页失败：" + detail)
+                }
+                val normalizedOutput = result.output.replace("\r\n", "\n")
+                val codeLine = normalizedOutput.lineSequence().firstOrNull { it.startsWith("__RIOLU_DL_CODE__") }
+                    ?: throw IllegalStateException("下载搜索页失败：容器没有返回状态码")
+                val status = codeLine.removePrefix("__RIOLU_DL_CODE__").trim().toIntOrNull()
+                    ?: throw IllegalStateException("下载搜索页失败：无法解析状态码")
+                if (status in 200..299) break
+                if (status in 300..399) {
+                    if (hops >= 5) throw IllegalStateException("下载搜索页失败：重定向次数过多")
+                    val headerText = normalizedOutput.lines()
+                        .dropWhile { !it.startsWith("__RIOLU_DL_CODE__") }
+                        .drop(1)
+                        .joinToString("\n")
+                    val location = Regex("(?im)^location:\\s*(.+?)\\s*$").findAll(headerText)
+                        .map { it.groupValues[1] }.lastOrNull()
+                        ?: throw IllegalStateException("下载搜索页失败：HTTP $status 没有 Location 响应头")
+                    current = runCatching { URI(current).resolve(location.trim()).toString() }.getOrNull()
+                        ?: throw IllegalStateException("下载搜索页失败：重定向地址无效")
+                    hops++
+                    continue
+                }
+                throw IllegalStateException("下载搜索页失败：HTTP $status")
+            }
+        } catch (error: Throwable) {
             runCatching { hostFile.delete() }
-            val detail = result.output.trim().take(300).ifEmpty { "退出码 " + result.exitCode }
-            throw IllegalStateException("下载搜索页失败：" + detail)
+            throw error
         }
         if (hostFile.length() > maxBytes) {
             val tooLarge = hostFile.length()

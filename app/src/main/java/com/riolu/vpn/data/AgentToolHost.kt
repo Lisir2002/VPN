@@ -51,6 +51,7 @@ import com.riolu.vpn.linux.ocr.OcrStatus
 import com.riolu.vpn.core.agent.MemoryRecord
 import com.riolu.vpn.core.agent.multimodal.AndroidImageEncoder
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
+import com.riolu.vpn.core.agent.multimodal.ImageBudget
 import com.riolu.vpn.core.agent.multimodal.MediaTier
 import com.riolu.vpn.core.agent.multimodal.PixelRect
 import com.riolu.vpn.core.agent.multimodal.SlicePlan
@@ -93,7 +94,9 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.net.InetAddress
 import java.net.URI
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Date
@@ -171,7 +174,7 @@ class AgentToolHost(
         mobileUserAgent = mobileUserAgent,
         workspaceId = { currentWorkspaceId() },
         taskId = { currentTaskId() },
-        isAllowedPublicUrl = { raw -> parseHttpUri(raw)?.let(::isAllowedHttpUri) == true },
+        resolvePins = { raw -> resolveCurlPins(raw) },
         fetchTextRetry = { url, headers, method, body, attempts ->
             fetchPublicTextRetry(url, headers, method, body, attempts)
         },
@@ -958,7 +961,16 @@ class AgentToolHost(
             var hops = 0
             var finalStatus = 0
             while (true) {
-                val command = "code=\$(/usr/bin/curl -sS --max-time 60 --max-filesize " + ContainerFiles.DOWNLOAD_MAX_BYTES +
+                val addresses = try {
+                    resolvePublicAddresses(current)
+                } catch (error: Throwable) {
+                    error.rethrowIfCancellation()
+                    return ToolOutcome("下载失败：" + (error.message ?: "目标地址不在允许范围"), true)
+                }
+                val resolveArg = UrlGuard.curlResolveArg(current, addresses)
+                val resolvePart = if (resolveArg == null) "" else "--resolve " + ContainerFiles.quote(resolveArg) + " "
+                val command = "code=\$(/usr/bin/curl -sS --max-time 60 --proto '=http,https' --max-redirs 0 --max-filesize " + ContainerFiles.DOWNLOAD_MAX_BYTES +
+                    " " + resolvePart +
                     " -A " + ContainerFiles.quote(mobileUserAgent) +
                     " -o " + ContainerFiles.quote(bodyFile) +
                     " -D " + ContainerFiles.quote(headerFile) +
@@ -1043,7 +1055,13 @@ class AgentToolHost(
         var currentBody = body
         var hops = 0
         while (true) {
-            val (response, error) = containerHttpOnce(current.toString(), currentMethod, currentBody, headers)
+            val addresses = try {
+                resolvePublicAddresses(current)
+            } catch (error: Throwable) {
+                error.rethrowIfCancellation()
+                return ToolOutcome("请求失败：" + (error.message ?: "目标地址不在允许范围"), true)
+            }
+            val (response, error) = containerHttpOnce(current.toString(), currentMethod, currentBody, headers, addresses)
             if (response == null) {
                 return ToolOutcome("请求失败：" + error.ifEmpty { "未知原因" }, true)
             }
@@ -1087,9 +1105,11 @@ class AgentToolHost(
         method: String,
         body: String?,
         headers: Map<String, String>,
+        pinnedAddresses: List<InetAddress>,
     ): Pair<ContainerHttpResponse?, String> {
-        linux.ensureCurl()
-        val script = ContainerHttp.buildCommand(url, method, body, headers)
+        if (!linux.ensureCurl()) return null to "容器内缺少 curl 且安装失败，无法校验目标地址"
+        val script = runCatching { ContainerHttp.buildCommand(url, method, body, headers, pinnedAddresses) }
+            .getOrElse { error -> return null to (error.message ?: "请求命令构造失败") }
         val result = linux.run(script, 60_000L)
         val parsed = ContainerHttp.parseOutput(result.output)
         if (parsed != null) return parsed to ""
@@ -1115,6 +1135,85 @@ class AgentToolHost(
         val host = uri.host ?: return false
         if (UrlGuard.isBlockedHostName(host)) return false
         return !UrlGuard.isBlockedLiteralHost(host)
+    }
+
+    /**
+     * 解析并校验目标地址：IP 字面量直接判定；域名走容器内 DoH（按 IP 固定解析服务），
+     * 再要求全部解析结果都是公网单播地址。解析失败或结果含内网地址时抛出异常。
+     */
+    private suspend fun resolvePublicAddresses(uri: URI): List<InetAddress> {
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") throw IllegalArgumentException("地址不合法")
+        val host = uri.host ?: throw IllegalArgumentException("地址不合法")
+        if (UrlGuard.isBlockedHostName(host)) {
+            throw IllegalArgumentException("不允许访问本机或内网地址：" + host)
+        }
+        val normalized = host.trim().trimEnd('.').removeSurrounding("[", "]")
+        val literal = UrlGuard.parseLiteralHost(normalized)
+        if (literal != null) {
+            if (!UrlGuard.isPublicAddress(literal)) {
+                throw IllegalArgumentException("不允许访问本机或内网地址：" + host)
+            }
+            return listOf(literal)
+        }
+        if (normalized.isEmpty() || normalized.contains(':') || normalized.length > 253 ||
+            normalized.any { it.code > 127 || it.isWhitespace() }
+        ) {
+            throw IllegalArgumentException("域名不合法：" + host)
+        }
+        val addresses = resolveHostViaDoH(normalized)
+        if (UrlGuard.isBlockedResolved(addresses)) {
+            throw IllegalArgumentException("域名解析到本机、内网或保留地址：" + host)
+        }
+        return addresses
+    }
+
+    /**
+     * 在容器里通过固定 IP 的 DoH 服务解析域名，绕开 VPN fake-ip，避免解析结果被误判或绕过。
+     * A 记录为空时再查 AAAA；所有线路都失败时失败关闭，绝不退回系统解析。
+     */
+    private suspend fun resolveHostViaDoH(host: String): List<InetAddress> {
+        if (!linux.ensureCurl()) throw IllegalStateException("容器内缺少 curl，无法校验域名解析结果")
+        val encoded = runCatching { URLEncoder.encode(host, "UTF-8") }
+            .getOrElse { throw IllegalArgumentException("域名不合法：" + host) }
+        val endpoints = listOf(
+            Triple("dns.alidns.com", "223.5.5.5", "https://dns.alidns.com/dns-query"),
+            Triple("dns.alidns.com", "223.6.6.6", "https://dns.alidns.com/dns-query"),
+            Triple("doh.pub", "1.12.12.12", "https://doh.pub/dns-query"),
+            Triple("doh.pub", "120.53.53.53", "https://doh.pub/dns-query"),
+        )
+        var lastReason = "无解析结果"
+        for (recordType in listOf(1, 28)) {
+            for ((endpointHost, endpointIp, endpointUrl) in endpoints) {
+                val query = endpointUrl + "?name=" + encoded + "&type=" + if (recordType == 1) "A" else "AAAA"
+                val command = "/usr/bin/curl -sS --connect-timeout 6 --max-time 12 --proto '=https' --resolve " +
+                    ContainerFiles.quote("$endpointHost:443:$endpointIp") +
+                    " -H 'accept: application/dns-json' " + ContainerFiles.quote(query)
+                val result = linux.run(command, 20_000L)
+                if (result.exitCode != 0) {
+                    lastReason = result.output.trim().take(160).ifEmpty { "curl 退出码 " + result.exitCode }
+                    continue
+                }
+                val parsed = UrlGuard.parseDoHJson(result.output, recordType) ?: continue
+                if (parsed.status != 0) {
+                    lastReason = "DNS 状态 " + parsed.status
+                    if (parsed.status == 3) throw IllegalArgumentException("域名不存在：" + host)
+                    continue
+                }
+                if (parsed.addresses.isNotEmpty()) return parsed.addresses
+                // 该线路返回成功但没有对应类型记录，换 AAAA 类型继续查
+                break
+            }
+        }
+        throw IllegalStateException("无法解析目标域名：" + host + "（" + lastReason + "）")
+    }
+
+    /** 校验目标 URL 并返回 curl --resolve 参数片段；IP 字面量无需固定解析结果 */
+    private suspend fun resolveCurlPins(raw: String): List<String> {
+        val uri = parseHttpUri(raw) ?: throw IllegalArgumentException("地址不合法")
+        val addresses = resolvePublicAddresses(uri)
+        val arg = UrlGuard.curlResolveArg(uri, addresses) ?: return emptyList()
+        return listOf("--resolve", ContainerFiles.quote(arg))
     }
 
     override suspend fun apkTool(action: String, packages: String): ToolOutcome {
@@ -1609,7 +1708,8 @@ class AgentToolHost(
         val source = File(root, record.relativePath)
         if (!adapter.ready()) {
             meta.put("ocr.status", OcrStatus.Failed.name)
-            meta.put("ocr.failures", JSONArray(listOf("OCR 运行时与模型产物尚未就绪，无法识别文字")))
+            meta.put("ocr.failures", JSONArray(listOf("OCR 为可选组件，当前运行时与模型产物未就绪；读图不依赖 OCR，可直接查看多模态图像")))
+            meta.put("ocr.note", "OCR 是可选文字通道；原图与切片已作为多模态图像直接发送，长图看不清时用 image_slice 切分或 ROI 裁剪后直接查看切片图像。")
             return
         }
         if (!source.isFile) {
@@ -1684,10 +1784,17 @@ class AgentToolHost(
         val sliceDir = File(root, "slices/${record.id}")
         sliceDir.mkdirs()
         val slices = mutableListOf<SliceRecord>()
+        val mediaForTurn = mutableListOf<EncodedMedia>()
         var totalBytes = 0L
         rects.forEachIndexed { index, rect ->
+            // ROI 按坐标生成独立 id，避免覆盖之前整图切分出的第 1 块
+            val sliceId = if (region != null) {
+                "${record.id}-roi-${rect.x}-${rect.y}-${rect.width}x${rect.height}"
+            } else {
+                "${record.id}-s${index + 1}"
+            }
             val encoded = imageEncoder.encodeCrop(
-                loaded, rect, "${record.id}-s${index + 1}", record.originalName,
+                loaded, rect, sliceId, record.originalName, MediaTier.SLICE,
             ) ?: run {
                 imageEncoder.release(loaded)
                 return ToolOutcome("第 ${index + 1} 块编码失败，请检查图片是否损坏。", true)
@@ -1698,7 +1805,7 @@ class AgentToolHost(
                 imageEncoder.release(loaded)
                 return ToolOutcome("切片总字节超出上限 ${SlicePlan.MAX_TOTAL_BYTES}，请缩小区域或减少块数。", true)
             }
-            val file = File(sliceDir, "${record.id}-s${index + 1}.jpg")
+            val file = File(sliceDir, "${sliceId}.jpg")
             file.writeBytes(bytes)
             val (overlapTop, overlapBottom) = SlicePlan.overlapInfo(index, rects.size, overlapY)
             slices += SliceRecord(
@@ -1720,6 +1827,8 @@ class AgentToolHost(
                 relativePath = file.relativeTo(root).path,
                 createdAt = System.currentTimeMillis(),
             )
+            // 切片图像直接进入本轮工具结果；单次请求最多随附 8 张，避免把整张长图全量塞给模型
+            if (mediaForTurn.size < ImageBudget.MAX_IMAGES_PER_TURN) mediaForTurn += media
         }
         imageEncoder.release(loaded)
         store.upsertAll(slices)
@@ -1728,12 +1837,23 @@ class AgentToolHost(
             "- [${slice.id}] 第 ${slice.index} 块 · 坐标 (${slice.x}, ${slice.y}) · ${slice.width}x${slice.height}" +
                 " · 上重叠 ${slice.overlapTop}px / 下重叠 ${slice.overlapBottom}px · ${formatBytes(slice.size)} · ${slice.mime}"
         }
-        val note = if (region != null) {
-            "ROI 裁剪结果可按切片 id 随多模态请求读取。"
+        val modeNote = if (region != null) {
+            "ROI 裁剪完成。"
         } else {
-            "长图切片按块高与重叠切分；当前未接入文字行边界检测，边界可能落在行附近。切片可按 id 随多模态请求读取。"
+            "长图切片按块高与重叠切分；当前未接入文字行边界检测，边界可能落在行附近。"
         }
-        return ToolOutcome("已从 ${record.originalName} 生成 ${slices.size} 块切片：\n" + lines.joinToString("\n") + "\n" + note)
+        val omitted = slices.size - mediaForTurn.size
+        val mediaNote = if (omitted > 0) {
+            "本次已附上 ${mediaForTurn.size} 张切片图像，其余 $omitted 张因单次请求最多随附 ${ImageBudget.MAX_IMAGES_PER_TURN} 张未发送；" +
+                "可增大 block_height 减少块数，或按上面的坐标对原图调用 ROI 裁剪分批查看。读图不需要 OCR。"
+        } else {
+            "以上 ${mediaForTurn.size} 张切片图像已直接随本次工具结果发送给你，请直接查看图像内容，不需要再在容器里寻找 OCR 或重复切图。"
+        }
+        return ToolOutcome(
+            "已从 ${record.originalName} 生成 ${slices.size} 块切片：\n" + lines.joinToString("\n") + "\n" + modeNote + "\n" + mediaNote,
+            false,
+            mediaForTurn,
+        )
     }
 
     private fun statusLabel(status: String): String = when (status) {
@@ -2961,7 +3081,8 @@ class AgentToolHost(
         var currentBody = body
         var hops = 0
         while (true) {
-            val (response, error) = containerHttpOnce(current.toString(), currentMethod, currentBody, headers)
+            val addresses = resolvePublicAddresses(current)
+            val (response, error) = containerHttpOnce(current.toString(), currentMethod, currentBody, headers, addresses)
             if (response == null) throw IllegalStateException(error.ifEmpty { "请求失败" })
             val location = response.location
             if (response.status in redirectCodes && !location.isNullOrBlank()) {

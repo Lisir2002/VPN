@@ -175,7 +175,7 @@ class CodeModeRegistry(val tools: List<AgentTool>) {
             CodeToolMeta("attachment_extract", "附件与文件", "为附件生成模型友好产物：文本副本与语言标注、图像尺寸、压缩包安全条目清单；暂不支持的解析只说明原因。", listOf("提取附件", "文本副本", "图像尺寸", "压缩包清单", "解析文件", "可读副本", "attachment", "extract", "parse", "text"), true),
             CodeToolMeta("attachment_read", "附件与文件", "按行段读取单个文本/代码附件的归一化副本，超出范围的行被裁剪，二进制附件不提供正文。", listOf("读取附件", "分段读取", "代码片段", "行段", "文本副本", "attachment", "read", "segment", "lines", "text"), true),
             CodeToolMeta("attachment_import", "附件与文件", "把收件箱附件复制到当前工作区，可指定相对路径；覆盖、可执行内容与安装应用需用户确认。", listOf("导入工作区", "保存附件", "复制到工作区", "覆盖文件", "attachment", "import", "workspace", "copy", "save"), false),
-            CodeToolMeta("image_slice", "附件与文件", "长图按块高切分或按 ROI 裁剪局部，产物留附件缓存，返回切片 id、坐标、宽高与重叠信息。", listOf("切片", "裁剪", "长图", "截图", "局部", "ROI", "image", "slice", "crop", "tile"), true),
+            CodeToolMeta("image_slice", "附件与文件", "长图按块高切分或按 ROI 裁剪局部，返回切片 id、坐标、宽高与重叠信息，并把切片图像直接随工具结果送给多模态模型查看。", listOf("切片", "裁剪", "长图", "截图", "局部", "ROI", "image", "slice", "crop", "tile", "读图", "多模态"), true),
             CodeToolMeta("todo", "记忆与任务", "读取或写入当前任务清单，用于多步骤计划跟踪。", listOf("任务", "计划", "待办", "清单", "todo", "plan"), false),
             CodeToolMeta("scratch", "记忆与任务", "查看当前任务临时目录占用与临时记忆摘要，或清理临时目录（需审批）。", listOf("临时目录", "草稿", "清理", "scratch", "tmp"), false),
             CodeToolMeta("task_memory", "记忆与任务", "读写当前任务的临时记忆（目标、已验证结论、下一步和产物），跨轮次与上下文压缩保留。", listOf("临时记忆", "任务记忆", "任务进度", "工作笔记", "草稿", "task_memory", "scratch", "memory", "progress"), false),

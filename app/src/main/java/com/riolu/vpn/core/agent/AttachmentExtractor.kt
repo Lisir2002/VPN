@@ -125,7 +125,7 @@ object AttachmentExtractor {
 
     /** 各类型当前可提供的产物与尚未支持的原因，供 inspect/extract 统一展示 */
     fun capabilityNote(record: AttachmentRecord): String = when (record.mainType) {
-        AttachmentType.IMAGE -> "已读取尺寸并保留原件路径；OCR 识别待模型包与运行时就绪，未就绪时只报状态不生成文本；长图可用 image_slice 切分或裁剪局部查看。"
+        AttachmentType.IMAGE -> "原图作为多模态图像直接提供给模型；OCR 只是可选的文字识别通道，未就绪不影响读图。长图或细节看不清时用 image_slice 切分或 ROI 裁剪，切片图像会直接随下一次模型请求返回给模型查看，不需要在容器里寻找 OCR。"
         AttachmentType.TEXT -> "已生成 UTF-8 可读副本并标注语言；超长内容已截断到副本上限。"
         AttachmentType.ARCHIVE -> "已列出安全条目清单；解压到工作区需经确认，可执行内容不自动展开。"
         AttachmentType.DOCUMENT -> when (DocumentBodyExtractor.documentFormat(record.originalName)) {

@@ -4,10 +4,15 @@ import com.riolu.vpn.core.model.AiEndpoints
 import com.riolu.vpn.core.model.AiProtocol
 import com.riolu.vpn.core.model.AiProvider
 import com.riolu.vpn.core.model.AiToolCall
+import com.riolu.vpn.core.model.AiToolResult
+import com.riolu.vpn.core.model.AiToolRound
 import com.riolu.vpn.core.model.AiToolSpec
 import com.riolu.vpn.core.model.AiTurn
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
+import com.riolu.vpn.core.agent.multimodal.ImageBudget
 import com.riolu.vpn.core.agent.multimodal.ProtocolBlocks
+import com.riolu.vpn.core.agent.multimodal.ToolMediaBudget
+import com.riolu.vpn.core.agent.multimodal.ToolMediaPlan
 import com.riolu.vpn.core.model.ChatMessage
 import com.riolu.vpn.core.model.ChatRole
 import com.riolu.vpn.log.RioluLogger
@@ -220,6 +225,63 @@ object AiChatClient {
         return turn.media.filter { it.id in ids }
     }
 
+    /** 一次请求里的图片计划：历史附件与工具结果共用单轮上限，工具新切片优先占用预算 */
+    private data class TurnImagePlan(
+        val historyByMessage: Map<String, List<EncodedMedia>>,
+        val tool: ToolMediaPlan,
+    ) {
+        fun forMessage(message: ChatMessage): List<EncodedMedia> = historyByMessage[message.id].orEmpty()
+
+        /** 同一轮工具结果里随请求发送的图片；同一张切片重复出现时只附一次 */
+        fun forRound(round: AiToolRound): List<EncodedMedia> =
+            round.results.flatMap { tool.keptFor(it.callId) }.distinctBy { it.id }
+    }
+
+    private fun planTurnImages(turn: AiTurn): TurnImagePlan {
+        val tool = ToolMediaBudget.plan(turn.toolRounds())
+        var room = (ImageBudget.MAX_IMAGES_PER_TURN - tool.keptByResult.values.sumOf { it.size }).coerceAtLeast(0)
+        val history = linkedMapOf<String, List<EncodedMedia>>()
+        for (message in turn.history.asReversed()) {
+            if (room <= 0) break
+            val messageImages = imagesFor(turn, message)
+            if (messageImages.isEmpty()) continue
+            val accepted = messageImages.take(room)
+            if (accepted.isNotEmpty()) {
+                history[message.id] = accepted
+                room -= accepted.size
+            }
+        }
+        return TurnImagePlan(history, tool)
+    }
+
+    /** 工具结果文本；图片因单轮预算被省略时在文本尾部说明，不让模型误以为已经看过 */
+    private fun resultOutput(result: AiToolResult?, plan: ToolMediaPlan): String {
+        val base = result?.output ?: "工具没有返回结果"
+        val omitted = result?.let { plan.omittedFor(it.callId) } ?: 0
+        if (omitted <= 0) return base
+        return base +
+            "\n（本轮请求图片上限 " + ImageBudget.MAX_IMAGES_PER_TURN + " 张（含历史附件），此结果另有 " + omitted +
+            " 张未附；未附图片请缩小 ROI 或增大 block_height 后重新调用 image_slice 查看。）"
+    }
+
+    /** 附在工具图片前的说明，让模型直接读图而不是回到容器里寻找 OCR */
+    private fun toolMediaCaption(images: List<EncodedMedia>): String = buildString {
+        append("以下图像是工具本轮返回的图片内容，已直接作为多模态输入附上。请直接查看这些图像作答，不要再到容器里寻找 OCR 或重复切图：\n")
+        images.forEach { image ->
+            append("- [")
+            append(image.id)
+            append("] ")
+            append(image.originalName)
+            if (image.width > 0 && image.height > 0) {
+                append(" · ")
+                append(image.width)
+                append('x')
+                append(image.height)
+            }
+            append('\n')
+        }
+    }
+
     /** 把历史消息合并成角色交替的文本对：同角色相邻的消息并成一条，空消息丢掉 */
     private fun mergeHistory(history: List<ChatMessage>): List<Pair<ChatRole, String>> {
         val merged = mutableListOf<Pair<ChatRole, String>>()
@@ -242,13 +304,14 @@ object AiChatClient {
 
     internal fun buildOpenAiBody(model: String, turn: AiTurn): JSONObject {
         val messages = JSONArray()
+        val turnImages = planTurnImages(turn)
         val system = turn.systemPrompt.trim()
         if (system.isNotEmpty()) {
             messages.put(JSONObject().put("role", "system").put("content", system))
         }
         turn.history.forEach { message ->
             val text = message.text.trim()
-            val images = imagesFor(turn, message)
+            val images = turnImages.forMessage(message)
             if (text.isEmpty() && images.isEmpty()) return@forEach
             messages.put(
                 JSONObject().apply {
@@ -295,7 +358,17 @@ object AiChatClient {
                         JSONObject().apply {
                             put("role", "tool")
                             put("tool_call_id", call.id)
-                            put("content", result?.output ?: "工具没有返回结果")
+                            put("content", resultOutput(result, turnImages.tool))
+                        },
+                    )
+                }
+                // OpenAI Chat 的 tool 消息只能放文本；工具返回的图片紧跟在全部工具结果之后，用 user 内容块送入视觉上下文
+                val images = turnImages.forRound(round)
+                if (images.isNotEmpty()) {
+                    messages.put(
+                        JSONObject().apply {
+                            put("role", "user")
+                            put("content", ProtocolBlocks.openAiChat(toolMediaCaption(images), images))
                         },
                     )
                 }
@@ -340,9 +413,10 @@ object AiChatClient {
 
     internal fun buildResponsesBody(model: String, turn: AiTurn): JSONObject {
         val input = JSONArray()
+        val turnImages = planTurnImages(turn)
         turn.history.forEach { message ->
             val text = message.text.trim()
-            val images = imagesFor(turn, message)
+            val images = turnImages.forMessage(message)
             if (text.isEmpty() && images.isEmpty()) return@forEach
             val isUser = message.role == ChatRole.User
             // 助手历史只回传文本条目；图像属于用户输入，不进助手块
@@ -451,7 +525,18 @@ object AiChatClient {
                     JSONObject().apply {
                         put("type", "function_call_output")
                         put("call_id", call.id)
-                        put("output", result?.output ?: "工具没有返回结果")
+                        put("output", resultOutput(result, turnImages.tool))
+                    },
+                )
+            }
+            // Responses 兼容端点对 function_call_output 数组形态支持不一，统一在工具结果之后追加带 input_image 的用户消息
+            val images = turnImages.forRound(round)
+            if (images.isNotEmpty()) {
+                input.put(
+                    JSONObject().apply {
+                        put("type", "message")
+                        put("role", "user")
+                        put("content", ProtocolBlocks.responses(toolMediaCaption(images), images))
                     },
                 )
             }
@@ -493,6 +578,7 @@ object AiChatClient {
 
     internal fun buildAnthropicBody(model: String, turn: AiTurn): JSONObject {
         val messages = JSONArray()
+        val turnImages = planTurnImages(turn)
         val history = turn.history
         if (history.isNotEmpty() && history.first().role == ChatRole.Assistant) {
             messages.put(
@@ -504,7 +590,7 @@ object AiChatClient {
         }
         history.forEach { message ->
             val text = message.text.trim()
-            val images = imagesFor(turn, message)
+            val images = turnImages.forMessage(message)
             if (text.isEmpty() && images.isEmpty()) return@forEach
             messages.put(
                 JSONObject().apply {
@@ -563,11 +649,21 @@ object AiChatClient {
                             JSONArray().apply {
                                 round.calls.forEach { call ->
                                     val result = round.results.firstOrNull { it.callId == call.id }
+                                    val output = resultOutput(result, turnImages.tool)
+                                    val images = result?.let { turnImages.tool.keptFor(it.callId) }.orEmpty()
                                     put(
                                         JSONObject().apply {
                                             put("type", "tool_result")
                                             put("tool_use_id", call.id)
-                                            put("content", result?.output ?: "工具没有返回结果")
+                                            if (images.isNotEmpty()) {
+                                                // Anthropic 的 tool_result 支持图文内容块，切片直接作为工具结果的一部分送入视觉上下文
+                                                put(
+                                                    "content",
+                                                    ProtocolBlocks.anthropic(output + "\n" + toolMediaCaption(images), images),
+                                                )
+                                            } else {
+                                                put("content", output)
+                                            }
                                             if (result?.isError == true) put("is_error", true)
                                         },
                                     )
@@ -620,11 +716,12 @@ object AiChatClient {
         }
     }
 
-    private fun buildGeminiBody(model: String, turn: AiTurn): JSONObject {
+    internal fun buildGeminiBody(model: String, turn: AiTurn): JSONObject {
         val contents = JSONArray()
+        val turnImages = planTurnImages(turn)
         turn.history.forEach { message ->
             val text = message.text.trim()
-            val images = imagesFor(turn, message)
+            val images = turnImages.forMessage(message)
             if (text.isEmpty() && images.isEmpty()) return@forEach
             contents.put(
                 JSONObject().apply {
@@ -674,11 +771,17 @@ object AiChatClient {
                                                 "functionResponse",
                                                 JSONObject().apply {
                                                     put("name", call.name)
-                                                    put("response", JSONObject().put("result", result?.output ?: "工具没有返回结果"))
+                                                    put("response", JSONObject().put("result", resultOutput(result, turnImages.tool)))
                                                 },
                                             )
                                         },
                                     )
+                                }
+                                // Gemini 要求同一批工具结果收在同一个 user 轮，图片追加在全部 functionResponse 之后
+                                val images = turnImages.forRound(round)
+                                if (images.isNotEmpty()) {
+                                    val imageParts = ProtocolBlocks.gemini(toolMediaCaption(images), images)
+                                    for (i in 0 until imageParts.length()) put(imageParts.getJSONObject(i))
                                 }
                             },
                         )

@@ -1,6 +1,7 @@
 package com.riolu.vpn.core.agent
 
 import com.riolu.vpn.core.agent.text.TextNormalizer
+import com.riolu.vpn.core.agent.multimodal.EncodedMedia
 import com.riolu.vpn.core.agent.multimodal.PixelRect
 import com.riolu.vpn.core.agent.multimodal.SlicePlan
 import com.riolu.vpn.core.model.AiToolSpec
@@ -8,8 +9,16 @@ import com.riolu.vpn.core.model.ChatOpKind
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** 工具执行的结果：输出文本，以及这次执行是不是失败了 */
-data class ToolOutcome(val output: String, val isError: Boolean = false)
+/**
+ * 工具执行的结果：输出文本、这次执行是不是失败了，以及需要直接送进多模态模型上下文的图片。
+ *
+ * [media] 只在当前回答的工具往返里随请求发送，不写入消息库；工具文本仍负责给出切片 id、坐标等可追溯信息。
+ */
+data class ToolOutcome(
+    val output: String,
+    val isError: Boolean = false,
+    val media: List<EncodedMedia> = emptyList(),
+)
 
 /**
  * 一个可被模型调用的工具。
@@ -143,7 +152,7 @@ interface ToolHost {
     /** 按行段读取文本/代码附件的归一化副本；不读取二进制内容 */
     suspend fun attachmentRead(id: String, startLine: Int, endLine: Int): ToolOutcome
 
-    /** 长图切片或 ROI 裁剪；产物留在附件缓存，按切片 id 可被多模态链路读取 */
+    /** 长图切片或 ROI 裁剪；产物留在附件缓存，切片图像通过 [ToolOutcome.media] 直接进入下一轮多模态请求 */
     suspend fun imageSlice(
         id: String,
         region: PixelRect?,
@@ -302,7 +311,7 @@ object AgentTools {
             title = "读取文件",
             description = "在容器内按行分页读取文本文件，返回带行号的内容、总行数和下一次读取的 offset。" +
                 "工作目录内的文件传相对路径（如 note.txt，对应容器 /root/note.txt）；" +
-                "沙箱系统文件传容器内绝对路径（如 /etc/os-release、/proc/cpuinfo）。" +
+                "沙箱系统文件传容器内绝对路径（如 /etc/os-release、/etc/alpine-release）。" +
                 "长文件不要一次读完：先读前 200 行，再按返回的提示用 offset 继续；二进制文件会被拒绝。",
             parameters = JSONObject()
                 .put("type", "object")
@@ -797,7 +806,7 @@ object AgentTools {
             name = "download_file",
             title = "下载文件到容器",
             description = "在容器内用 curl 下载 http/https 地址保存为工作目录里的文件，适合二进制文件或大文件。" +
-                "会逐跳检查重定向目标，不能访问本机或内网地址；默认不覆盖已有文件，overwrite=true 才覆盖。",
+                "会解析并固定公网地址、逐跳检查重定向目标，不能访问本机或内网地址；默认不覆盖已有文件，overwrite=true 才覆盖。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -823,7 +832,7 @@ object AgentTools {
         spec = AiToolSpec(
             name = "http_request",
             title = "发送请求",
-            description = "在容器内通过 wget 发起一次 HTTP 或 HTTPS 请求，返回状态码与响应正文的前若干字符。",
+            description = "在容器内通过 curl 发起一次 HTTP 或 HTTPS 请求，返回状态码与响应正文的前若干字符。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(
@@ -1255,8 +1264,9 @@ object AgentTools {
         spec = AiToolSpec(
             name = "image_slice",
             title = "图片切片与裁剪",
-            description = "把长截图按块高切分，或按 ROI 矩形裁剪局部；产物留在附件缓存，返回切片 id、坐标、宽高、MIME 与重叠信息，" +
-                "后续多模态请求可按切片 id 读取对应派生图。越界坐标自动裁剪，不写公共 Download。",
+            description = "把长截图按块高切分，或按 ROI 矩形裁剪局部；产物留在附件缓存，返回每块的切片 id、坐标、宽高、MIME 与重叠信息，" +
+                "并把切片图像作为图像内容直接随本次工具结果返回给多模态模型查看。原图或概览看不清时用它分段读图，不需要寻找 OCR；" +
+                "单次请求最多随附 8 张切片图像，块数更多时请增大 block_height 或按 ROI 分批裁剪。越界坐标自动裁剪，不写公共 Download。",
             parameters = JSONObject()
                 .put("type", "object")
                 .put(

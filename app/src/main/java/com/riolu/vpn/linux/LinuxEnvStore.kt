@@ -234,7 +234,7 @@ class LinuxEnvStore(private val context: Context) {
         return marker.optString("sha256") != manifest.rootfsSha256
     }
 
-    /** 环境目录：隔离进程与应用进程不是同一个 uid，目录要能被它穿过去 */
+    /** 环境目录：保持可读可执行，兼容历史独立进程布局与后续目录隔离方案 */
     fun prepareDirs(): Boolean = runCatching {
         context.filesDir.setExecutable(true, false)
         envDir.mkdirs()

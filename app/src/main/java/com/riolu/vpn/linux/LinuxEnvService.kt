@@ -10,10 +10,11 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 隔离进程里的 Linux 环境服务。
+ * 独立进程里的 Linux 环境服务。
  *
- * 这个进程与应用主进程不是同一个 uid：它读不到应用的私有数据，
- * 也拿不到应用的权限，只能在准备好的 rootfs 里活动。
+ * 注意：这里只是 android:process=":linux" 的独立进程，与应用主进程共享同一 UID，
+ * 并不是 uid 隔离沙箱，也不是安全边界。它只用于把终端/Linux 环境与主进程的崩溃和
+ * 阻塞隔开；guest 内命令仍以应用身份运行，安全约束依赖 proot 路径映射与 seccomp。
  * 主进程把命令行送进来，这里负责起进程、收输出，再把输出推回去。
  */
 class LinuxEnvService : Service() {

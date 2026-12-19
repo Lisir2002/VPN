@@ -21,12 +21,11 @@ internal class LinuxEnvHost(private val context: Context, private val store: Lin
      * [command] 是要在 rootfs 里执行的程序与参数。
      * 宿主工作目录与临时目录分别绑到 guest 的 /root 与 /tmp：
      * 终端里写的文件模型也能读到，guest 里也有可写的家目录与临时目录。
-     * 只绑运行必需的 /dev；[bindProc] 为真时再绑 /proc（隔离进程里给 ps 等命令用），
-     * 不再挂宿主 /sys，降级到宿主进程时也不暴露宿主 /proc。
+     * 只绑运行必需的 /dev；不绑定宿主 /proc（/proc/self/root 等会把宿主路径暴露给 guest），
+     * 也不挂宿主 /sys。没有 /proc 时 ps 等命令看不到宿主进程，这是有意的安全取舍。
      */
     fun buildCommand(
         command: List<String>,
-        bindProc: Boolean = true,
         fakeRoot: Boolean = true,
         workspaceId: String = WorkspaceDefaults.DEFAULT_ID,
     ): Pair<List<String>, Map<String, String>> {
@@ -37,7 +36,6 @@ internal class LinuxEnvHost(private val context: Context, private val store: Lin
             add(proot)
             add("--rootfs=" + store.rootfsDir.absolutePath)
             add("--bind=/dev")
-            if (bindProc) add("--bind=/proc")
             add("--bind=" + workDir + ":/root")
             add("--bind=" + tmpDir + ":/tmp")
             // 容器内 wget / apk 等命令需要 DNS 配置，按当前网络写入后绑定进 rootfs

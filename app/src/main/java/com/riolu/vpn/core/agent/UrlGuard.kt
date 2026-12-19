@@ -1,15 +1,18 @@
 package com.riolu.vpn.core.agent
 
+import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.URI
 
 /**
  * 模型发起网络请求前的地址校验。
  *
  * 只允许访问公网 http/https 地址：回环、私网、链路本地、组播、保留段
  * 以及只在局域网内有意义的域名一律拒绝，防止请求被用来探测本机或内网服务。
- * 连接时的 DNS 解析还会再校验一次解析结果，避免解析后指向内网。
+ * 域名由调用方通过受控 DoH 解析后交给 [isBlockedResolved] 校验，并在连接时固定
+ * 到已校验的 IP（curl --resolve），避免解析后指向内网或 DNS rebinding。
  */
 object UrlGuard {
 
@@ -30,19 +33,36 @@ object UrlGuard {
     }
 
     /**
-     * 直接写 IP 字面量时检查是否指向内网；域名返回 false，由容器内解析。
-     * 这里不做域名 DNS 查询，避免回到应用主进程联网。
+     * 直接写 IP 字面量时检查是否指向内网；域名返回 false，由受控 DoH 解析后另做校验。
+     * 这里不触发域名 DNS 查询。
      */
     fun isBlockedLiteralHost(host: String): Boolean {
         val normalized = host.trim().trimEnd('.').removeSurrounding("[", "]")
-        val v4 = parseIPv4(normalized)
-        if (v4 != null) return !isPublicV4(v4)
-        if (normalized.contains(':')) {
-            val address = runCatching { InetAddress.getByName(normalized) }.getOrNull() ?: return true
-            return !isPublicAddress(address)
-        }
-        return false
+        val literal = parseLiteralHost(normalized)
+        if (literal != null) return !isPublicAddress(literal)
+        // 带冒号却不是合法 IPv6：按可疑输入拦截，避免后续解析产生歧义
+        return normalized.contains(':')
     }
+
+    /**
+     * 把 IP 字面量解析成地址；域名或非法输入返回 null，绝不触发 DNS 查询。
+     */
+    fun parseLiteralHost(host: String): InetAddress? {
+        val normalized = host.trim().trimEnd('.').removeSurrounding("[", "]")
+        if (normalized.isEmpty()) return null
+        val v4 = parseIPv4(normalized)
+        if (v4 != null) return runCatching { InetAddress.getByAddress(v4) }.getOrNull()
+        if (!normalized.contains(':')) return null
+        // 只允许 IPv6 合法字符，防止把任意域名交给 InetAddress.getByName 触发解析
+        if (!normalized.matches(Regex("^[0-9A-Fa-f:.]+$"))) return null
+        return runCatching { InetAddress.getByName(normalized) }.getOrNull()
+    }
+
+    /**
+     * 解析结果校验：必须非空，且所有地址都是公网单播地址（混合结果一律拒绝）。
+     */
+    fun isBlockedResolved(addresses: List<InetAddress>): Boolean =
+        addresses.isEmpty() || addresses.any { !isPublicAddress(it) }
 
     private fun parseIPv4(host: String): ByteArray? {
         val parts = host.split('.')
@@ -82,6 +102,59 @@ object UrlGuard {
             return true
         }
         return false
+    }
+
+    /** DoH JSON 解析结果；status 非 0 表示上游返回了错误状态 */
+    data class DoHResolution(val status: Int, val addresses: List<InetAddress>)
+
+    /**
+     * 解析 application/dns-json 响应，只收集指定类型（1=A，28=AAAA）的记录。
+     * JSON 非法或缺少 Status 时返回 null，由调用方换线路或失败关闭。
+     */
+    fun parseDoHJson(raw: String, recordType: Int): DoHResolution? {
+        val text = raw.trim()
+        if (text.isEmpty()) return null
+        val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        if (!root.has("Status")) return null
+        val status = root.optInt("Status", -1)
+        if (status != 0) return DoHResolution(status, emptyList())
+        val answer = root.optJSONArray("Answer") ?: return DoHResolution(0, emptyList())
+        val out = mutableListOf<InetAddress>()
+        for (index in 0 until answer.length()) {
+            val item = answer.optJSONObject(index) ?: continue
+            if (item.optInt("type", -1) != recordType) continue
+            val data = item.optString("data").trim()
+            val address = parseLiteralHost(data) ?: continue
+            val matchesType = when (recordType) {
+                1 -> address is Inet4Address
+                28 -> address is Inet6Address
+                else -> false
+            }
+            if (matchesType && address !in out) out.add(address)
+        }
+        return DoHResolution(0, out)
+    }
+
+    /**
+     * 构造 curl --resolve 的参数值：host:port:ip[,ip...]。
+     * IP 字面量目标不需要固定解析结果，返回 null。
+     */
+    fun curlResolveArg(uri: URI, addresses: List<InetAddress>): String? {
+        val rawHost = uri.host ?: return null
+        val host = rawHost.removeSurrounding("[", "]")
+        if (host.isEmpty() || parseLiteralHost(host) != null) return null
+        if (addresses.isEmpty()) return null
+        val port = when {
+            uri.port > 0 -> uri.port
+            (uri.scheme ?: "").equals("https", ignoreCase = true) -> 443
+            else -> 80
+        }
+        val ips = addresses.joinToString(",") { address ->
+            val ip = address.hostAddress?.substringBefore('%').orEmpty()
+            if (ip.isEmpty()) "" else if (address is Inet6Address) "[$ip]" else ip
+        }
+        if (ips.isBlank()) return null
+        return "$host:$port:$ips"
     }
 
     private fun isPublicV4(bytes: ByteArray): Boolean {

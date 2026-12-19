@@ -1,5 +1,6 @@
 package com.riolu.vpn.core.model
 
+import com.riolu.vpn.core.agent.multimodal.EncodedMedia
 import org.json.JSONObject
 
 /**
@@ -30,6 +31,8 @@ data class AiToolResult(
     val name: String,
     val output: String,
     val isError: Boolean = false,
+    /** 本次工具结果携带的图片，由协议构建器按图片块随请求发送；不写入持久化消息 */
+    val media: List<EncodedMedia> = emptyList(),
 )
 
 /** 一轮模型回复里的文本与它请求的工具调用、执行结果，按发生顺序排列 */
