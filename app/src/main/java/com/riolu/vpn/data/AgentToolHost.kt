@@ -28,7 +28,7 @@ import com.riolu.vpn.core.agent.StructuredDataInspector
 import com.riolu.vpn.core.agent.ScratchMemory
 import com.riolu.vpn.core.agent.ScratchWorkspace
 import com.riolu.vpn.core.agent.AttachmentExtractor
-import com.riolu.vpn.core.agent.AttachmentShadows
+import com.riolu.vpn.core.agent.AttachmentFiles
 import com.riolu.vpn.core.agent.grounding.FetchError
 import com.riolu.vpn.core.agent.grounding.FetchErrorClassifier
 import com.riolu.vpn.core.agent.grounding.FetchedPage
@@ -36,6 +36,8 @@ import com.riolu.vpn.core.agent.grounding.FileKind
 import com.riolu.vpn.core.agent.grounding.FileKindDetector
 import com.riolu.vpn.core.agent.grounding.WebPageParser
 import com.riolu.vpn.core.agent.AttachmentInbox
+import com.riolu.vpn.core.agent.AttachmentResolver
+import com.riolu.vpn.core.agent.ResolvedAttachment
 import com.riolu.vpn.core.agent.AttachmentRecord
 import com.riolu.vpn.core.agent.AttachmentStatus
 import com.riolu.vpn.core.agent.AttachmentType
@@ -127,11 +129,6 @@ class AgentToolHost(
     fun bindTurnRefs(conversationId: String, refs: List<ShadowRef>) {
         if (conversationId.isBlank()) return
         turnRefs = TurnRefs(conversationId, refs)
-    }
-
-    private suspend fun shadowRefsFor(conv: String): List<ShadowRef> {
-        val persisted = shadowRefs(conv)
-        return persisted + turnRefs.visibleTo(conv)
     }
 
     /** 记忆库每次操作都会启停 PostgreSQL，串行执行避免并发读写互相打断 */
@@ -1528,29 +1525,31 @@ class AgentToolHost(
 
     private fun inbox() = AttachmentInbox(File(appContext.filesDir, "attachments"))
 
+    /** 会话标识只取末尾片段用于诊断输出；不展示完整标识，避免泄露会话编号 */
+    private fun sessionTag(conv: String): String =
+        if (conv.isBlank() || conv == "default") "default" else conv.takeLast(8)
+
     private val imageEncoder = AndroidImageEncoder()
 
     /** 取当前会话收件箱里的指定附件；找不到返回 null */
     suspend fun attachmentRecord(id: String): AttachmentRecord? = inbox().get(currentTaskId(), id)
 
     /** 收件箱记录缺失时，按历史消息引用构建影子占位记录；都查不到返回 null */
-    suspend fun resolveRecord(id: String): AttachmentRecord? {
+    suspend fun resolveRecord(id: String): AttachmentRecord? = resolveResolved(id)?.record
+
+    /** 解析记录并标注命中来源：收件箱、本轮引用、历史影子或切片产物；同时标注原件是否存在 */
+    private suspend fun resolveResolved(id: String): ResolvedAttachment? {
         val conv = currentTaskId()
-        inbox().get(conv, id)?.let { return it }
-        val ref = shadowRefsFor(conv).firstOrNull { it.attachment.id == id } ?: return null
-        return AttachmentShadows.fromRef(conv, ref)
+        return AttachmentResolver(inbox()).resolve(id, conv, turnRefs.visibleTo(conv), shadowRefs(conv))
     }
 
-    /** 列出当前会话收件箱记录，并补上收件箱缺失的历史消息引用（影子项） */
-    suspend fun listRecords(): List<AttachmentRecord> {
+    /** 列出当前会话收件箱记录，并补上本轮内存引用与历史消息影子项 */
+    suspend fun listRecords(): List<AttachmentRecord> = listResolved().map { it.record }
+
+    /** 列出记录并标注命中来源与原件存在性，供列表/详情诊断输出 */
+    private suspend fun listResolved(): List<ResolvedAttachment> {
         val conv = currentTaskId()
-        val records = inbox().list(conv).toMutableList()
-        val existing = records.map { it.id }.toSet()
-        shadowRefsFor(conv).forEach { ref ->
-            if (ref.attachment.id in existing) return@forEach
-            records += AttachmentShadows.fromRef(conv, ref)
-        }
-        return records
+        return AttachmentResolver(inbox()).list(conv, turnRefs.visibleTo(conv), shadowRefs(conv))
     }
 
     /** 取当前会话收件箱里的切片记录；查不到返回 null */
@@ -1755,30 +1754,36 @@ class AgentToolHost(
             "③用 attachment_list 查看本会话已落盘附件及已生成的切片/OCR 产物。"
 
     override suspend fun attachmentList(): ToolOutcome {
-        val records = listRecords()
-        if (records.isEmpty()) return ToolOutcome("当前会话收件箱还没有附件。")
-        val lines = records.map { record ->
+        val records = listResolved()
+        val conv = currentTaskId()
+        if (records.isEmpty()) return ToolOutcome("当前会话（…${sessionTag(conv)}）收件箱还没有附件。")
+        val lines = records.map { item ->
+            val record = item.record
             val tags = if (record.tags.isEmpty()) "" else "（标签：${record.tags.joinToString("/")}）"
             val product = if (record.products.isEmpty()) "" else "；产物：${record.products.keys.joinToString(", ")}"
             val missing = if (record.missing) "；历史引用·记录缺失，无法提取/读取/导入/切片" else ""
-            "- [${record.id}] ${record.originalName} · ${record.mainType}${tags} · ${formatBytes(record.size)} · ${statusLabel(record.status)}${product}${missing}"
+            val fileState = if (item.fileExists) "原件：存在" else "原件：缺失"
+            "- [${record.id}] ${record.originalName} · ${record.mainType}${tags} · ${formatBytes(record.size)} · ${statusLabel(record.status)}${product}${missing} · 来源：${item.source} · $fileState"
         }
-        val hint = if (records.any { it.missing }) {
+        val hint = if (records.any { it.record.missing }) {
             "\n影子项提示：存在记录缺失的历史引用。$missingActionHint"
         } else {
             ""
         }
-        return ToolOutcome("当前会话附件共 ${records.size} 个：\n" + lines.joinToString("\n") + hint)
+        return ToolOutcome("当前会话（…${sessionTag(conv)}）附件共 ${records.size} 个：\n" + lines.joinToString("\n") + hint)
     }
 
     override suspend fun attachmentInspect(id: String): ToolOutcome {
-        val record = resolveRecord(id)
+        val item = resolveResolved(id)
             ?: return ToolOutcome("未找到附件编号 $id；请先用 attachment_list 查看当前会话的附件。", true)
+        val record = item.record
+        val conv = currentTaskId()
         val metaLines = record.meta.keys().asSequence().mapNotNull { key ->
             val value = record.meta.optString(key)
             if (value.isBlank()) null else "- $key: $value"
         }.toList()
         val productLines = record.products.map { (kind, path) -> "- $kind: $path" }
+        val fileState = if (item.fileExists) "存在" else "缺失"
         val lines = listOf(
             "编号：${record.id}",
             "原始名：${record.originalName}",
@@ -1790,6 +1795,9 @@ class AgentToolHost(
             "SHA-256：${record.sha256.ifBlank { "未计算" }}",
             "状态：${statusLabel(record.status)}",
             "关联消息：${record.messageId.ifBlank { "无" }}",
+            "来源：${item.source}",
+            "原件：$fileState",
+            "会话：…${sessionTag(conv)}",
         ) + metaLines + productLines + listOf(
             "说明：" + AttachmentExtractor.capabilityNote(record),
         )
@@ -1980,7 +1988,32 @@ class AgentToolHost(
         val workspace = workspaceId.ifBlank { currentWorkspaceId() }
         val mime = runCatching { appContext.contentResolver.getType(uri) }.getOrNull().orEmpty()
         val stream = runCatching { appContext.contentResolver.openInputStream(uri) }.getOrNull()
-            ?: return null
+        if (stream == null) {
+            // 空流或读取异常不能静默丢记录：落一条 FAILED 记录，便于界面展示失败原因与重试入口
+            val now = System.currentTimeMillis()
+            val record = AttachmentRecord(
+                id = UUID.randomUUID().toString(),
+                originalName = AttachmentFiles.sanitizeDisplayName(originalName),
+                storageName = "",
+                relativePath = "",
+                mime = mime.ifBlank { "application/octet-stream" },
+                mainType = AttachmentType.UNKNOWN,
+                size = 0L,
+                status = AttachmentStatus.FAILED,
+                workspaceId = workspace,
+                conversationId = conversationId,
+                messageId = messageId,
+                createdAt = now,
+                updatedAt = now,
+                error = "无法打开文件内容（ContentResolver 返回空流或读取异常）",
+            )
+            inbox().upsert(conversationId, record)
+            RioluLogger.w(
+                "AgentToolHost",
+                "附件接收失败：会话 …${sessionTag(conversationId)}，名称 $originalName，原因：空流；FAILED 记录 ${record.id}",
+            )
+            return record
+        }
         return inbox().ingest(conversationId, messageId, originalName, mime, stream, workspace)
     }
 
