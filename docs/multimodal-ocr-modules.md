@@ -1,6 +1,6 @@
 # 多模态、文本归一化与模块化 OCR 设计说明
 
-更新日期：2026-12-18
+更新日期：2026-12-19
 
 ## 一、范围与边界
 
@@ -56,10 +56,11 @@
 - 工具调用轮与历史压缩路径不丢当前用户图片；历史图片在退化占位中保留附件编号，可经 `attachment_inspect` / `attachment_read` 读取。工具结果图片占满单轮预算时，原图概览让位给同一附件的切片，切片图像仍保留来源信息。
 - 工具结果图片预算 `ToolMediaBudget.plan` 与请求级 `planTurnImages`：工具切片和历史附件共用单轮 8 张上限，按最新工具结果优先保留；被挤出的图片在对应工具结果文本里说明省略张数。
 - `image_slice` 返回的切片图像进入 `ToolOutcome.media` → Code Mode `CodeExecutionResult.media` → `AiToolResult.media`；协议适配：OpenAI Chat / Responses 在工具结果之后追加带 `image_url` / `input_image` 的用户消息，Anthropic 写入 `tool_result` 图文内容数组，Gemini 把 `inlineData` 追加到同一 user 轮的全部 `functionResponse` 之后。
+- rc83 坐标与预览策略：长图历史附件改为 `MediaTier.COVER` 首屏部分预览（1080×1536，`MediaMapping.partial=true`），`historyText` 在图注里明确“长图首屏预览说明（部分预览，不是完整原图）”并指引 `image_slice` 分页续取；工具图片图注 `toolMediaCaption` 附上源图坐标、输出尺寸、scale、原图尺寸与换算公式。切片分页参数 `cursor/limit/block_height/overlap` 与 `SliceRecord` 的 `outputWidth/outputHeight/scale/planTag/totalBlocks` 字段在请求构建与存储层均有单测覆盖。
 
 ### 2.4 图片解码实现位置
 
-Android 侧解码、EXIF 方向校正、缩放与转码在 `AndroidImageEncoder.kt`（依赖 Android 图形框架）；预算、退化、协议块与错误分类为 JVM 纯函数，可本地单测。真实图片解码、压缩体积与 EXIF 行为需 CI 编译与真机验证，本环境未跑真机样本。图片切片工具结果注入链路由 `ToolMediaBudget` 与四协议构建器单测覆盖，真实供应商 API 对工具结果图片块的接受度仍需真机验证。
+Android 侧解码、EXIF 方向校正、缩放与转码在 `AndroidImageEncoder.kt`（依赖 Android 图形框架）；长图按源图坐标使用 `BitmapRegionDecoder.decodeRegion` 区域解码（仅 ≤12,000,000 像素小图允许整图解码回退），编码后做可读性自检；预算、退化、协议块与错误分类为 JVM 纯函数，可本地单测。真实图片解码、压缩体积与 EXIF 行为需 CI 编译与真机验证，本环境未跑真机样本。图片切片工具结果注入链路由 `ToolMediaBudget` 与四协议构建器单测覆盖，真实供应商 API 对工具结果图片块的接受度仍需真机验证。
 
 ## 三、文本/代码归一化
 

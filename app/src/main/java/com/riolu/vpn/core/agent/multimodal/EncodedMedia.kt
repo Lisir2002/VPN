@@ -35,6 +35,29 @@ enum class MediaTier {
 
     /** 长图切片或 ROI 裁剪产物，按切片 id 读取 */
     SLICE,
+
+    /** 长图首屏预览：按源图顶部可读尺寸裁剪的部分预览，不是完整原图 */
+    COVER,
+}
+
+/**
+ * 一张图片在源图中的位置与缩放映射：坐标为 EXIF 校正后的源图像素。
+ *
+ * 模型看到的坐标是输出图像坐标，换算回源图坐标的公式为
+ * source_x = x / scale + sourceX，source_y = y / scale + sourceY。
+ */
+data class MediaMapping(
+    val sourceWidth: Int,
+    val sourceHeight: Int,
+    val sourceX: Int,
+    val sourceY: Int,
+    val sourceRegionWidth: Int,
+    val sourceRegionHeight: Int,
+    val scale: Float,
+    val partial: Boolean = false,
+) {
+    fun formula(): String = "source_x = x / ${ImageEncodingPolicy.formatScale(scale)} + $sourceX, " +
+        "source_y = y / ${ImageEncodingPolicy.formatScale(scale)} + $sourceY"
 }
 
 /** 一条已解析、可按协议编码的媒体；base64 不含 data: 前缀，由各协议块拼装时补上 */
@@ -47,6 +70,8 @@ data class EncodedMedia(
     val width: Int = 0,
     val height: Int = 0,
     val tier: MediaTier = MediaTier.OVERVIEW,
+    /** 该媒体对应源图的区域与缩放映射；历史概览/切片均带此信息，供回执与图注换算坐标 */
+    val mapping: MediaMapping? = null,
 ) {
     /** 是否可作为图像多模态内容发送 */
     val sendableAsImage: Boolean get() = kind == MediaKind.IMAGE

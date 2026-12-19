@@ -2,6 +2,8 @@ package com.riolu.vpn.net
 
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
 import com.riolu.vpn.core.agent.multimodal.MediaKind
+import com.riolu.vpn.core.agent.multimodal.MediaMapping
+import com.riolu.vpn.core.agent.multimodal.MediaTier
 import com.riolu.vpn.core.model.AiToolCall
 import com.riolu.vpn.core.model.AiToolResult
 import com.riolu.vpn.core.model.AiToolRound
@@ -587,6 +589,76 @@ class AiChatClientTest {
         assertTrue(firstImageIndex > functionIndex)
         assertEquals(2, (0 until parts.length()).count { parts.getJSONObject(it).has("inlineData") })
         assertTrue(parts.toString().contains("shot-s1"))
+    }
+
+    @Test
+    fun 长图首屏预览在图注中标注为部分预览并给出续取指引() {
+        val history = ChatMessage(
+            id = "u1",
+            role = ChatRole.User,
+            createdAt = 1L,
+            text = "看这张长截图",
+            attachments = listOf(ChatAttachment("att-long", "长截图.jpg", "image", "image/jpeg", 8000L)),
+        )
+        val cover = EncodedMedia(
+            id = "att-long",
+            originalName = "长截图.jpg",
+            mimeType = "image/jpeg",
+            base64 = "QUJD",
+            kind = MediaKind.IMAGE,
+            width = 1080,
+            height = 1536,
+            tier = MediaTier.COVER,
+            mapping = MediaMapping(1080, 32360, 0, 0, 1080, 1536, 1f, partial = true),
+        )
+        val turn = AiTurn(
+            history = listOf(history),
+            tools = listOf(toolSpec()),
+            systemPrompt = "规则",
+            rounds = emptyList(),
+            media = listOf(cover),
+        )
+        val messages = AiChatClient.buildOpenAiBody("mimo-v2.6-flash", turn).getJSONArray("messages")
+        val user = (0 until messages.length())
+            .map { messages.getJSONObject(it) }
+            .first { it.optString("role") == "user" }
+        val text = user.getJSONArray("content").getJSONObject(0).getString("text")
+        assertTrue(text.contains("长图首屏预览说明（部分预览，不是完整原图）"))
+        assertTrue(text.contains("原图 1080x32360"))
+        assertTrue(text.contains("输出 1080x1536"))
+        assertTrue(text.contains("next_cursor"))
+        assertTrue(text.contains("image_slice"))
+        assertTrue(text.contains("attachment_inspect"))
+    }
+
+    @Test
+    fun 工具切片图注包含原图坐标缩放与换算公式() {
+        val slice = toolImage("att-long-roi-0-1536-1080x1536").copy(
+            width = 1080,
+            height = 1536,
+            tier = MediaTier.SLICE,
+            mapping = MediaMapping(1080, 32360, 0, 1536, 1080, 1536, 1f, partial = true),
+        )
+        val round = AiToolRound(
+            calls = listOf(AiToolCall("c1", "image_slice", "{}")),
+            results = listOf(AiToolResult("c1", "image_slice", "切片完成", media = listOf(slice))),
+        )
+        val turn = AiTurn(
+            history = listOf(userMessage("看长图")),
+            tools = listOf(toolSpec()),
+            systemPrompt = "规则",
+            rounds = listOf(round),
+        )
+        val messages = AiChatClient.buildOpenAiBody("mimo-v2.6-flash", turn).getJSONArray("messages")
+        val lastUser = (0 until messages.length())
+            .map { messages.getJSONObject(it) }
+            .last { it.optString("role") == "user" }
+        val caption = lastUser.getJSONArray("content").getJSONObject(0).getString("text")
+        assertTrue(caption.contains("[att-long-roi-0-1536-1080x1536]"))
+        assertTrue(caption.contains("原图坐标 (0, 1536) 1080x1536 → 输出 1080x1536"))
+        assertTrue(caption.contains("scale 1.000"))
+        assertTrue(caption.contains("原图 1080x32360"))
+        assertTrue(caption.contains("映射 source_x = x / 1.000 + 0, source_y = y / 1.000 + 1536"))
     }
 
     private fun toolImage(id: String) = EncodedMedia(

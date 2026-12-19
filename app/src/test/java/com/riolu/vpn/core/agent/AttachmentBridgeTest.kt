@@ -230,6 +230,75 @@ class AttachmentBridgeTest {
     }
 
     @Test
+    fun `切片计划参数包含分页游标与返回上限`() {
+        val props = registry(okHost()).tool("image_slice")!!.spec.parameters.getJSONObject("properties")
+        assertTrue(props.has("cursor"))
+        assertTrue(props.has("limit"))
+        assertTrue(props.has("block_height"))
+    }
+
+    @Test
+    fun `切片记录持久化保留坐标映射字段并可换算回源图`() {
+        val root = File(tempRoot(), "slice-store")
+        val store = SliceStore(root)
+        val record = SliceRecord(
+            id = "att-1-abc123-b3",
+            sourceAttachmentId = "att-1",
+            sourceMessageId = "m1",
+            sourceOriginalName = "长截图.jpg",
+            index = 3,
+            x = 0,
+            y = 1600,
+            width = 1080,
+            height = 1536,
+            overlapTop = 80,
+            overlapBottom = 80,
+            sourceWidth = 1080,
+            sourceHeight = 32360,
+            mime = "image/jpeg",
+            size = 180_000L,
+            relativePath = "slices/att-1/att-1-abc123-b3.jpg",
+            createdAt = 1L,
+            outputWidth = 1080,
+            outputHeight = 1536,
+            scale = 1f,
+            planTag = "abc123",
+            totalBlocks = 23,
+        )
+        store.upsertAll(listOf(record))
+        val loaded = store.get(record.id)
+        assertNotNull(loaded)
+        assertEquals(record, loaded)
+        val mapping = loaded!!.mapping()
+        assertEquals(0, mapping.sourceX)
+        assertEquals(1600, mapping.sourceY)
+        assertEquals(1080, mapping.sourceWidth)
+        assertEquals(32360, mapping.sourceHeight)
+        assertEquals(1080, mapping.sourceRegionWidth)
+        assertEquals(1536, mapping.sourceRegionHeight)
+        assertEquals(1f, mapping.scale, 0.0001f)
+        assertTrue(mapping.partial)
+        assertTrue(mapping.formula().contains("+ 1600"))
+    }
+
+    @Test
+    fun `旧切片记录缺少输出字段时退回源区域尺寸`() {
+        val legacy = JSONObject(
+            "{\"id\":\"old-s1\",\"sourceAttachmentId\":\"att-1\",\"sourceMessageId\":\"m1\"," +
+                "\"sourceOriginalName\":\"a.jpg\",\"index\":1,\"x\":10,\"y\":20,\"width\":400," +
+                "\"height\":800,\"sourceWidth\":400,\"sourceHeight\":800," +
+                "\"relativePath\":\"slices/att-1/old-s1.jpg\",\"createdAt\":1}",
+        )
+        val record = SliceRecord.decode(legacy)
+        assertEquals(400, record.effectiveOutputWidth)
+        assertEquals(800, record.effectiveOutputHeight)
+        assertEquals(1f, record.scale, 0.0001f)
+        assertEquals(1f, record.mapping().scale, 0.0001f)
+        assertTrue(record.planTag.isEmpty())
+        assertEquals(0, record.totalBlocks)
+    }
+
+    @Test
     fun `接收流失败时保留 FAILED 记录并归属指定会话`() {
         val inbox = AttachmentInbox(tempRoot())
         val broken = object : InputStream() {

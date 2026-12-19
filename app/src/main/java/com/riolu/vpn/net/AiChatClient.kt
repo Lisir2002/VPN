@@ -10,6 +10,7 @@ import com.riolu.vpn.core.model.AiToolSpec
 import com.riolu.vpn.core.model.AiTurn
 import com.riolu.vpn.core.agent.multimodal.EncodedMedia
 import com.riolu.vpn.core.agent.multimodal.ImageBudget
+import com.riolu.vpn.core.agent.multimodal.ImageEncodingPolicy
 import com.riolu.vpn.core.agent.multimodal.ProtocolBlocks
 import com.riolu.vpn.core.agent.multimodal.ToolMediaBudget
 import com.riolu.vpn.core.agent.multimodal.ToolMediaPlan
@@ -264,7 +265,7 @@ object AiChatClient {
             " 张未附；未附图片请缩小 ROI 或增大 block_height 后重新调用 image_slice 查看。）"
     }
 
-    /** 附在工具图片前的说明，让模型直接读图而不是回到容器里寻找 OCR */
+    /** 附在工具图片前的说明，让模型直接读图并知道每张图的源图坐标与缩放比例 */
     private fun toolMediaCaption(images: List<EncodedMedia>): String = buildString {
         append("以下图像是工具本轮返回的图片内容，已直接作为多模态输入附上。请直接查看这些图像作答，不要再到容器里寻找 OCR 或重复切图：\n")
         images.forEach { image ->
@@ -272,7 +273,31 @@ object AiChatClient {
             append(image.id)
             append("] ")
             append(image.originalName)
-            if (image.width > 0 && image.height > 0) {
+            val mapping = image.mapping
+            if (mapping != null) {
+                append(" · 原图坐标 (")
+                append(mapping.sourceX)
+                append(", ")
+                append(mapping.sourceY)
+                append(") ")
+                append(mapping.sourceRegionWidth)
+                append('x')
+                append(mapping.sourceRegionHeight)
+                append(" → 输出 ")
+                append(image.width)
+                append('x')
+                append(image.height)
+                append(" · scale ")
+                append(ImageEncodingPolicy.formatScale(mapping.scale))
+                if (mapping.sourceWidth > 0 && mapping.sourceHeight > 0) {
+                    append(" · 原图 ")
+                    append(mapping.sourceWidth)
+                    append('x')
+                    append(mapping.sourceHeight)
+                }
+                append(" · 映射 ")
+                append(mapping.formula())
+            } else if (image.width > 0 && image.height > 0) {
                 append(" · ")
                 append(image.width)
                 append('x')
@@ -280,6 +305,46 @@ object AiChatClient {
             }
             append('\n')
         }
+    }
+
+    /**
+     * 历史消息附带长图首屏预览时补充说明，明确这是部分预览而不是完整原图，
+     * 并给出覆盖的原图范围、输出尺寸、缩放比例与分页续取入口。
+     */
+    private fun historyText(rawText: String, images: List<EncodedMedia>): String {
+        val text = rawText.trim()
+        val partial = images.filter { it.mapping?.partial == true }
+        if (partial.isEmpty()) return text
+        val caption = buildString {
+            append("长图首屏预览说明（部分预览，不是完整原图）：")
+            partial.forEach { image ->
+                val mapping = image.mapping ?: return@forEach
+                append("\n- [")
+                append(image.id)
+                append("] ")
+                append(image.originalName)
+                append(" · 原图 ")
+                append(mapping.sourceWidth)
+                append('x')
+                append(mapping.sourceHeight)
+                append("，预览覆盖原图 (")
+                append(mapping.sourceX)
+                append(", ")
+                append(mapping.sourceY)
+                append(") ")
+                append(mapping.sourceRegionWidth)
+                append('x')
+                append(mapping.sourceRegionHeight)
+                append(" → 输出 ")
+                append(image.width)
+                append('x')
+                append(image.height)
+                append("，scale=")
+                append(ImageEncodingPolicy.formatScale(mapping.scale))
+            }
+            append("\n其余部分请调用 image_slice 分页续取（首轮 cursor=0，后续把返回的 next_cursor 原样传入），或先 attachment_inspect 查看推荐块数与总块数；坐标均为原图像素。")
+        }
+        return if (text.isEmpty()) caption else text + "\n\n" + caption
     }
 
     /** 把历史消息合并成角色交替的文本对：同角色相邻的消息并成一条，空消息丢掉 */
@@ -310,8 +375,8 @@ object AiChatClient {
             messages.put(JSONObject().put("role", "system").put("content", system))
         }
         turn.history.forEach { message ->
-            val text = message.text.trim()
             val images = turnImages.forMessage(message)
+            val text = historyText(message.text, images)
             if (text.isEmpty() && images.isEmpty()) return@forEach
             messages.put(
                 JSONObject().apply {
@@ -415,8 +480,8 @@ object AiChatClient {
         val input = JSONArray()
         val turnImages = planTurnImages(turn)
         turn.history.forEach { message ->
-            val text = message.text.trim()
             val images = turnImages.forMessage(message)
+            val text = historyText(message.text, images)
             if (text.isEmpty() && images.isEmpty()) return@forEach
             val isUser = message.role == ChatRole.User
             // 助手历史只回传文本条目；图像属于用户输入，不进助手块
@@ -589,8 +654,8 @@ object AiChatClient {
             )
         }
         history.forEach { message ->
-            val text = message.text.trim()
             val images = turnImages.forMessage(message)
+            val text = historyText(message.text, images)
             if (text.isEmpty() && images.isEmpty()) return@forEach
             messages.put(
                 JSONObject().apply {
@@ -720,8 +785,8 @@ object AiChatClient {
         val contents = JSONArray()
         val turnImages = planTurnImages(turn)
         turn.history.forEach { message ->
-            val text = message.text.trim()
             val images = turnImages.forMessage(message)
+            val text = historyText(message.text, images)
             if (text.isEmpty() && images.isEmpty()) return@forEach
             contents.put(
                 JSONObject().apply {
