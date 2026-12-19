@@ -942,12 +942,36 @@ class ChatViewModel(
                     }
                 }
 
+                var innerOpSeq = 0
+
+                /**
+                 * Code Mode 脚本内逐次调用的内部工具单独记一条操作项，
+                 * 保留内部工具名、附件编号、坐标/尺寸等参数与结果摘要，避免外层只剩 code_execute。
+                 */
+                fun appendInnerOp(name: String, innerArgs: JSONObject, summary: String, outcome: ToolOutcome) {
+                    innerOpSeq += 1
+                    val op = ChatOp(
+                        id = "inner-${items.size}-$innerOpSeq",
+                        kind = ChatOpKind.Tool,
+                        name = name,
+                        detail = summary,
+                        args = innerArgs.toString(),
+                        state = if (outcome.isError) ChatOpState.Failed else ChatOpState.Done,
+                        output = outcome.output.take(400),
+                    )
+                    items.add(op)
+                    publishOps(opsId, items)
+                }
+
                 suspend fun handleInner(name: String, innerArgs: JSONObject): ToolOutcome {
                     val innerTool = repo.codeModeRegistry.tool(name)
                         ?: return ToolOutcome("没有名为 " + name + " 的工具；请先用 code_search 查找可用工具并用 code_describe 查看参数。", true)
                     val pseudoCall = AiToolCall(id = "code_inner", name = name, arguments = innerArgs.toString())
                     val blockedInner = checkLoopProtection(name, innerArgs, callHistory) ?: loopState.check(pseudoCall, innerArgs)
-                    if (blockedInner != null) return ToolOutcome(blockedInner, false)
+                    if (blockedInner != null) {
+                        appendInnerOp(name, innerArgs, opDetail(innerTool, pseudoCall), ToolOutcome(blockedInner, false))
+                        return ToolOutcome(blockedInner, false)
+                    }
                     val summary = opDetail(innerTool, pseudoCall)
                     if (CodeModePolicy.needsApproval(innerTool, innerArgs, trustedTools)) {
                         val deferred = CompletableDeferred<Boolean>()
@@ -973,7 +997,9 @@ class ChatViewModel(
                             publishOps(opsId, items)
                         }
                         if (!allowed) {
-                            return CodeModePolicy.deniedOutcome(name)
+                            val denied = CodeModePolicy.deniedOutcome(name)
+                            appendInnerOp(name, innerArgs, summary, denied)
+                            return denied
                         }
                     }
                     if (name == ASK_USER_TOOL) {
@@ -1026,6 +1052,7 @@ class ChatViewModel(
                         loopState.record(pseudoCall, innerArgs)
                     }
                     recordCallHistory(name, innerArgs, innerOutcome, callHistory)
+                    appendInnerOp(name, innerArgs, summary, innerOutcome)
                     return innerOutcome
                 }
 
@@ -1367,6 +1394,24 @@ class ChatViewModel(
             "attachment_extract" -> {
                 val id = args.optString("id").trim()
                 return "提取附件产物" + if (id.isNotEmpty()) " · #$id" else ""
+            }
+            "attachment_read" -> {
+                val id = args.optString("id").trim()
+                return "分段读取附件" + if (id.isNotEmpty()) " · #$id" else ""
+            }
+            "image_slice" -> {
+                val id = args.optString("id").trim()
+                val region = args.optJSONObject("region")
+                val blockHeight = args.optInt("block_height", 0)
+                val regionText = region?.let {
+                    val x = it.optInt("x", 0)
+                    val y = it.optInt("y", 0)
+                    val w = it.optInt("w", 0)
+                    val h = it.optInt("h", 0)
+                    " · ROI ($x,$y) ${w}x${h}"
+                } ?: ""
+                val blockText = if (region == null && blockHeight > 0) " · 块高 ${blockHeight}px" else ""
+                return "切片/裁剪图片" + if (id.isNotEmpty()) " · #$id" else "" + regionText + blockText
             }
             "attachment_import" -> {
                 val id = args.optString("id").trim()
