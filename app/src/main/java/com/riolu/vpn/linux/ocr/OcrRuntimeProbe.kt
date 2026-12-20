@@ -28,6 +28,7 @@ object OcrRuntimeProbe {
     /** 运行时与模型必需文件，相对 /var/lib/riolu/ocr */
     fun requiredFiles(artifact: OcrArtifact): List<String> = listOf(
         "bin/ocr-runtime",
+        "lib/ocr-runtime-bin",
         "models/" + artifact.detModel,
         "models/" + artifact.recModel,
         "dict/" + artifact.dict,

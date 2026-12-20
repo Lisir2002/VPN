@@ -5,6 +5,21 @@
 
 ### 未发布
 
+## v0.0.1-rc86
+
+发布日期：2026-12-20
+
+**一句话**：本地 OCR 链路落地为可用能力：发布独立可选组件 `ocr-v1.0.0`（ONNX Runtime 1.30.0 + PaddlePaddle PP-OCRv6 small ONNX 检测/识别模型与完整字典），图片附件可离线识别中文、英文与代码，输出真实行块文本、置信度、坐标与页码。
+
+### 新增
+- **真实 OCR 运行时与模型产物**：新增 `ocr-runtime/` C 源码（受控任务与 JSON、ONNX Runtime C API 检测与识别推理、图片解码），检测按官方配置做 BGR 归一化、DB 后处理（阈值 0.2、框阈值 0.45、unclip 1.4）与阅读顺序排序，识别经透视裁剪、高 48 归一化与 CTC 贪心解码输出行块；支持 PNG/JPEG/BMP/GIF/WebP，损坏或不支持的图片返回明确失败原因与空结果，不生成假文本；`--check` 会实际加载检测/识别模型与字典。
+- **OCR 可选组件包发布**：按 Alpine musl aarch64 构建 ONNX Runtime 1.30.0 并打包全部共享库闭包，连同 PaddlePaddle 官方 PP-OCRv6 small 检测模型（9.9MB）、识别模型（21.2MB）和 18,708 项字典打成 `riolu-ocr-1.0.0-aarch64.tar.gz`（35,545,272 字节，SHA-256 `9dc4430540ed89d660aa851b45f423bc1f82ee8b20b4b2eb3986ba7eb3142d57`），发布在 GitHub Release `ocr-v1.0.0`，Linux 环境页可直接下载、校验并安装到 `/var/lib/riolu/ocr`。
+- **构建脚本可复现**：`scripts/ocr/build-ocr-runtime.sh` 支持从源码交叉编译（NDK clang + Alpine sysroot，强制校验模型/字典 SHA-256）或用 `--runtime-dir` 打包已有目录，`scripts/ocr/collect-libs.py` 按 DT_NEEDED 收集共享库，`--update-assets` 回填 `assets/ocr/ocr-manifest.json`、`assets/linux-modules.json` 的体积、SHA-256 与必需的 `lib/ocr-runtime-bin`；`OcrRuntimeProbe` 同步核验运行时二进制。
+
+### 修复
+- **应用更新检查忽略 OCR 资源发布**：`AppUpdater.isAppReleaseTag` 过滤 `ocr-` 标签，避免把 OCR 组件包发布当应用版本去拉 `version.json`。
+- **OCR 冒烟脚本**：修正 `scripts/ocr/smoke-ocr.sh` 通过环境变量传递运行结果（避免标准输入冲突），并校验状态为 Ready/Partial 且至少识别出一个行块。
+
 ## v0.0.1-rc85
 
 发布日期：2026-12-20

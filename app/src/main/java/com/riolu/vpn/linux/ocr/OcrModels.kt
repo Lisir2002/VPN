@@ -9,9 +9,9 @@ import org.json.JSONObject
  * tiny 档作为备选，Tesseract 在中文截图、代码与表格上偏弱，仅作对照不入选。
  *
  * [sha256] 是运行时、模型与字典整包归档的 SHA-256，与可选组件清单 linux-modules.json 中
- * 的包校验值保持一致。真实 arm64 产物尚未在本环境构建，默认值标记为 pending-build；
- * 产物构建完成后由 scripts/ocr/build-ocr-runtime.sh --update-assets 回填到
- * assets/ocr/ocr-manifest.json，运行期再通过 OcrModels.fromManifestJson 读取。
+ * 的包校验值保持一致。运行期以 assets/ocr/ocr-manifest.json 为准（由
+ * scripts/ocr/build-ocr-runtime.sh --update-assets 回填真实产物校验值与体积），
+ * 这里的默认值只在缺少清单时作为回退，仍标记 pending-build 以防伪造安装结果。
  */
 data class OcrArtifact(
     val engine: String,

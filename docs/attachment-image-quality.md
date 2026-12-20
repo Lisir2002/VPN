@@ -46,10 +46,10 @@
 
 ### 2.2 本批落地边界
 
-- 现有 OCR 骨架（`linux/ocr`、`assets/ocr/ocr-manifest.json`）保留：模型版本 PP-OCRv6-small、ORT 1.20.1、aarch64，模型 SHA-256 仍为 `pending-build`。
-- 本批落地 OCR adapter 与产物 schema：纯文本、语言、块/行坐标、置信度、来源区域/页号、OCR 状态与失败原因；产物作为省 token 文本通道。
-- 引擎/模型包未就绪时，`attachment_extract` 明确返回“OCR 运行时未就绪”，不生成占位文本、不做规则猜测、不把图片描述伪装成识别结果；低置信度或失败区域退回原图/切片。
-- 真机可离线验证的轻量后端（ONNX Runtime + PP-OCRv6 small）作为后续接入项；当前 adapter 与 schema 就绪，待模型包/SHA 与真机基准回填。
+- OCR 运行时与模型已落地（rc86）：`linux/ocr` + 可选组件 `ocr-v1.0.0`，模型版本 PP-OCRv6-small（PaddlePaddle 官方 ONNX），后端 ONNX Runtime 1.30.0（Alpine musl aarch64），产物 SHA-256 为 `9dc4430540ed89d660aa851b45f423bc1f82ee8b20b4b2eb3986ba7eb3142d57`，安装到 `/var/lib/riolu/ocr`。
+- OCR adapter 与产物 schema：纯文本、语言、块/行坐标、置信度、来源页号、OCR 状态与失败原因；产物作为省 token 文本通道。
+- 引擎/模型包未安装或未就绪时，`attachment_extract` 明确返回“OCR 运行时未就绪”与安装入口，不生成占位文本、不做规则猜测、不把图片描述伪装成识别结果；低置信度或失败区域退回原图/切片。
+- 真机准确率、峰值内存与耗时基准尚未测量，不写跑分；扫描 PDF 页面渲染后送入 OCR 尚未接入。
 
 ## 三、分级加载：概览 → 按需原图/切片
 

@@ -191,11 +191,39 @@ class LinuxOcrAdapterTest {
         assertTrue(module.recognizeCommand("/tmp/task.json").contains("--task"))
     }
 
+    @Test
+    fun packagedManifestHasResolvedShaAndRuntimeBinary() {
+        val candidates = listOf(
+            File("src/main/assets/ocr/ocr-manifest.json"),
+            File("app/src/main/assets/ocr/ocr-manifest.json"),
+        )
+        val manifest = candidates.firstOrNull { it.isFile } ?: error("找不到 ocr-manifest.json")
+        val parsed = OcrModels.fromManifestJson(manifest.readText())
+        assertNotNull(parsed)
+        assertTrue(OcrModels.sha256Resolved(parsed!!))
+        assertEquals("PP-OCRv6-small", parsed.modelVersion)
+        assertTrue(parsed.detModel.endsWith(".onnx"))
+        assertTrue(parsed.recModel.endsWith(".onnx"))
+        assertTrue(parsed.dict.endsWith(".txt"))
+
+        val modulesCandidates = listOf(
+            File("src/main/assets/linux-modules.json"),
+            File("app/src/main/assets/linux-modules.json"),
+        )
+        val modules = modulesCandidates.firstOrNull { it.isFile } ?: error("找不到 linux-modules.json")
+        val text = modules.readText()
+        assertFalse(text.contains("pending-build"))
+        assertTrue(text.contains("lib/ocr-runtime-bin"))
+        assertTrue(text.contains(parsed.sha256))
+    }
+
     private fun prepareRuntime(rootfs: File, artifact: OcrArtifact, markerSha: String = artifact.sha256) {
         val dir = File(rootfs, "var/lib/riolu/ocr")
         File(dir, "bin").mkdirs()
         val runtime = File(dir, "bin/ocr-runtime").apply { writeText("#!/bin/sh\nexit 0\n") }
         runtime.setExecutable(true, false)
+        File(dir, "lib").mkdirs()
+        File(dir, "lib/ocr-runtime-bin").apply { writeText("bin") }.setExecutable(true, false)
         File(dir, "models").mkdirs()
         File(dir, "models/" + artifact.detModel).writeText("det")
         File(dir, "models/" + artifact.recModel).writeText("rec")
