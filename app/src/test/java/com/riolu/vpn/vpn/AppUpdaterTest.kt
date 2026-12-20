@@ -44,5 +44,6 @@ class AppUpdaterTest {
         assertTrue(AppUpdater.isAppReleaseTag("v0.0.1-rc64"))
         assertFalse(AppUpdater.isAppReleaseTag("rootfs-v1.0.0"))
         assertFalse(AppUpdater.isAppReleaseTag("v0.0.1-rc1-kernel"))
+        assertFalse(AppUpdater.isAppReleaseTag("ocr-v1.0.0"))
     }
 }

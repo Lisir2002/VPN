@@ -1,6 +1,6 @@
 # 多模态、文本归一化与模块化 OCR 设计说明
 
-更新日期：2026-12-19
+更新日期：2026-12-20
 
 ## 一、范围与边界
 
@@ -9,7 +9,7 @@
 1. 多模态协议适配与图片预算：OpenAI Chat Completions、OpenAI Responses、Anthropic、Gemini 四类请求的图片内容块；历史图片与工具图片全部保留（不限制单轮张数）；视频元数据/抽帧/软字幕链路。
 2. 文本/代码归一化：编码探测、二进制识别、语言标注、表格结构、分段截断与按需行段读取。
 3. 模块外壳：`ModuleManager` 与 `PgsqlModule` 统一生命周期、目录、健康检查、备份回滚与升级边界；物理数据不搬迁。
-4. OCR 独立模块骨架：受控任务契约、错误分类、资源限制、独立 sysroot 清单与构建/冒烟脚本。
+4. OCR 独立可选组件：真实 ONNX Runtime 运行时与 PP-OCRv6 small 模型/字典、受控任务契约、错误分类、资源限制、可选组件安装与构建/冒烟脚本。
 
 附件仅当前会话使用，不做跨会话文件库或 RAG；存储布局与工具接口为未来索引扩展预留，但不在本批提前实现 RAG。
 
@@ -109,14 +109,20 @@ proot 不是强安全沙箱。模块隔离目标是生命周期、依赖、数�
 
 ## 五、OCR 独立模块
 
-### 5.1 选型对比（未在本环境跑 arm64 真机样本，不编造跑分）
+### 5.1 选型对比（未在真机跑基准样本，不编造跑分）
 
 | 方案 | 优势 | 劣势 | 结论 |
 | --- | --- | --- | --- |
-| PP-OCRv6 small（ONNX Runtime） | 中文识别效果优先，检测模型约 9.6MB，识别 CharMatch 较高 | 体积大于 tiny | 首选适配位 |
-| PP-OCRv6 tiny（ONNX Runtime） | 检测模型约 1.9MB，体积小 | 识别 ExactMatch 明显低于 small | 备选 |
-| RapidOCR / ONNX Runtime | 可移植 CPU 后端，封装 Paddle 模型 | 作为运行时后端选项 | 与 ONNX Runtime 后端一并预留 |
+| PP-OCRv6 small（ONNX Runtime） | 中文识别效果优先；实际产物检测模型 9,880,512 字节、识别模型 21,159,378 字节、字典 18,708 项 | 整包压缩后约 35.5MB | 已落地首选 |
+| PP-OCRv6 tiny（ONNX Runtime） | 检测模型约 1.8MB，体积小 | 识别 ExactMatch 明显低于 small | 备选 |
+| RapidOCR / ONNX Runtime | 可移植 CPU 后端，封装 Paddle 模型 | 仅作前后处理参考实现 | 已按同一前后处理契约落地 |
 | Tesseract | 通用 OCR 历史久 | 中文截图、代码、表格偏弱 | 仅作对照，不入选 |
+
+实际接入参数（与官方模型配置一致）：
+
+- 检测模型：PaddlePaddle 官方 `PP-OCRv6_small_det_onnx/inference.onnx`（SHA-256 `d73e0058…9410e`），BGR 输入、均值 `[0.485,0.456,0.406]`、标准差 `[0.229,0.224,0.225]`，最小边放缩到 736 且长边上限 2048，概率阈值 0.2、框阈值 0.45、unclip 1.4，输出按阅读顺序（从上到下、同行从左到右）。
+- 识别模型：PaddlePaddle 官方 `PP-OCRv6_small_rec_onnx/inference.onnx`（SHA-256 `5435fd74…4634`），字典取自官方 `inference.yml` 的 `character_dict`（18,708 项，另加空白符与 CTC blank 共 18,710 类），BGR 透视裁剪后缩放到高 48、`(x/255-0.5)/0.5` 归一化，CTC 贪心解码并输出行块平均置信度。
+- 运行时：ONNX Runtime 1.30.0（Alpine 3.25 musl aarch64 构建），携带全部共享库闭包放在组件 `lib/` 目录；模型权重与 ONNX Runtime C API 在 x86_64 原生与 arm64 qemu 环境均完成端到端识别验证。
 
 调研来源：
 
@@ -129,19 +135,19 @@ proot 不是强安全沙箱。模块隔离目标是生命周期、依赖、数�
 
 - 宿主接口：`OcrHost` 提供 rootfs 是否安装、宿主 rootfs 路径、容器可读的共享临时目录（对应容器 `/tmp`）与容器命令执行；`LinuxEnv` 实现该接口，`AgentToolHost` 通过 `OcrAdapterFactory.create(linux, linux.ocrArtifact())` 取得真实适配器。
 - 输入：`LinuxOcrAdapter` 把图片原件复制到共享临时目录 `/tmp/ocr/ocr-<任务id>/input.<扩展名>`，写入受控任务 JSON（`inputs`、`limits`、`tempDir`、`cancelled`），再以 shell 安全转义后的 argv 调用 `/var/lib/riolu/ocr/bin/ocr-runtime --task /tmp/ocr/<任务id>/task.json --workdir /var/lib/riolu/ocr`；任务结束无论成功失败都清理宿主临时目录。禁止把外部输入拼进未转义的 shell 字符串。
-- 输出 JSON：引擎与模型版本、语言、耗时、状态（Ready/Partial/Failed）、全文行块（文本、置信度、坐标、页码）与失败项；适配器解析 stdout 中的 JSON 对象，输出非 JSON、退出码非零、超时（退出码 -1）与输出被截断分别给出明确失败或 Partial 状态与原因，不编造识别文本或空块。
-- 模块核验：`OcrRuntimeProbe` 核对 `assets/ocr/ocr-manifest.json` 回填的整包 SHA-256、`/var/lib/riolu/ocr/.riolu-module.json` 安装标记的 id 与 sha256、必需文件（`bin/ocr-runtime`、检测/识别模型、字典）是否存在可读且运行时是否可执行；`OcrModule.startCommand` 以 `ocr-runtime --check` 形式声明健康探针，`OcrModule.probeHealth(rootfsDir)` 复用同一核验。
+- 输出 JSON：引擎与模型版本、语言、耗时、状态（Ready/Partial/Failed）、全文行块（文本、置信度、坐标、页码）与失败项；适配器解析 stdout 中的 JSON 对象，输出非 JSON、退出码非零、超时（退出码 -1）与输出被截断分别给出明确失败或 Partial 状态与原因，不编造识别文本或空块。支持 PNG/JPEG/BMP/GIF/WebP 解码，图片损坏、格式不支持、模型/字典缺失均返回带原因的空结果。
+- 模块核验：`OcrRuntimeProbe` 核对 `assets/ocr/ocr-manifest.json` 回填的整包 SHA-256、`/var/lib/riolu/ocr/.riolu-module.json` 安装标记的 id 与 sha256、必需文件（`bin/ocr-runtime`、`lib/ocr-runtime-bin`、检测/识别模型、字典）是否存在可读且运行时是否可执行；`OcrModule.startCommand` 以 `ocr-runtime --check` 形式声明健康探针，真实二进制的 `--check` 会实际加载检测/识别模型与字典并输出 JSON 状态，`OcrModule.probeHealth(rootfsDir)` 复用磁盘核验。
 - 错误分类：引擎缺失（模块未安装/产物未发布/校验不一致）、文件损坏、文档加密、无文本层、页数超限、已取消、未知；调用失败时 `attachment_extract` 写入 `ocr.status=Failed`、`ocr.failures` 与安装入口提示，不生成 `ocr_text`/`ocr_blocks` 产物。
-- 限制：线程/内存上限、超时、临时目录隔离与清理、并发上限、取消信号，默认值见 `OcrLimits.Default`（maxThreads=2、maxMemoryMb=512、timeoutMs=60000、maxPages=20、concurrency=1）。
+- 限制：线程数取 `limits.maxThreads`（运行时限制在 1–8）、页数取 `limits.maxPages`（超出只处理前 N 页并标 Partial）、单任务串行执行（concurrency=1）；超时由宿主按 `timeoutMs` 控制；`maxMemoryMb` 当前作为预算声明并关闭 ONNX Runtime CPU 内存 arena 以降低峰值，未做操作系统级硬限制；临时目录按任务隔离并在结束时清理。默认值见 `OcrLimits.Default`（maxThreads=2、maxMemoryMb=512、timeoutMs=60000、maxPages=20、concurrency=1）。
 - 当前仅对图片附件调用 OCR；扫描 PDF 页面渲染后送入 OCR 尚未接入，PDF 正文走 `document_extract` 文本层解析，无文本页按空页报告。
 
 ### 5.3 可选组件安装、打包与校验
 
 - 独立安装目录 `/var/lib/riolu/ocr`，模型、字典、ONNX Runtime 库与可执行文件不进 rootfs 的 Alpine/musl 包链，不污染 PostgreSQL 依赖闭包；环境升级时 `RootfsUpgrade.preserveData` 会保留 `/var/lib/riolu`，已安装组件随数据目录保留。
-- 可选组件清单 `assets/linux-modules.json` 声明组件 id、显示名、说明、版本、体积、下载源/镜像、SHA-256 与 `requiredFiles`；OCR 产物声明 `assets/ocr/ocr-manifest.json` 与清单 SHA-256 保持一致。当前两者均标记 `pending-build`，`LinuxModuleStore` 对未回填 SHA-256 的组件直接标记 `Unavailable`（界面“产物待发布”），不发下载请求、不伪造安装结果。
+- 可选组件清单 `assets/linux-modules.json` 声明组件 id、显示名、说明、版本、体积、下载源/镜像、SHA-256 与 `requiredFiles`；OCR 产物声明 `assets/ocr/ocr-manifest.json` 与清单 SHA-256 保持一致，产物版本 `1.0.0`、体积 35,545,272 字节、SHA-256 `9dc4430540ed89d660aa851b45f423bc1f82ee8b20b4b2eb3986ba7eb3142d57`，发布在 GitHub Release `ocr-v1.0.0`。未回填 SHA-256 时 `LinuxModuleStore` 仍会标记 `Unavailable`（界面“产物待发布”），不发下载请求、不伪造安装结果。
 - 下载与安装：`LinuxModuleStore` 支持多镜像轮换、`.part` 断点续传（Range）、SHA-256 校验（不通过删除重下）、暂存目录解包、核对 `requiredFiles` 后原子替换目标目录并写入 `.riolu-module.json` 标记；取消保留已下载部分为 `Paused`，失败保留原因可重试；卸载只删除该组件安装目录与缓存，不影响环境与 `PGDATA`。安装状态通过 `LinuxEnv.moduleStates`（StateFlow）实时提供给 Linux 环境页，页面逐个展示未安装/下载中/暂停/已安装/失败/产物待发布，支持按需安装、继续、取消、重试与卸载。
-- 构建脚本 `scripts/ocr/build-ocr-runtime.sh` 生成运行时目录并打包为 `riolu-ocr-<版本>-aarch64.tar.gz`（含 `bin/ocr-runtime`、`models/`、`dict/`、`libs/`、`module.json`、`third-party-versions.env`），计算归档 SHA-256 与体积并写入 `ocr-manifest.json`；加 `--update-assets` 可同时回填 `assets/ocr/ocr-manifest.json` 与 `assets/linux-modules.json`。当前 `bin/ocr-runtime` 为结构占位，真实 arm64 ONNX Runtime 推理二进制与模型/字典由 CI 替换后重新打包回填。
-- 冒烟脚本 `scripts/ocr/smoke-ocr.sh` 以 `--task` 契约执行一次受控任务并校验输出 JSON 字段。本环境已完成脚本 `bash -n` 与打包试跑、JVM 单测（组件下载/断点续传/校验失败/必需文件缺失/卸载，OCR 核验/适配解析/失败分支），未做 arm64 镜像/真机验证。
+- 源码与构建：`ocr-runtime/` 为 C 运行时源码（`main.c` 命令行/受控任务与 JSON、`engine.c` 检测与识别推理、`image.c` 图片解码，第三方 `stb_image.h` 与 `cJSON`），`scripts/ocr/collect-libs.py` 按 DT_NEEDED 收集依赖库。`scripts/ocr/build-ocr-runtime.sh` 使用 Android NDK clang 与 Alpine aarch64 sysroot 交叉编译，校验模型/字典 SHA-256，生成运行时目录并打包为 `riolu-ocr-<版本>-aarch64.tar.gz`（含 `bin/ocr-runtime` 入口脚本、`lib/ocr-runtime-bin` 与全部共享库、`models/`、`dict/`、`module.json`、`third-party-versions.env`），计算归档 SHA-256 与体积并写入 `ocr-manifest.json`；加 `--update-assets` 可同时回填 `assets/ocr/ocr-manifest.json` 与 `assets/linux-modules.json`（并补齐 `requiredFiles` 中的 `lib/ocr-runtime-bin`），也可用 `--runtime-dir` 对已构建目录直接打包。
+- 冒烟脚本 `scripts/ocr/smoke-ocr.sh` 以 `--task` 契约执行一次受控任务并校验输出 JSON 字段；可在能执行 arm64 二进制的环境直接运行。本环境已验证：x86_64 原生二进制对合成中文/英文/代码/按钮样例、倾斜 4°、JPEG/WebP、空白页、损坏文件与 1080×1920 长截图（27 行）输出正确 JSON 结果；arm64 组件包在 qemu 10 下用真实模型完成 `--check` 自检与 800×600 图片两行中英文识别（文本与坐标正确，纯软件模拟耗时约 2 分钟，不代表真机耗时），并校验共享库闭包无缺失。
 
 ### 5.4 基准脚本与样本规范
 
@@ -169,17 +175,16 @@ UI 侧：图片发送、压缩/降级审批弹窗、OCR 进度/失败/重试展�
 
 ## 八、已知限制与真机验证清单
 
-未在本环境完成：
+尚未在本环境完成：
 
-- 真实图片解码、EXIF 方向校正、压缩体积与多轮历史图片往返的真机/CI 验证。
-- OCR 引擎二进制、模型/字典产物与 SHA-256 回填；arm64 镜像构建与准确率/内存/耗时基准。
-- 降级审批弹窗与 OCR 进度/重试的界面联调；Linux 环境页可选组件卡片的真机布局与长文本滚动验证。
-- 扫描 PDF 页面渲染后送入 OCR 的链路尚未接入。
+- 真机上安装 `ocr-v1.0.0` 组件包（下载/断点续传/校验/解包/空间不足/卸载）与 Linux 环境页可选组件卡片的布局、滚动、状态刷新验证。
+- 真机准确率、峰值内存与耗时的基准测试（`docs/ocr-benchmark.md`）；当前只有合成样例的链路验证，不写跑分。
+- 图片 EXIF 方向校正、扫描 PDF 页面渲染后送入 OCR（当前 OCR 只由图片附件触发，PDF 无文本页仍按空页报告）、ASR 均未接入。
 
 真机验证建议：
 
 1. 发送单张/多张图片，确认模型可见图片、历史第二轮图片仍在、更早轮退化为引用占位。
 2. 构造损坏图片、加密 PDF、超页数文档，确认错误分类与提示正确，附件保留不丢失。
-3. 在 Linux 环境页验证可选组件：产物未发布时显示“产物待发布”；回填 SHA-256 并发布测试包后验证下载、取消/继续、校验失败重试、安装完成、卸载与升级环境后组件保留、状态实时刷新。
-4. 接入真实 OCR 运行时后，跑 `scripts/ocr/smoke-ocr.sh` 与基准脚本，回填 SHA-256 与实测数据。
-4. 验证供应商维度降级授权的持久化、清除与审计字段不含内容/密钥。
+3. 在 Linux 环境页安装/卸载 OCR 可选组件：确认下载进度、暂停继续、校验失败重试、安装完成、环境升级后组件保留，且组件未安装时 `attachment_extract` 给出安装入口、不产出 OCR 文本。
+4. 安装后对中文截图、英文、代码、表格、倾斜照片与 WebP 图片执行 `attachment_extract`，确认 `ocr_text`/`ocr_blocks` 为真实识别结果、置信度与坐标合理，并补跑 `scripts/ocr/smoke-ocr.sh` 与基准脚本。
+5. 验证供应商维度降级授权的持久化、清除与审计字段不含内容/密钥。

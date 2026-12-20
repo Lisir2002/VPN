@@ -98,7 +98,8 @@ object AppUpdater {
 
     /** 发布页里只有应用版本参与更新检查，资源包标签直接跳过 */
     internal fun isAppReleaseTag(tag: String): Boolean =
-        !tag.contains("-kernel") && !tag.contains("-fonts") && !tag.startsWith("rootfs-")
+        !tag.contains("-kernel") && !tag.contains("-fonts") && !tag.startsWith("rootfs-") &&
+            !tag.startsWith("ocr-")
 
     /** 订阅流必须成对出现 feed 标签；广告页、错误页这类 HTML 不算订阅流 */
     internal fun isAtomFeed(xml: String): Boolean =
