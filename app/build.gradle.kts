@@ -135,7 +135,7 @@ dependencies {
     implementation("ru.noties:jlatexmath-android:0.2.0")
     // 清单验签：Ed25519。java.security 原生 Ed25519 要 API 33+（minSdk 26 不够），
     // 用 BouncyCastle 纯 Java 实现，见 ManifestVerifier
-    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     // PDF 正文提取：离线 PDFBox Android 移植版。其加密/公钥处理器才引用 BouncyCastle，
     // 排除该传递依赖，避免与内置验签所用的 BC 版本混杂；加密 PDF 按需密码失败处理
     implementation("com.tom-roush:pdfbox-android:2.0.27.0") {
